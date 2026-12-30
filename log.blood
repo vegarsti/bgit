@@ -1,0 +1,759 @@
+namespace bgit.log
+
+pub struct LogOpts {
+    pub rev: str
+    pub limit: Option<u64>
+    pub oneline: bool
+    pub stat: bool
+    pub no_merges: bool
+    pub color: bool = false
+    pub decorate: bool = false
+    pub graph: bool = false
+}
+
+priv fn push_2d(mut out: std.bytes.Bytes, n: i64) {
+    let v = if n < 0 { -n } else { n }
+    out.push_byte(48u8 + ((v / 10) % 10).to_u8())
+    out.push_byte(48u8 + (v % 10).to_u8())
+}
+
+priv fn push_4d(mut out: std.bytes.Bytes, n: i64) {
+    out.push_byte(48u8 + ((n / 1000) % 10).to_u8())
+    out.push_byte(48u8 + ((n / 100) % 10).to_u8())
+    out.push_byte(48u8 + ((n / 10) % 10).to_u8())
+    out.push_byte(48u8 + (n % 10).to_u8())
+}
+
+priv fn parse_tz_offset_secs(tz: str) -> i64 {
+    if tz.len() != 5 { return 0 }
+    let sign: i64 = if tz.byte(0) == 45u8 { -1 } else { 1 }
+    let hh = std.num.parse_i64(tz[1..3].clone()) ?? 0
+    let mm = std.num.parse_i64(tz[3..5].clone()) ?? 0
+    sign * (hh * 3600 + mm * 60)
+}
+
+/// Format Unix timestamp + tz ("+0100") into "YYYY-MM-DD HH:MM:SS +0100" using Howard Hinnant's algorithm.
+pub fn format_timestamp(ts: i64, tz: str) -> str {
+    let adj = ts + parse_tz_offset_secs(tz)
+    let mut_days = adj / 86400
+    let mut_rem = adj % 86400
+    if mut_rem < 0 {
+        mut_rem = mut_rem + 86400
+        mut_days = mut_days - 1
+    }
+    let hour = mut_rem / 3600
+    let min = (mut_rem % 3600) / 60
+    let sec = mut_rem % 60
+
+    let z = mut_days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+
+    let out = std.bytes.Bytes.with_capacity(32)
+    push_4d(mut out, year)
+    out.push_byte(45u8)
+    push_2d(mut out, m)
+    out.push_byte(45u8)
+    push_2d(mut out, d)
+    out.push_byte(32u8)
+    push_2d(mut out, hour)
+    out.push_byte(58u8)
+    push_2d(mut out, min)
+    out.push_byte(58u8)
+    push_2d(mut out, sec)
+    out.push_byte(32u8)
+    out.push_str(tz)
+    out.to_str() ?? ""
+}
+
+priv fn weekday_name(days_since_epoch: i64) -> str {
+    // 1970-01-01 was Thursday (4)
+    let dow = ((days_since_epoch % 7) + 11) % 7
+    if dow == 0 { return "Sun" }
+    if dow == 1 { return "Mon" }
+    if dow == 2 { return "Tue" }
+    if dow == 3 { return "Wed" }
+    if dow == 4 { return "Thu" }
+    if dow == 5 { return "Fri" }
+    "Sat"
+}
+
+priv fn month_name(m: i64) -> str {
+    if m == 1 { return "Jan" }
+    if m == 2 { return "Feb" }
+    if m == 3 { return "Mar" }
+    if m == 4 { return "Apr" }
+    if m == 5 { return "May" }
+    if m == 6 { return "Jun" }
+    if m == 7 { return "Jul" }
+    if m == 8 { return "Aug" }
+    if m == 9 { return "Sep" }
+    if m == 10 { return "Oct" }
+    if m == 11 { return "Nov" }
+    "Dec"
+}
+
+/// Format Unix timestamp + tz ("+0100") in Git's default date format: "Tue Dec 29 08:35:28 2026 +0100".
+pub fn format_git_date(ts: i64, tz: str) -> str {
+    let adj = ts + parse_tz_offset_secs(tz)
+    let days = adj / 86400
+    let rem = adj % 86400
+    if rem < 0 {
+        rem = rem + 86400
+        days = days - 1
+    }
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_str(weekday_name(days))
+    out.push_byte(32u8)
+    out.push_str(month_name(m))
+    out.push_byte(32u8)
+    out.push_i64(d)
+    out.push_byte(32u8)
+    push_2d(mut out, hour)
+    out.push_byte(58u8)
+    push_2d(mut out, min)
+    out.push_byte(58u8)
+    push_2d(mut out, sec)
+    out.push_byte(32u8)
+    push_4d(mut out, year)
+    out.push_byte(32u8)
+    out.push_str(tz)
+    out.to_str() ?? ""
+}
+
+pub struct RefDeco {
+    pub kind: u8 // 0=HEAD->branch, 1=local branch, 2=remote branch, 3=tag, 4=detached HEAD
+    pub label: str
+}
+
+priv fn walk_loose_ref_oids(dir: str, prefix: str, mut refs: Map<str, bgit.oid.Oid>) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if !exists { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        let ref_name = "$prefix/${e.name}"
+        if e.kind == .Dir {
+            walk_loose_ref_oids(full, ref_name, mut refs)
+        } else {
+            let text = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+            let trimmed = text.trim()
+            if trimmed.starts_with("ref:") { continue }
+            let oid_opt: Option<bgit.oid.Oid> = try { .Some(bgit.oid.Oid.from_hex(trimmed)?) } catch { _ => .None }
+            if oid_opt is .Some(oid) {
+                refs.insert(move ref_name, oid)
+            }
+        }
+    }
+}
+
+/// Build an OID -> ref decoration map in a single pass (1 read of `packed-refs` + 1 walk of loose refs).
+pub fn build_ref_decorations(r: bgit.repo.Repo) -> Map<bgit.oid.Oid, Vec<RefDeco>> needs { std.sys.Fs } {
+    // 1. Load packed-refs ONCE
+    let all_refs = Map.new<str, bgit.oid.Oid>()
+    let packed_path = std.path.join(r.common_dir, "packed-refs")
+    if (try { std.sys.Fs.exists(packed_path)? } catch { _ => false }) {
+        let text = try { std.sys.Fs.read_text(packed_path)? } catch { _ => "" }
+        for line in text.lines() {
+            let t = line.trim()
+            if t.is_empty() || t.starts_with("#") || t.starts_with("^") { continue }
+            let sp = try { t.find(" ")? } catch { _ => continue }
+            let oid = try { bgit.oid.Oid.from_hex(t[0..sp].clone())? } catch { _ => continue }
+            let name = t[(sp + 1)..t.len()].trim()
+            all_refs.insert(move name, oid)
+        }
+    }
+    // 2. Overlay loose refs (loose takes precedence over packed-refs)
+    walk_loose_ref_oids(std.path.join(r.common_dir, "refs/heads"), "refs/heads", mut all_refs)
+    walk_loose_ref_oids(std.path.join(r.common_dir, "refs/remotes"), "refs/remotes", mut all_refs)
+    walk_loose_ref_oids(std.path.join(r.common_dir, "refs/tags"), "refs/tags", mut all_refs)
+
+    let map = Map.new<bgit.oid.Oid, Vec<RefDeco>>()
+    let head_ref_opt: Option<str> = .None
+    let head_opt: Option<bgit.repo.Head> = try { .Some(r.read_head()?) } catch { _ => .None }
+    if head_opt is .Some(hd) {
+        match hd {
+            .Sym { ref_name } => {
+                head_ref_opt = .Some(ref_name.clone())
+                if ref_name.starts_with("refs/heads/") {
+                    if all_refs.lookup(ref_name) is .Some(oid) {
+                        let b = ref_name[11..ref_name.len()].clone()
+                        let list = map.lookup(oid) ?? []
+                        list.push(RefDeco { kind: 0u8, label: b })
+                        map.insert(oid, move list)
+                    }
+                }
+            }
+            .Detached { oid } => {
+                let list = map.lookup(oid) ?? []
+                list.push(RefDeco { kind: 4u8, label: "HEAD" })
+                map.insert(oid, move list)
+            }
+        }
+    }
+
+    let names: Vec<str> = []
+    for k in all_refs.keys_view() { names.push(k.clone()) }
+    names.sort()
+    for name in names {
+        if head_ref_opt is .Some(hr) && hr == name { continue }
+        let .Some(oid) = all_refs.lookup(name) else { continue }
+        if name.starts_with("refs/heads/") {
+            let list = map.lookup(oid) ?? []
+            list.push(RefDeco { kind: 1u8, label: name[11..name.len()].clone() })
+            map.insert(oid, move list)
+        } else if name.starts_with("refs/remotes/") && !name.ends_with("/HEAD") {
+            let list = map.lookup(oid) ?? []
+            list.push(RefDeco { kind: 2u8, label: name[13..name.len()].clone() })
+            map.insert(oid, move list)
+        } else if name.starts_with("refs/tags/") {
+            let list = map.lookup(oid) ?? []
+            list.push(RefDeco { kind: 3u8, label: name[10..name.len()].clone() })
+            map.insert(oid, move list)
+        }
+    }
+    move map
+}
+
+pub fn push_decorations(
+    oid: bgit.oid.Oid,
+    decos: Map<bgit.oid.Oid, Vec<RefDeco>>,
+    color: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let .Some(list) = decos.lookup(oid) else { return }
+    if list.len() == 0 { return }
+    if color { out.push_str(" \x1b[33m(\x1b[m") } else { out.push_str(" (") }
+    for i in 0..list.len() {
+        if i > 0 {
+            if color { out.push_str("\x1b[33m, \x1b[m") } else { out.push_str(", ") }
+        }
+        let d = list[i]
+        if d.kind == 0u8 {
+            if color {
+                out.push_str("\x1b[1;36mHEAD\x1b[m\x1b[33m -> \x1b[m\x1b[1;32m${d.label}\x1b[m")
+            } else {
+                out.push_str("HEAD -> ${d.label}")
+            }
+        } else if d.kind == 1u8 {
+            if color { out.push_str("\x1b[1;32m${d.label}\x1b[m") } else { out.push_str(d.label) }
+        } else if d.kind == 2u8 {
+            if color { out.push_str("\x1b[1;31m${d.label}\x1b[m") } else { out.push_str(d.label) }
+        } else if d.kind == 3u8 {
+            if color { out.push_str("\x1b[1;33mtag: ${d.label}\x1b[m") } else { out.push_str("tag: ${d.label}") }
+        } else {
+            if color { out.push_str("\x1b[1;36mHEAD\x1b[m") } else { out.push_str("HEAD") }
+        }
+    }
+    if color { out.push_str("\x1b[33m)\x1b[m") } else { out.push_str(")") }
+}
+
+pub fn format_commit_header_styled(
+    c: bgit.object.Commit,
+    decos: Option<Map<bgit.oid.Oid, Vec<RefDeco>>>,
+    color: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if color {
+        out.push_str("\x1b[33mcommit ${c.oid.to_hex()}\x1b[m")
+    } else {
+        out.push_str("commit ${c.oid.to_hex()}")
+    }
+    if decos is .Some(dmap) {
+        push_decorations(c.oid, dmap, color, mut out)
+    }
+    out.push_byte(10u8)
+    if c.parents.len() > 1 {
+        out.push_str("Merge:")
+        for p in c.parents {
+            out.push_str(" ${p.short(7)}")
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("Author: ${c.author.name} <${c.author.email}>\n")
+    out.push_str("Date:   ${format_git_date(c.author.timestamp, c.author.tz)}\n\n")
+    for line in c.message.lines() {
+        out.push_str("    $line\n")
+    }
+}
+
+pub fn format_commit_header(c: bgit.object.Commit, mut out: std.bytes.Bytes) {
+    format_commit_header_styled(c, .None, false, mut out)
+}
+
+priv fn commit_stat(
+    mut store: bgit.object.ObjectStore,
+    c: bgit.object.Commit,
+    color: bool,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { bgit.Error } {
+    let parent_tree: Option<bgit.oid.Oid> = if c.parents.len() > 0 {
+        let p = bgit.repo.peel_to_commit(mut store, c.parents[0])?
+        .Some(p.tree)
+    } else {
+        .None
+    }
+    let changes = bgit.diff_cmd.diff_tree_oids(mut store, parent_tree, .Some(c.tree), true)?
+    bgit.diff_cmd.format_changes_styled(changes.view_of(), .Stat, color)
+}
+
+priv fn peel_to_commit_light(
+    mut store: bgit.object.ObjectStore,
+    oid: bgit.oid.Oid,
+) -> bgit.object.CommitLight needs { std.sys.Fs } fails { bgit.Error } {
+    loop (cur: bgit.oid.Oid = oid, depth: u64 = 0) {
+        if depth > 16 { fail bgit.Error.BadObject { msg: "tag chain too deep" } }
+        let raw = store.read(cur)?
+        match raw.kind {
+            .Commit => return bgit.object.parse_commit_light(cur, raw.data.view_of())?
+            .Tag => {
+                let t = bgit.object.parse_tag(cur, raw.data.view_of())?
+                continue(t.target, depth + 1)
+            }
+            _ => fail bgit.Error.BadObject { msg: "expected commit, got ${raw.kind.name()}" }
+        }
+    }
+}
+
+priv fn parse_log_range(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    spec: str,
+) -> (bgit.oid.Oid, Option<bgit.oid.Oid>) needs { std.sys.Fs } fails { bgit.Error } {
+    let dots = try { spec.find("..")? } catch { _ => spec.len() }
+    if dots < spec.len() {
+        let left = if dots == 0 { "HEAD" } else { spec[0..dots].clone() }
+        let right = if dots + 2 >= spec.len() { "HEAD" } else { spec[(dots + 2)..spec.len()].clone() }
+        let excl = r.resolve_rev(mut store, left)?
+        let incl = r.resolve_rev(mut store, right)?
+        return (incl, .Some(excl))
+    }
+    let start = r.resolve_rev(mut store, spec)?
+    (start, .None)
+}
+
+priv fn run_oneline_fast(
+    mut store: bgit.object.ObjectStore,
+    start_oid: bgit.oid.Oid,
+    exclude_opt: Option<bgit.oid.Oid>,
+    limit: Option<u64>,
+    no_merges: bool,
+    color: bool,
+    decos: Option<Map<bgit.oid.Oid, Vec<RefDeco>>>,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { bgit.Error } {
+    let start_commit = peel_to_commit_light(mut store, start_oid)?
+    let frontier: Vec<bgit.object.CommitLight> = []
+    let seen = Set.new<bgit.oid.Oid>()
+    let unint = Set.new<bgit.oid.Oid>()
+
+    if exclude_opt is .Some(excl_oid) {
+        let excl_c = peel_to_commit_light(mut store, excl_oid)?
+        let _ = unint.insert(excl_c.oid)
+        if excl_c.oid == start_commit.oid {
+            return std.bytes.Bytes.new()
+        }
+        let _ = seen.insert(excl_c.oid)
+        frontier.push(move excl_c)
+    }
+
+    let _ = seen.insert(start_commit.oid)
+    frontier.push(move start_commit)
+
+    let out = std.bytes.Bytes.new()
+    let shown: u64 = 0
+
+    loop () {
+        if frontier.len() == 0 { break }
+        if limit is .Some(max_n) {
+            if shown >= max_n { break }
+        }
+        // Check if any interesting commit remains in frontier
+        let has_interesting = false
+        let best_idx: u64 = 0
+        let best_ts: i64 = frontier[0].commit_ts
+        for i in 0..frontier.len() {
+            if !unint.contains(frontier[i].oid) {
+                has_interesting = true
+            }
+            if frontier[i].commit_ts > best_ts {
+                best_ts = frontier[i].commit_ts
+                best_idx = i
+            }
+        }
+        if !has_interesting { break }
+
+        let last_idx = frontier.len() - 1
+        let cur = if best_idx == last_idx {
+            try { frontier.pop()? } catch { _ => break }
+        } else {
+            let last = try { frontier.pop()? } catch { _ => break }
+            let picked = frontier[best_idx].clone()
+            frontier[best_idx] = move last
+            move picked
+        }
+
+        let is_unint = unint.contains(cur.oid)
+        for p_oid in cur.parents {
+            if is_unint {
+                let _ = unint.insert(p_oid)
+            }
+            if !seen.contains(p_oid) {
+                let _ = seen.insert(p_oid)
+                let p_commit = peel_to_commit_light(mut store, p_oid)?
+                frontier.push(move p_commit)
+            }
+        }
+
+        if is_unint { continue() }
+        if no_merges && cur.parents.len() > 1 {
+            continue()
+        }
+
+        if color {
+            out.push_str("\x1b[33m${cur.oid.short(7)}\x1b[m")
+        } else {
+            out.push_str(cur.oid.short(7))
+        }
+        if decos is .Some(dmap) {
+            push_decorations(cur.oid, dmap, color, mut out)
+        }
+        out.push_str(" ${cur.subject}\n")
+        shown = shown + 1
+        continue()
+    }
+    move out
+}
+
+priv fn lane_color(col: u64) -> str {
+    let idx = col % 6u64
+    if idx == 0u64 { return "\x1b[31m" } // red
+    if idx == 1u64 { return "\x1b[32m" } // green
+    if idx == 2u64 { return "\x1b[33m" } // yellow
+    if idx == 3u64 { return "\x1b[34m" } // blue
+    if idx == 4u64 { return "\x1b[35m" } // magenta
+    "\x1b[36m" // cyan
+}
+
+priv fn push_colored(mut out: std.bytes.Bytes, s: str, col: u64, color: bool) {
+    if color {
+        out.push_str(lane_color(col))
+        out.push_str(s)
+        out.push_str("\x1b[m")
+    } else {
+        out.push_str(s)
+    }
+}
+
+priv fn run_oneline_graph(
+    mut store: bgit.object.ObjectStore,
+    start_oid: bgit.oid.Oid,
+    exclude_opt: Option<bgit.oid.Oid>,
+    limit: Option<u64>,
+    no_merges: bool,
+    color: bool,
+    decos: Option<Map<bgit.oid.Oid, Vec<RefDeco>>>,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { bgit.Error } {
+    let start_commit = peel_to_commit_light(mut store, start_oid)?
+    let frontier: Vec<bgit.object.CommitLight> = []
+    let seen = Set.new<bgit.oid.Oid>()
+    let unint = Set.new<bgit.oid.Oid>()
+
+    if exclude_opt is .Some(excl_oid) {
+        let excl_c = peel_to_commit_light(mut store, excl_oid)?
+        let _ = unint.insert(excl_c.oid)
+        if excl_c.oid == start_commit.oid {
+            return std.bytes.Bytes.new()
+        }
+        let _ = seen.insert(excl_c.oid)
+        frontier.push(move excl_c)
+    }
+
+    let _ = seen.insert(start_commit.oid)
+    frontier.push(move start_commit)
+
+    let lanes: Vec<bgit.oid.Oid> = []
+    let out = std.bytes.Bytes.new()
+    let shown: u64 = 0
+
+    loop () {
+        if frontier.len() == 0 { break }
+        if limit is .Some(max_n) {
+            if shown >= max_n { break }
+        }
+        let has_interesting = false
+        let best_idx: u64 = 0
+        let best_ts: i64 = frontier[0].commit_ts
+        for i in 0..frontier.len() {
+            if !unint.contains(frontier[i].oid) {
+                has_interesting = true
+            }
+            if frontier[i].commit_ts > best_ts {
+                best_ts = frontier[i].commit_ts
+                best_idx = i
+            }
+        }
+        if !has_interesting { break }
+
+        let last_idx = frontier.len() - 1
+        let cur = if best_idx == last_idx {
+            try { frontier.pop()? } catch { _ => break }
+        } else {
+            let last = try { frontier.pop()? } catch { _ => break }
+            let picked = frontier[best_idx].clone()
+            frontier[best_idx] = move last
+            move picked
+        }
+
+        let is_unint = unint.contains(cur.oid)
+        for p_oid in cur.parents {
+            if is_unint {
+                let _ = unint.insert(p_oid)
+            }
+            if !seen.contains(p_oid) {
+                let _ = seen.insert(p_oid)
+                let p_commit = peel_to_commit_light(mut store, p_oid)?
+                frontier.push(move p_commit)
+            }
+        }
+
+        if is_unint { continue() }
+        if no_merges && cur.parents.len() > 1 { continue() }
+
+        // Find or allocate column for `cur.oid`
+        let col = lanes.len()
+        for k in 0..lanes.len() {
+            if lanes[k] == cur.oid { col = k; break }
+        }
+        if col == lanes.len() {
+            lanes.push(cur.oid)
+        }
+
+        // Emit commit row graph prefix
+        for k in 0..lanes.len() {
+            if k == col {
+                out.push_str("* ")
+            } else {
+                push_colored(mut out, "|", k, color)
+                out.push_byte(32u8)
+            }
+        }
+        if color {
+            out.push_str("\x1b[33m${cur.oid.short(7)}\x1b[m")
+        } else {
+            out.push_str(cur.oid.short(7))
+        }
+        if decos is .Some(dmap) {
+            push_decorations(cur.oid, dmap, color, mut out)
+        }
+        out.push_str(" ${cur.subject}\n")
+
+        // Build next lanes: replace `col` with `cur.parents`, deduplicating existing lanes
+        let next_lanes: Vec<bgit.oid.Oid> = []
+        let added_branch = false
+        let collapsed = false
+        for k in 0..lanes.len() {
+            if k == col {
+                for pi in 0..cur.parents.len() {
+                    let p = cur.parents[pi]
+                    if pi > 0 { added_branch = true }
+                    let dup = false
+                    for ex in next_lanes {
+                        if ex == p { dup = true; break }
+                    }
+                    if !dup {
+                        next_lanes.push(p)
+                    } else if pi == 0 {
+                        collapsed = true
+                    }
+                }
+            } else if lanes[k] == cur.oid {
+                collapsed = true
+            } else {
+                let dup = false
+                for ex in next_lanes {
+                    if ex == lanes[k] { dup = true; break }
+                }
+                if !dup {
+                    next_lanes.push(lanes[k])
+                } else {
+                    collapsed = true
+                }
+            }
+        }
+
+        // Emit merge branch-out line (`|\`) or collapse line (`|/`)
+        if added_branch {
+            for k in 0..lanes.len() {
+                if k < col {
+                    push_colored(mut out, "|", k, color)
+                    out.push_byte(32u8)
+                } else if k == col {
+                    push_colored(mut out, "|", k, color)
+                    push_colored(mut out, "\\", col + 1u64, color)
+                    out.push_byte(32u8)
+                } else {
+                    push_colored(mut out, "\\", k + 1u64, color)
+                    out.push_byte(32u8)
+                }
+            }
+            out.push_byte(10u8)
+        } else if collapsed && next_lanes.len() < lanes.len() {
+            for k in 0..lanes.len() {
+                if k < next_lanes.len() {
+                    push_colored(mut out, "|", k, color)
+                    if k + 1u64 == next_lanes.len() {
+                        push_colored(mut out, "/", k + 1u64, color)
+                    } else {
+                        out.push_byte(32u8)
+                    }
+                } else if k > next_lanes.len() {
+                    push_colored(mut out, "/", k, color)
+                    out.push_byte(32u8)
+                }
+            }
+            out.push_byte(10u8)
+        }
+
+        lanes = move next_lanes
+        shown = shown + 1
+        continue()
+    }
+    move out
+}
+
+pub fn run(r: bgit.repo.Repo, opts: LogOpts) -> std.bytes.Bytes needs { std.sys.Fs } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+    let (start_oid, exclude_opt) = parse_log_range(r, mut store, opts.rev)?
+    let decos: Option<Map<bgit.oid.Oid, Vec<RefDeco>>> = if opts.decorate {
+        .Some(build_ref_decorations(r))
+    } else {
+        .None
+    }
+    if opts.oneline && !opts.stat {
+        if opts.graph {
+            return run_oneline_graph(mut store, start_oid, exclude_opt, opts.limit, opts.no_merges, opts.color, decos)?
+        }
+        return run_oneline_fast(mut store, start_oid, exclude_opt, opts.limit, opts.no_merges, opts.color, decos)?
+    }
+    let start_commit = bgit.repo.peel_to_commit(mut store, start_oid)?
+
+    // Chronological priority walk with UNINTERESTING propagation for A..B ranges
+    let frontier: Vec<bgit.object.Commit> = []
+    let seen = Set.new<bgit.oid.Oid>()
+    let unint = Set.new<bgit.oid.Oid>()
+
+    if exclude_opt is .Some(excl_oid) {
+        let excl_c = bgit.repo.peel_to_commit(mut store, excl_oid)?
+        let _ = unint.insert(excl_c.oid)
+        if excl_c.oid == start_commit.oid {
+            return std.bytes.Bytes.new()
+        }
+        let _ = seen.insert(excl_c.oid)
+        frontier.push(move excl_c)
+    }
+
+    let _ = seen.insert(start_commit.oid)
+    frontier.push(move start_commit)
+
+    let out = std.bytes.Bytes.new()
+    let shown: u64 = 0
+
+    loop () {
+        if frontier.len() == 0 { break }
+        if opts.limit is .Some(max_n) {
+            if shown >= max_n { break }
+        }
+        let has_interesting = false
+        let best_idx: u64 = 0
+        let best_ts: i64 = frontier[0].committer.timestamp
+        for i in 0..frontier.len() {
+            if !unint.contains(frontier[i].oid) {
+                has_interesting = true
+            }
+            if frontier[i].committer.timestamp > best_ts {
+                best_ts = frontier[i].committer.timestamp
+                best_idx = i
+            }
+        }
+        if !has_interesting { break }
+
+        // Swap-remove best_idx
+        let last_idx = frontier.len() - 1
+        let cur = if best_idx == last_idx {
+            try { frontier.pop()? } catch { _ => break }
+        } else {
+            let last = try { frontier.pop()? } catch { _ => break }
+            let picked = frontier[best_idx].clone()
+            frontier[best_idx] = move last
+            move picked
+        }
+
+        let is_unint = unint.contains(cur.oid)
+        for p_oid in cur.parents {
+            if is_unint {
+                let _ = unint.insert(p_oid)
+            }
+            if !seen.contains(p_oid) {
+                let _ = seen.insert(p_oid)
+                let p_commit = bgit.repo.peel_to_commit(mut store, p_oid)?
+                frontier.push(move p_commit)
+            }
+        }
+
+        if is_unint { continue() }
+
+        if opts.no_merges && cur.parents.len() > 1 {
+            continue()
+        }
+
+        if opts.oneline {
+            if opts.color {
+                out.push_str("\x1b[33m${cur.oid.short(7)}\x1b[m")
+            } else {
+                out.push_str(cur.oid.short(7))
+            }
+            if decos is .Some(dmap) {
+                push_decorations(cur.oid, dmap, opts.color, mut out)
+            }
+            out.push_str(" ${cur.subject()}\n")
+        } else {
+            if shown > 0 { out.push_byte(10u8) }
+            format_commit_header_styled(cur, decos, opts.color, mut out)
+        }
+        if opts.stat {
+            let st = commit_stat(mut store, cur, opts.color)?
+            out.push_bytes(st.view_of())
+        }
+        shown = shown + 1
+        continue()
+    }
+    move out
+}
+
+test "format timestamp UTC" {
+    assert format_timestamp(0, "+0000") == "1970-01-01 00:00:00 +0000"
+    assert format_timestamp(1700000000, "+0000") == "2023-11-14 22:13:20 +0000"
+    assert format_timestamp(1700000000, "+0100") == "2023-11-14 23:13:20 +0100"
+}

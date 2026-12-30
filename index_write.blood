@@ -1,0 +1,558 @@
+namespace bgit.index
+
+priv fn index_entry_ord(a: IndexEntry, b: IndexEntry) -> Ordering {
+    match a.path.cmp(b.path) {
+        .Equal => a.stage.cmp(b.stage),
+        o => o,
+    }
+}
+
+/// Sort index entries in-place by `path` ascending (byte lexicographical), tie-breaking by `stage` ascending.
+pub fn sort_index_entries(mut entries: Vec<IndexEntry>) {
+    let n = entries.len()
+    if n <= 1 { return }
+    let already_sorted = true
+    for i in 1..n {
+        if index_entry_ord(entries[i - 1], entries[i]) is .Greater {
+            already_sorted = false
+            break
+        }
+    }
+    if already_sorted { return }
+    entries.sort_by { a, b => index_entry_ord(a, b) }
+}
+
+priv fn serialize_cache_tree_node(node: CacheTree, mut buf: std.bytes.Bytes) {
+    let valid_oid = node.entry_count >= 0 && node.oid.is_some()
+    let effective_count: i64 = if valid_oid { node.entry_count } else { -1 }
+    buf.push_str(node.name)
+    buf.push_byte(0u8)
+    buf.push_i64(effective_count)
+    buf.push_byte(32u8)
+    buf.push_u64(node.children.len())
+    buf.push_byte(10u8)
+    if valid_oid {
+        if node.oid is .Some(o) {
+            buf.push_bytes(o.bytes)
+        }
+    }
+
+    let n = node.children.len()
+    if n == 0 { return }
+    let sorted = true
+    for i in 1..n {
+        if node.children[i].name < node.children[i - 1].name {
+            sorted = false
+            break
+        }
+    }
+    if sorted {
+        for i in 0..n {
+            serialize_cache_tree_node(node.children[i], mut buf)
+        }
+    } else {
+        let order = Vec.with_capacity<u64>(n)
+        for i in 0..n { order.push(i) }
+        order.sort_by { a, b => node.children[a].name.cmp(node.children[b].name) }
+        for idx in order {
+            serialize_cache_tree_node(node.children[idx], mut buf)
+        }
+    }
+}
+
+/// Serialize index entries and optional `TREE` cache extension into Git DIRC v2/v3 bytes
+/// including the trailing 20-byte SHA-1 checksum.
+pub fn serialize_index(
+    entries: [IndexEntry],
+    cache_tree: Option<CacheTree>,
+) -> Vec<u8> fails { bgit.Error } {
+    if entries.len() > 0xffffffffu64 {
+        fail bgit.Error.BadIndex { msg: "too many index entries" }
+    }
+
+    let needs_v3 = false
+    for e in entries {
+        if (e.flags & 0x4000u16) != 0u16 {
+            needs_v3 = true
+            break
+        }
+    }
+    let version: u32 = if needs_v3 { 3u32 } else { 2u32 }
+
+    let out = std.bytes.Bytes.with_capacity(12 + entries.len() * 80 + 20)
+    // Signature "DIRC"
+    out.push_byte(68u8)
+    out.push_byte(73u8)
+    out.push_byte(82u8)
+    out.push_byte(67u8)
+    bgit.oid.push_u32_be(mut out, version)
+    bgit.oid.push_u32_be(mut out, entries.len().to_u32())
+
+    for e in entries {
+        let entry_start = out.len()
+        bgit.oid.push_u32_be(mut out, e.ctime_s)
+        bgit.oid.push_u32_be(mut out, e.ctime_ns)
+        bgit.oid.push_u32_be(mut out, e.mtime_s)
+        bgit.oid.push_u32_be(mut out, e.mtime_ns)
+        bgit.oid.push_u32_be(mut out, e.dev)
+        bgit.oid.push_u32_be(mut out, e.ino)
+        bgit.oid.push_u32_be(mut out, e.mode)
+        bgit.oid.push_u32_be(mut out, e.uid)
+        bgit.oid.push_u32_be(mut out, e.gid)
+        bgit.oid.push_u32_be(mut out, e.file_size)
+        out.push_bytes(e.oid.bytes)
+
+        let assume_valid: u16 = e.flags & 0x8000u16
+        let extended = needs_v3 && (e.flags & 0x4000u16) != 0u16
+        let ext_bit: u16 = if extended { 0x4000u16 } else { 0u16 }
+        let stage_bits: u16 = (e.stage.to_u16() & 3u16) << 12
+        let name_len: u16 = if e.path.len() < 4095 { e.path.len().to_u16() } else { 4095u16 }
+        let flags: u16 = assume_valid | ext_bit | stage_bits | name_len
+        bgit.oid.push_u16_be(mut out, flags)
+        if extended {
+            bgit.oid.push_u16_be(mut out, 0u16)
+        }
+
+        out.push_str(e.path)
+        out.push_byte(0u8)
+        let rem = (out.len() - entry_start) % 8
+        if rem != 0 {
+            for _ in 0..(8 - rem) {
+                out.push_byte(0u8)
+            }
+        }
+    }
+
+    if cache_tree is .Some(ct) {
+        let ext = std.bytes.Bytes.new()
+        serialize_cache_tree_node(ct, mut ext)
+        if ext.len() > 0xffffffffu64 {
+            fail bgit.Error.BadIndex { msg: "cache tree extension too large" }
+        }
+        // Signature "TREE"
+        out.push_byte(84u8)
+        out.push_byte(82u8)
+        out.push_byte(69u8)
+        out.push_byte(69u8)
+        bgit.oid.push_u32_be(mut out, ext.len().to_u32())
+        out.push_bytes(ext.view_of())
+    }
+
+    let h = std.crypto.Sha1.new()
+    h.update(out.view_of())
+    let digest = h.finish()
+    out.push_bytes(digest)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Serialize and write `<git_dir>/index` using Git's lockfile protocol.
+pub fn write_index(
+    git_dir: str,
+    entries: [IndexEntry],
+    cache_tree: Option<CacheTree>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let bytes = serialize_index(entries, cache_tree)?
+    bgit.lock.write_locked(std.path.join(git_dir, "index"), bytes.view_of())?
+}
+
+priv fn invalidate_rec(node: CacheTree, dir_path: str, dirty: Set<str>) -> CacheTree {
+    if !dirty.contains(dir_path) {
+        return node.clone()
+    }
+    let new_children = Vec.with_capacity<CacheTree>(node.children.len())
+    for c in node.children {
+        let child_path = if dir_path.is_empty() { c.name.clone() } else { "$dir_path/${c.name}" }
+        new_children.push(invalidate_rec(c, child_path, dirty))
+    }
+    CacheTree {
+        name: node.name.clone(),
+        entry_count: -1,
+        oid: .None,
+        children: move new_children,
+    }
+}
+
+/// Return a `CacheTree` where the root and every directory ancestor of any path in `changed_paths`
+/// is invalidated (`entry_count = -1, oid = .None`), preserving untouched sibling subtrees intact.
+pub fn invalidate_cache_tree(ct: CacheTree, changed_paths: [str]) -> CacheTree {
+    if changed_paths.len() == 0 {
+        return ct.clone()
+    }
+    let dirty = Set.new<str>()
+    let _ = dirty.insert("")
+    for p in changed_paths {
+        let _ = dirty.insert(p.clone())
+        for i in 0..p.len() {
+            if p.byte(i) == 47u8 && i > 0 {
+                let _ = dirty.insert(p[0..i].clone())
+            }
+        }
+    }
+    invalidate_rec(ct, ct.name, dirty)
+}
+
+priv fn find_cache_child(ct: Option<CacheTree>, name: str) -> Option<CacheTree> {
+    let .Some(node) = ct else { return .None }
+    for c in node.children {
+        if c.name == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_dir_end(entries: [IndexEntry], start: u64, hi: u64, dir_slash: str) -> u64 {
+    loop (lo: u64 = start + 1, end: u64 = hi) {
+        if lo >= end { break lo }
+        let mid = lo + (end - lo) / 2
+        if entries[mid].path.starts_with(dir_slash) {
+            continue(mid + 1, end)
+        } else {
+            continue(lo, mid)
+        }
+    }
+}
+
+priv fn build_tree_rec(
+    mut store: bgit.object.ObjectStore,
+    dir_name: str,
+    prefix: str,
+    entries: [IndexEntry],
+    lo: u64,
+    hi: u64,
+    cache_tree: Option<CacheTree>,
+) -> (bgit.oid.Oid, CacheTree) needs { std.sys.Fs } fails { bgit.Error } {
+    if cache_tree is .Some(ct) {
+        if ct.entry_count >= 0 && ct.entry_count.to_u64() == (hi - lo) {
+            if ct.oid is .Some(cached_oid) {
+                return (cached_oid, ct.clone())
+            }
+        }
+    }
+
+    let prefix_len = if prefix.is_empty() { 0u64 } else { prefix.len() + 1 }
+    let tree_entries: Vec<bgit.object.TreeEntry> = []
+    let children: Vec<CacheTree> = []
+
+    let i = lo
+    loop () {
+        if i >= hi { break }
+        let p = entries[i].path
+        let rest = p[prefix_len..p.len()]
+        let slash = try { rest.find("/")? } catch { _ => rest.len() }
+        if slash < rest.len() {
+            let dname = rest[0..slash].clone()
+            let dir_path = if prefix.is_empty() { dname.clone() } else { "$prefix/$dname" }
+            let dir_slash = "$dir_path/"
+            let sub_hi = find_dir_end(entries, i, hi, dir_slash)
+            let sub_ct = find_cache_child(cache_tree, dname)
+            let (sub_oid, new_sub_ct) = build_tree_rec(
+                mut store,
+                dname,
+                dir_path,
+                entries,
+                i,
+                sub_hi,
+                sub_ct,
+            )?
+            tree_entries.push(bgit.object.TreeEntry {
+                mode: 0o040000u32,
+                name: move dname,
+                oid: sub_oid,
+            })
+            children.push(move new_sub_ct)
+            i = sub_hi
+        } else {
+            let fname = rest.clone()
+            tree_entries.push(bgit.object.TreeEntry {
+                mode: entries[i].mode,
+                name: move fname,
+                oid: entries[i].oid,
+            })
+            i = i + 1
+        }
+        continue()
+    }
+
+    if children.len() > 1 {
+        children.sort_by { a, b => a.name.cmp(b.name) }
+    }
+
+    let raw_tree = bgit.object.format_tree_bytes(tree_entries.view_of())
+    let oid = store.write(.Tree, raw_tree.view_of())?
+    let new_ct = CacheTree {
+        name: dir_name.clone(),
+        entry_count: (hi - lo).to_i64(),
+        oid: .Some(oid),
+        children: move children,
+    }
+    (oid, move new_ct)
+}
+
+/// Build and write Git tree objects from index entries, reusing valid subtrees from `cache_tree`.
+/// Rejects any unmerged (`stage != 0`) entry with `bgit.Error.BadIndex`.
+pub fn build_tree_from_index(
+    mut store: bgit.object.ObjectStore,
+    entries: [IndexEntry],
+    cache_tree: Option<CacheTree>,
+) -> (bgit.oid.Oid, CacheTree) needs { std.sys.Fs } fails { bgit.Error } {
+    let is_sorted = true
+    for i in 0..entries.len() {
+        if entries[i].stage != 0u8 {
+            fail bgit.Error.BadIndex { msg: "unmerged entry in index: ${entries[i].path}" }
+        }
+        if i > 0 && entries[i].path < entries[i - 1].path {
+            is_sorted = false
+        }
+    }
+    if is_sorted {
+        return build_tree_rec(mut store, "", "", entries, 0, entries.len(), cache_tree)?
+    }
+    let sorted = Vec.with_capacity<IndexEntry>(entries.len())
+    for e in entries {
+        sorted.push(e.clone())
+    }
+    sort_index_entries(mut sorted)
+    build_tree_rec(mut store, "", "", sorted.view_of(), 0, sorted.len(), cache_tree)?
+}
+
+priv fn make_test_entry(path: str, oid: bgit.oid.Oid, mode: u32, stage: u8, flags: u16) -> IndexEntry {
+    IndexEntry {
+        ctime_s: 1700000001u32,
+        ctime_ns: 123456u32,
+        mtime_s: 1700000002u32,
+        mtime_ns: 654321u32,
+        dev: 10u32,
+        ino: 20u32,
+        mode,
+        uid: 501u32,
+        gid: 20u32,
+        file_size: 42u32,
+        oid,
+        flags,
+        stage,
+        path: path.clone(),
+    }
+}
+
+test "sort_index_entries sorts by path and tie-breaks by stage" {
+    let o = bgit.oid.Oid.zero()
+    let entries: Vec<IndexEntry> = [
+        make_test_entry("z.txt", o, 0o100644u32, 0u8, 0u16),
+        make_test_entry("a.txt", o, 0o100644u32, 3u8, 0u16),
+        make_test_entry("a.txt", o, 0o100644u32, 1u8, 0u16),
+        make_test_entry("a.txt", o, 0o100644u32, 2u8, 0u16),
+        make_test_entry("b/c.txt", o, 0o100644u32, 0u8, 0u16),
+    ]
+    sort_index_entries(mut entries)
+    assert entries[0].path == "a.txt" && entries[0].stage == 1u8
+    assert entries[1].path == "a.txt" && entries[1].stage == 2u8
+    assert entries[2].path == "a.txt" && entries[2].stage == 3u8
+    assert entries[3].path == "b/c.txt" && entries[3].stage == 0u8
+    assert entries[4].path == "z.txt" && entries[4].stage == 0u8
+
+    // Fast path when already sorted
+    sort_index_entries(mut entries)
+    assert entries[0].path == "a.txt" && entries[4].path == "z.txt"
+}
+
+test "serialize_index roundtrips with parse_index_full including CacheTree and SHA-1" {
+    let o1 = bgit.oid.Oid.from_hex("1111111111111111111111111111111111111111")?
+    let o2 = bgit.oid.Oid.from_hex("2222222222222222222222222222222222222222")?
+    let o3 = bgit.oid.Oid.from_hex("3333333333333333333333333333333333333333")?
+    let t_root = bgit.oid.Oid.from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+    let t_src = bgit.oid.Oid.from_hex("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+
+    // Varying path lengths exercise 8-byte alignment padding cases + assume-valid bit
+    let entries: Vec<IndexEntry> = [
+        make_test_entry("a", o1, 0o100644u32, 0u8, 0x8000u16),
+        make_test_entry("ab", o2, 0o100755u32, 2u8, 0u16),
+        make_test_entry("src/main.blood", o3, 0o100644u32, 0u8, 0u16),
+    ]
+    // Give children unsorted to verify serializer sorts children by name
+    let ct = CacheTree {
+        name: "",
+        entry_count: 3,
+        oid: .Some(t_root),
+        children: [
+            CacheTree { name: "src", entry_count: 1, oid: .Some(t_src), children: [] },
+            CacheTree { name: "docs", entry_count: -1, oid: .None, children: [] },
+        ],
+    }
+
+    let bytes = serialize_index(entries.view_of(), .Some(move ct))?
+    // Verify trailing 20-byte SHA-1 checksum
+    assert bytes.len() > 32
+    let body_len = bytes.len() - 20
+    let h = std.crypto.Sha1.new()
+    h.update(bytes.view_of()[0..body_len])
+    let want_sum = bgit.oid.Oid { bytes: h.finish() }
+    let got_sum = bgit.oid.Oid.from_slice(bytes.view_of(), body_len)?
+    assert got_sum == want_sum
+
+    let parsed = parse_index_full(bytes.view_of())?
+    assert parsed.entries.len() == 3
+    assert parsed.entries[0].path == "a"
+    assert parsed.entries[0].oid == o1
+    assert parsed.entries[0].mode == 0o100644u32
+    assert (parsed.entries[0].flags & 0x8000u16) == 0x8000u16
+    assert (parsed.entries[0].flags & 0x0fffu16) == 1u16
+    assert parsed.entries[1].path == "ab"
+    assert parsed.entries[1].stage == 2u8
+    assert parsed.entries[1].mode == 0o100755u32
+    assert parsed.entries[2].path == "src/main.blood"
+    assert parsed.entries[2].oid == o3
+
+    assert parsed.cache_tree.is_some()
+    if parsed.cache_tree is .Some(parsed_ct) {
+        assert parsed_ct.name == ""
+        assert parsed_ct.entry_count == 3
+        assert parsed_ct.oid == .Some(t_root)
+        assert parsed_ct.children.len() == 2
+        // Sorted by name: "docs" before "src"
+        assert parsed_ct.children[0].name == "docs"
+        assert parsed_ct.children[0].entry_count == -1
+        assert parsed_ct.children[0].oid is .None
+        assert parsed_ct.children[1].name == "src"
+        assert parsed_ct.children[1].entry_count == 1
+        assert parsed_ct.children[1].oid == .Some(t_src)
+    }
+
+    // Also verify v3 extended flag roundtrip
+    let v3_entries: Vec<IndexEntry> = [
+        make_test_entry("intent.txt", o1, 0o100644u32, 0u8, 0x4000u16),
+    ]
+    let v3_bytes = serialize_index(v3_entries.view_of(), .None)?
+    assert bgit.oid.read_u32_be(v3_bytes.view_of(), 4) == 3u32
+    let v3_parsed = parse_index_full(v3_bytes.view_of())?
+    assert v3_parsed.entries.len() == 1
+    assert v3_parsed.entries[0].path == "intent.txt"
+    assert (v3_parsed.entries[0].flags & 0x4000u16) == 0x4000u16
+}
+
+test "invalidate_cache_tree invalidates ancestors and preserves untouched siblings" {
+    let o_root = bgit.oid.Oid.from_hex("1111111111111111111111111111111111111111")?
+    let o_docs = bgit.oid.Oid.from_hex("2222222222222222222222222222222222222222")?
+    let o_src = bgit.oid.Oid.from_hex("3333333333333333333333333333333333333333")?
+    let o_src_a = bgit.oid.Oid.from_hex("4444444444444444444444444444444444444444")?
+    let o_src_b = bgit.oid.Oid.from_hex("5555555555555555555555555555555555555555")?
+    let o_src2 = bgit.oid.Oid.from_hex("6666666666666666666666666666666666666666")?
+
+    let ct = CacheTree {
+        name: "",
+        entry_count: 5,
+        oid: .Some(o_root),
+        children: [
+            CacheTree { name: "docs", entry_count: 1, oid: .Some(o_docs), children: [] },
+            CacheTree {
+                name: "src",
+                entry_count: 3,
+                oid: .Some(o_src),
+                children: [
+                    CacheTree { name: "a", entry_count: 2, oid: .Some(o_src_a), children: [] },
+                    CacheTree { name: "b", entry_count: 1, oid: .Some(o_src_b), children: [] },
+                ],
+            },
+            CacheTree { name: "src2", entry_count: 1, oid: .Some(o_src2), children: [] },
+        ],
+    }
+
+    // Empty changed_paths preserves everything
+    let no_changes: Vec<str> = []
+    let kept = invalidate_cache_tree(ct, no_changes.view_of())
+    assert kept.entry_count == 5 && kept.oid == .Some(o_root)
+
+    // Changing "src/a/file.blood" invalidates root, "src", "src/a", but keeps "docs", "src/b", "src2"
+    let changed: Vec<str> = ["src/a/file.blood"]
+    let inv = invalidate_cache_tree(ct, changed.view_of())
+    assert inv.entry_count == -1 && inv.oid is .None
+    assert inv.children[0].name == "docs" && inv.children[0].entry_count == 1 && inv.children[0].oid == .Some(o_docs)
+    assert inv.children[1].name == "src" && inv.children[1].entry_count == -1 && inv.children[1].oid is .None
+    assert inv.children[1].children[0].name == "a" && inv.children[1].children[0].entry_count == -1 && inv.children[1].children[0].oid is .None
+    assert inv.children[1].children[1].name == "b" && inv.children[1].children[1].entry_count == 1 && inv.children[1].children[1].oid == .Some(o_src_b)
+    assert inv.children[2].name == "src2" && inv.children[2].entry_count == 1 && inv.children[2].oid == .Some(o_src2)
+}
+
+test "build_tree_from_index empty index, unmerged rejection, and nested dirs with cache reuse" {
+    provide { std.sys.MemFs } {
+        let objects_dir = "/repo/.git/objects"
+        let store = bgit.object.ObjectStore.new(objects_dir)
+        defer store.close()
+
+        // 1. Empty index writes Git's empty tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+        let empty: Vec<IndexEntry> = []
+        let (empty_oid, empty_ct) = build_tree_from_index(mut store, empty.view_of(), .None)?
+        assert empty_oid.to_hex() == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        assert empty_ct.name == "" && empty_ct.entry_count == 0 && empty_ct.oid == .Some(empty_oid)
+        let empty_raw = store.read(empty_oid)?
+        assert empty_raw.kind == .Tree && empty_raw.data.len() == 0
+
+        // 2. Unmerged stage != 0 entry is rejected with BadIndex
+        let b_x = store.write(.Blob, std.bytes.of_str("x\n").view_of())?
+        let unmerged: Vec<IndexEntry> = [
+            make_test_entry("conflict.txt", b_x, 0o100644u32, 1u8, 0u16),
+        ]
+        let rejected = try {
+            let _ = build_tree_from_index(mut store, unmerged.view_of(), .None)?
+            false
+        } catch {
+            e => match e {
+                .BadIndex { msg } => msg.contains("unmerged entry in index: conflict.txt")
+                _ => false
+            }
+        }
+        assert rejected
+
+        // 3. Nested directories + Git tree sorting + cache tree fast-path reuse
+        let b_y = store.write(.Blob, std.bytes.of_str("y\n").view_of())?
+        let b_z = store.write(.Blob, std.bytes.of_str("z\n").view_of())?
+        let entries: Vec<IndexEntry> = [
+            make_test_entry("a/x.txt", b_x, 0o100644u32, 0u8, 0u16),
+            make_test_entry("b/y.txt", b_y, 0o100755u32, 0u8, 0u16),
+            make_test_entry("foo-bar", b_x, 0o100644u32, 0u8, 0u16),
+            make_test_entry("foo.txt", b_y, 0o100644u32, 0u8, 0u16),
+            make_test_entry("foo/z.txt", b_z, 0o100644u32, 0u8, 0u16),
+            make_test_entry("foo_bar", b_z, 0o100644u32, 0u8, 0u16),
+        ]
+
+        let (tree1, ct1) = build_tree_from_index(mut store, entries.view_of(), .None)?
+        assert ct1.name == "" && ct1.entry_count == 6 && ct1.oid == .Some(tree1)
+        assert ct1.children.len() == 3
+        assert ct1.children[0].name == "a" && ct1.children[0].entry_count == 1
+        assert ct1.children[1].name == "b" && ct1.children[1].entry_count == 1
+        assert ct1.children[2].name == "foo" && ct1.children[2].entry_count == 1
+
+        let flat = bgit.object.flatten_tree(mut store, tree1)?
+        assert flat.len() == 6
+        assert flat.lookup("a/x.txt") == .Some(bgit.object.FlatEntry { mode: 0o100644u32, oid: b_x })
+        assert flat.lookup("b/y.txt") == .Some(bgit.object.FlatEntry { mode: 0o100755u32, oid: b_y })
+        assert flat.lookup("foo/z.txt") == .Some(bgit.object.FlatEntry { mode: 0o100644u32, oid: b_z })
+
+        // Verify cache-tree fast path skips writing untouched subtree "b"
+        assert ct1.children[1].oid.is_some()
+        let b_tree_oid = ct1.children[1].oid ?? bgit.oid.Oid.zero()
+        let b_hex = b_tree_oid.to_hex()
+        let b_loose_path = std.path.join(std.path.join(objects_dir, b_hex[0..2].clone()), b_hex[2..40].clone())
+        assert std.sys.Fs.exists(b_loose_path)?
+        std.sys.Fs.remove(b_loose_path)?
+        assert !std.sys.Fs.exists(b_loose_path)?
+
+        let changed: Vec<str> = ["a/x.txt"]
+        let ct_inv = invalidate_cache_tree(ct1, changed.view_of())
+        let b_x2 = store.write(.Blob, std.bytes.of_str("x2\n").view_of())?
+        entries[0] = make_test_entry("a/x.txt", b_x2, 0o100644u32, 0u8, 0u16)
+
+        let (tree2, ct2) = build_tree_from_index(mut store, entries.view_of(), .Some(move ct_inv))?
+        assert tree2 != tree1
+        assert ct2.children[1].name == "b" && ct2.children[1].oid == .Some(b_tree_oid)
+        // Subtree "b" was served from cache without touching disk!
+        assert !std.sys.Fs.exists(b_loose_path)?
+
+        // Subtree "a" was rebuilt with the new blob
+        assert ct2.children[0].oid.is_some()
+        let a_tree_oid2 = ct2.children[0].oid ?? bgit.oid.Oid.zero()
+        let a_raw = store.read(a_tree_oid2)?
+        let a_entries = bgit.object.parse_tree(a_raw.data.view_of())?
+        assert a_entries.len() == 1 && a_entries[0].name == "x.txt" && a_entries[0].oid == b_x2
+    }
+}

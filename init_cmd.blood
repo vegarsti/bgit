@@ -1,0 +1,184 @@
+namespace bgit.init_cmd
+
+pub struct InitOpts {
+    pub target_dir: str
+    pub bare: bool
+    pub initial_branch: Option<str>
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { bgit.Error } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "mkdir $path: $e" }
+    }
+}
+
+priv fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { bgit.Error } {
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write $path: $e" }
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+pub fn run(opts: InitOpts) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Error } {
+    let raw_target = if opts.target_dir.is_empty() { "." } else { opts.target_dir.clone() }
+    make_dir(raw_target)?
+    let resolved = try {
+        std.sys.Fs.resolve(raw_target)?
+    } catch {
+        _ => std.path.normalize(raw_target)
+    }
+    let target = std.path.normalize(resolved)
+    let git_dir = if opts.bare { target.clone() } else { std.path.join(target, ".git") }
+
+    let head_path = std.path.join(git_dir, "HEAD")
+    let reinit = path_exists(head_path)
+
+    make_dir(git_dir)?
+    make_dir(std.path.join(git_dir, "objects/info"))?
+    make_dir(std.path.join(git_dir, "objects/pack"))?
+    make_dir(std.path.join(git_dir, "refs/heads"))?
+    make_dir(std.path.join(git_dir, "refs/tags"))?
+    make_dir(std.path.join(git_dir, "info"))?
+    make_dir(std.path.join(git_dir, "hooks"))?
+
+    if !reinit {
+        let branch = match opts.initial_branch {
+            .Some(b) => {
+                let t = b.trim()
+                if t.is_empty() {
+                    fail bgit.Error.Usage { msg: "invalid initial branch name: '$b'" }
+                }
+                t
+            }
+            .None => {
+                let cfg = bgit.config.GitConfig.load("", "")
+                match cfg.get("init.defaultbranch") {
+                    .Some(b) => {
+                        let t = b.trim()
+                        if t.is_empty() { "main" } else { t }
+                    }
+                    .None => "main"
+                }
+            }
+        }
+        write_text_file(head_path, "ref: refs/heads/$branch\n")?
+    }
+
+    let config_path = std.path.join(git_dir, "config")
+    if !path_exists(config_path) {
+        let bare_val = if opts.bare { "true" } else { "false" }
+        let log_line = if opts.bare { "" } else { "\tlogallrefupdates = true\n" }
+        let cfg_text = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = $bare_val\n$log_line"
+        write_text_file(config_path, cfg_text)?
+    }
+
+    let desc_path = std.path.join(git_dir, "description")
+    if !path_exists(desc_path) {
+        write_text_file(
+            desc_path,
+            "Unnamed repository; edit this file 'description' to name the repository.\n",
+        )?
+    }
+
+    let exclude_path = std.path.join(git_dir, "info/exclude")
+    if !path_exists(exclude_path) {
+        write_text_file(
+            exclude_path,
+            "# git ls-files --others --exclude-from=.git/info/exclude\n",
+        )?
+    }
+
+    let display_dir = if git_dir.ends_with("/") { git_dir.clone() } else { "$git_dir/" }
+    if reinit {
+        "Reinitialized existing Git repository in $display_dir\n"
+    } else {
+        "Initialized empty Git repository in $display_dir\n"
+    }
+}
+
+test "init creates repository, discovers it, reads HEAD, and reinits idempotently" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let msg = run(InitOpts {
+            target_dir: "/repo",
+            bare: false,
+            initial_branch: .None,
+        })?
+        assert msg == "Initialized empty Git repository in /repo/.git/\n"
+
+        assert std.sys.Fs.exists("/repo/.git/objects/info")?
+        assert std.sys.Fs.exists("/repo/.git/objects/pack")?
+        assert std.sys.Fs.exists("/repo/.git/refs/heads")?
+        assert std.sys.Fs.exists("/repo/.git/refs/tags")?
+        assert std.sys.Fs.exists("/repo/.git/info")?
+        assert std.sys.Fs.exists("/repo/.git/hooks")?
+        assert std.sys.Fs.read_text("/repo/.git/HEAD")? == "ref: refs/heads/main\n"
+        assert std.sys.Fs.read_text("/repo/.git/config")? == "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n"
+        assert std.sys.Fs.read_text("/repo/.git/description")? == "Unnamed repository; edit this file 'description' to name the repository.\n"
+        assert std.sys.Fs.read_text("/repo/.git/info/exclude")? == "# git ls-files --others --exclude-from=.git/info/exclude\n"
+
+        let r = bgit.repo.Repo.discover("/repo")?
+        assert r.root == "/repo"
+        assert r.git_dir == "/repo/.git"
+        let want_head = bgit.repo.Head.Sym { ref_name: "refs/heads/main" }
+        assert r.read_head()? == want_head
+
+        // Customize HEAD and config, then verify reinit is idempotent and preserves them
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/custom\n")?
+        std.sys.write_text("/repo/.git/config", "[core]\n\tbare = false\n\tcustom = yes\n")?
+        let msg2 = run(InitOpts {
+            target_dir: "/repo",
+            bare: false,
+            initial_branch: .Some("ignored"),
+        })?
+        assert msg2 == "Reinitialized existing Git repository in /repo/.git/\n"
+        assert std.sys.Fs.read_text("/repo/.git/HEAD")? == "ref: refs/heads/custom\n"
+        assert std.sys.Fs.read_text("/repo/.git/config")? == "[core]\n\tbare = false\n\tcustom = yes\n"
+        let want_custom = bgit.repo.Head.Sym { ref_name: "refs/heads/custom" }
+        assert r.read_head()? == want_custom
+    }
+}
+
+test "init honors init.defaultbranch, initial_branch override, and bare mode" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        std.sys.Fs.make_dir_all("/home/ada")?
+        std.sys.write_text("/home/ada/.gitconfig", "[init]\n\tdefaultBranch = trunk\n")?
+
+        let msg1 = run(InitOpts {
+            target_dir: "/repo_cfg",
+            bare: false,
+            initial_branch: .None,
+        })?
+        assert msg1 == "Initialized empty Git repository in /repo_cfg/.git/\n"
+        assert std.sys.Fs.read_text("/repo_cfg/.git/HEAD")? == "ref: refs/heads/trunk\n"
+
+        let msg2 = run(InitOpts {
+            target_dir: "/repo_override",
+            bare: false,
+            initial_branch: .Some("develop"),
+        })?
+        assert msg2 == "Initialized empty Git repository in /repo_override/.git/\n"
+        assert std.sys.Fs.read_text("/repo_override/.git/HEAD")? == "ref: refs/heads/develop\n"
+
+        let msg3 = run(InitOpts {
+            target_dir: "/bare.git",
+            bare: true,
+            initial_branch: .None,
+        })?
+        assert msg3 == "Initialized empty Git repository in /bare.git/\n"
+        assert std.sys.Fs.read_text("/bare.git/HEAD")? == "ref: refs/heads/trunk\n"
+        let bare_cfg = std.sys.Fs.read_text("/bare.git/config")?
+        assert bare_cfg == "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"
+        let bare_repo = bgit.repo.Repo.discover("/bare.git")?
+        assert bare_repo.git_dir == "/bare.git"
+        let want_trunk = bgit.repo.Head.Sym { ref_name: "refs/heads/trunk" }
+        assert bare_repo.read_head()? == want_trunk
+    }
+}

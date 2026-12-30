@@ -1,0 +1,283 @@
+namespace bgit.object
+
+/// Write a loose Git object under `<objects_dir>/<xx>/<38-hex>` atomically.
+/// Idempotent: returns the OID immediately if the object file already exists.
+pub fn write_loose_object(
+    objects_dir: str,
+    kind: ObjKind,
+    body: [u8],
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let oid = bgit.oid.hash_object(kind.name(), body)
+    let hex = oid.to_hex()
+    let fanout_dir = std.path.join(objects_dir, hex[0..2].clone())
+    let path = std.path.join(fanout_dir, hex[2..40].clone())
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if exists {
+        return oid
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(body.len() + 32)
+    raw.push_str(kind.name())
+    raw.push_byte(32u8)
+    raw.push_u64(body.len())
+    raw.push_byte(0u8)
+    raw.push_bytes(body)
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+
+    try {
+        std.sys.Fs.make_dir_all(fanout_dir)?
+    } catch { e => fail bgit.Error.Io { msg: "mkdir $fanout_dir: $e" } }
+    try {
+        std.sys.Fs.write_atomic(path, compressed.view_of())?
+    } catch { e => fail bgit.Error.Io { msg: "write $path: $e" } }
+    oid
+}
+
+/// Write a loose object to this object store and return its OID.
+pub fn ObjectStore.write(
+    s: ObjectStore,
+    kind: ObjKind,
+    body: [u8],
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    write_loose_object(s.objects_dir, kind, body)?
+}
+
+/// Compare two tree entries using Git's canonical tree sort order:
+/// directory entries (`mode == 0o040000`) sort as if they had an implicit trailing `'/'`.
+pub fn tree_entry_cmp(a: TreeEntry, b: TreeEntry) -> i64 {
+    let alen = a.name.len()
+    let blen = b.name.len()
+    let va_len = if a.is_dir() { alen + 1 } else { alen }
+    let vb_len = if b.is_dir() { blen + 1 } else { blen }
+    let min_len = if va_len < vb_len { va_len } else { vb_len }
+    for i in 0..min_len {
+        let ca: u8 = if i < alen { a.name.byte(i) } else { 47u8 }
+        let cb: u8 = if i < blen { b.name.byte(i) } else { 47u8 }
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+    }
+    if va_len < vb_len { return -1 }
+    if va_len > vb_len { return 1 }
+    0
+}
+
+priv fn tree_entry_ord(a: TreeEntry, b: TreeEntry) -> Ordering {
+    let c = tree_entry_cmp(a, b)
+    if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+}
+
+/// Append a mode as ASCII octal with NO leading zeros (e.g. `0o040000` -> `"40000"`).
+priv fn push_octal_mode(mut out: std.bytes.Bytes, mode: u32) {
+    if mode == 0u32 {
+        out.push_byte(48u8)
+        return
+    }
+    let started = false
+    let shifts: [u32; 11] = [30u32, 27u32, 24u32, 21u32, 18u32, 15u32, 12u32, 9u32, 6u32, 3u32, 0u32]
+    for sh in shifts {
+        let digit = ((mode >> sh) & 7u32).to_u8()
+        if started || digit != 0u8 {
+            started = true
+            out.push_byte(48u8 + digit)
+        }
+    }
+}
+
+/// Sort entries in Git tree order and encode them into a Git tree object body.
+pub fn format_tree_bytes(entries: [TreeEntry]) -> Vec<u8> {
+    let sorted = Vec.with_capacity<TreeEntry>(entries.len())
+    for e in entries {
+        sorted.push(e.clone())
+    }
+    sorted.sort_by { a, b => tree_entry_ord(a, b) }
+
+    let out = std.bytes.Bytes.with_capacity(sorted.len() * 48)
+    for e in sorted {
+        push_octal_mode(mut out, e.mode)
+        out.push_byte(32u8)
+        out.push_str(e.name)
+        out.push_byte(0u8)
+        out.push_bytes(e.oid.bytes)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_identity_line(mut out: std.bytes.Bytes, role: str, id: Identity) {
+    out.push_str(role)
+    out.push_byte(32u8)
+    out.push_str(id.name)
+    out.push_str(" <")
+    out.push_str(id.email)
+    out.push_str("> ")
+    out.push_i64(id.timestamp)
+    out.push_byte(32u8)
+    out.push_str(id.tz)
+    out.push_byte(10u8)
+}
+
+/// Encode a Git commit object body.
+pub fn format_commit_bytes(
+    tree: bgit.oid.Oid,
+    parents: [bgit.oid.Oid],
+    author: Identity,
+    committer: Identity,
+    message: str,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256 + message.len())
+    out.push_str("tree ")
+    out.push_str(tree.to_hex())
+    out.push_byte(10u8)
+    for p in parents {
+        out.push_str("parent ")
+        out.push_str(p.to_hex())
+        out.push_byte(10u8)
+    }
+    push_identity_line(mut out, "author", author)
+    push_identity_line(mut out, "committer", committer)
+    out.push_byte(10u8)
+    out.push_str(message)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode an annotated Git tag object body.
+pub fn format_tag_bytes(
+    target: bgit.oid.Oid,
+    target_kind: ObjKind,
+    tag_name: str,
+    tagger: Identity,
+    message: str,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256 + message.len())
+    out.push_str("object ")
+    out.push_str(target.to_hex())
+    out.push_byte(10u8)
+    out.push_str("type ")
+    out.push_str(target_kind.name())
+    out.push_byte(10u8)
+    out.push_str("tag ")
+    out.push_str(tag_name)
+    out.push_byte(10u8)
+    push_identity_line(mut out, "tagger", tagger)
+    out.push_byte(10u8)
+    out.push_str(message)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "tree_entry_cmp git directory trailing slash ordering" {
+    let z = bgit.oid.Oid.zero()
+    let e_dash = TreeEntry { mode: 0o100644u32, name: "foo-bar", oid: z }
+    let e_dot = TreeEntry { mode: 0o100644u32, name: "foo.txt", oid: z }
+    let e_dir = TreeEntry { mode: 0o040000u32, name: "foo", oid: z }
+    let e_under = TreeEntry { mode: 0o100644u32, name: "foo_bar", oid: z }
+    let e_file = TreeEntry { mode: 0o100644u32, name: "foo", oid: z }
+
+    // '-' (45) < '.' (46) < '/' (47) < '_' (95)
+    assert tree_entry_cmp(e_dash, e_dot) < 0
+    assert tree_entry_cmp(e_dot, e_dir) < 0
+    assert tree_entry_cmp(e_dir, e_under) < 0
+    assert tree_entry_cmp(e_dash, e_dir) < 0
+    assert tree_entry_cmp(e_dir, e_dash) > 0
+    assert tree_entry_cmp(e_dir, e_dir) == 0
+    assert tree_entry_cmp(e_file, e_dir) < 0
+}
+
+test "format_tree_bytes roundtrip with parse_tree and no leading zero on dir mode" {
+    let o1 = bgit.oid.Oid.from_hex("1111111111111111111111111111111111111111")?
+    let o2 = bgit.oid.Oid.from_hex("2222222222222222222222222222222222222222")?
+    let o3 = bgit.oid.Oid.from_hex("3333333333333333333333333333333333333333")?
+    let o4 = bgit.oid.Oid.from_hex("4444444444444444444444444444444444444444")?
+    let o5 = bgit.oid.Oid.from_hex("5555555555555555555555555555555555555555")?
+
+    // Single dir entry: check raw bytes start with "40000 foo\0" (no leading '0')
+    let single: Vec<TreeEntry> = [TreeEntry { mode: 0o040000u32, name: "foo", oid: o3 }]
+    let single_raw = format_tree_bytes(single.view_of())
+    assert single_raw.len() == 30
+    assert std.text.from_utf8_slice(single_raw.view_of()[0..9])? == "40000 foo"
+    assert single_raw[9] == 0u8
+
+    // Mixed entries given out of order
+    let entries: Vec<TreeEntry> = [
+        TreeEntry { mode: 0o120000u32, name: "foo_bar", oid: o4 },
+        TreeEntry { mode: 0o040000u32, name: "foo", oid: o3 },
+        TreeEntry { mode: 0o160000u32, name: "sub", oid: o5 },
+        TreeEntry { mode: 0o100755u32, name: "foo.txt", oid: o2 },
+        TreeEntry { mode: 0o100644u32, name: "foo-bar", oid: o1 },
+    ]
+    let raw = format_tree_bytes(entries.view_of())
+    let parsed = parse_tree(raw.view_of())?
+    assert parsed.len() == 5
+    assert parsed[0].name == "foo-bar" && parsed[0].mode == 0o100644u32 && parsed[0].oid == o1
+    assert parsed[1].name == "foo.txt" && parsed[1].mode == 0o100755u32 && parsed[1].oid == o2
+    assert parsed[2].name == "foo" && parsed[2].mode == 0o040000u32 && parsed[2].oid == o3
+    assert parsed[3].name == "foo_bar" && parsed[3].mode == 0o120000u32 && parsed[3].oid == o4
+    assert parsed[4].name == "sub" && parsed[4].mode == 0o160000u32 && parsed[4].oid == o5
+
+    // Empty tree hashes to Git's well-known empty tree OID
+    let empty_entries: Vec<TreeEntry> = []
+    let empty_raw = format_tree_bytes(empty_entries.view_of())
+    assert empty_raw.len() == 0
+    assert bgit.oid.hash_object("tree", empty_raw.view_of()).to_hex() == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+}
+
+test "format_commit_bytes roundtrip with parse_commit" {
+    let tree_oid = bgit.oid.Oid.from_hex("4b825dc642cb6eb9a060e54bf8d69288fbee4904")?
+    let p1 = bgit.oid.Oid.from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+    let p2 = bgit.oid.Oid.from_hex("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+    let author = Identity { name: "Ada Lovelace", email: "ada@ex.org", timestamp: 1700000000, tz: "+0100" }
+    let committer = Identity { name: "Grace Hopper", email: "grace@ex.org", timestamp: 1700000500, tz: "-0500" }
+    let msg = "merge feature\n\nDetailed commit body.\n"
+
+    let parents: Vec<bgit.oid.Oid> = [p1, p2]
+    let raw = format_commit_bytes(tree_oid, parents.view_of(), author, committer, msg)
+    let commit_oid = bgit.oid.hash_object("commit", raw.view_of())
+    let parsed = parse_commit(commit_oid, raw.view_of())?
+
+    assert parsed.oid == commit_oid
+    assert parsed.tree == tree_oid
+    assert parsed.parents.len() == 2
+    assert parsed.parents[0] == p1
+    assert parsed.parents[1] == p2
+    assert parsed.author == author
+    assert parsed.committer == committer
+    assert parsed.message == msg
+}
+
+test "write_loose_object and ObjectStore.write roundtrip with ObjectStore.read in MemFs" {
+    provide { std.sys.MemFs } {
+        let objects_dir = "/repo/.git/objects"
+        let body = std.bytes.of_str("hello bgit loose write\n")
+        let oid1 = write_loose_object(objects_dir, .Blob, body.view_of())?
+        // Idempotent second write returns identical OID
+        let oid2 = write_loose_object(objects_dir, .Blob, body.view_of())?
+        assert oid1 == oid2
+
+        let hex = oid1.to_hex()
+        let obj_path = std.path.join(std.path.join(objects_dir, hex[0..2].clone()), hex[2..40].clone())
+        assert std.sys.Fs.exists(obj_path)?
+
+        let store = ObjectStore.new(objects_dir)
+        defer store.close()
+
+        let read_blob = store.read(oid1)?
+        assert read_blob.kind == .Blob
+        assert std.text.from_utf8_slice(read_blob.data.view_of())? == "hello bgit loose write\n"
+
+        // Write a tree and commit via ObjectStore.write and read back
+        let tree_entries: Vec<TreeEntry> = [TreeEntry { mode: 0o100644u32, name: "hello.txt", oid: oid1 }]
+        let tree_bytes = format_tree_bytes(tree_entries.view_of())
+        let tree_oid = store.write(.Tree, tree_bytes.view_of())?
+        let read_tree = store.read(tree_oid)?
+        assert read_tree.kind == .Tree
+        let parsed_tree = parse_tree(read_tree.data.view_of())?
+        assert parsed_tree.len() == 1 && parsed_tree[0].name == "hello.txt" && parsed_tree[0].oid == oid1
+
+        let no_parents: Vec<bgit.oid.Oid> = []
+        let id = Identity { name: "Ada", email: "ada@ex.org", timestamp: 1700000000, tz: "+0000" }
+        let commit_bytes = format_commit_bytes(tree_oid, no_parents.view_of(), id, id, "initial\n")
+        let commit_oid = store.write(.Commit, commit_bytes.view_of())?
+        let read_commit = store.read(commit_oid)?
+        assert read_commit.kind == .Commit
+        let parsed_commit = parse_commit(commit_oid, read_commit.data.view_of())?
+        assert parsed_commit.tree == tree_oid && parsed_commit.subject() == "initial"
+    }
+}

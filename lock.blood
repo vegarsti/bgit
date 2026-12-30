@@ -1,0 +1,127 @@
+namespace bgit.lock
+
+pub linear struct LockFile {
+    pub target_path: str
+    pub lock_path: str
+    pub fd: std.os.Fd
+}
+
+pub fn LockFile.acquire(target_path: str) -> LockFile needs { std.sys.Fs } fails { bgit.Error } {
+    let dir = std.path.parent(target_path) ?? ""
+    if !dir.is_empty() && dir != "/" {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "mkdir $dir: $e" }
+        }
+    }
+    let lock_path = "${target_path}.lock"
+    let fd = try {
+        std.sys.Fs.open(lock_path, .CreateNew)?
+    } catch {
+        e => {
+            if e.kind == .Exists {
+                fail bgit.Error.Locked { path: lock_path.clone() }
+            }
+            fail bgit.Error.Io { msg: "open $lock_path: $e" }
+        }
+    }
+    LockFile {
+        target_path: target_path.clone(),
+        lock_path,
+        fd,
+    }
+}
+
+pub fn LockFile.write_all(lk: LockFile, bytes: [u8]) needs { std.sys.Fs } fails { bgit.Error } {
+    try {
+        std.sys.Fs.write_all(lk.fd, bytes)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write ${lk.lock_path}: $e" }
+    }
+}
+
+pub fn LockFile.commit(move lk: LockFile) needs { std.sys.Fs } fails { bgit.Error } {
+    let LockFile { target_path, lock_path, fd } = move lk
+    let _ = try std.sys.Fs.sync(fd, .Ordered)
+    try {
+        std.sys.Fs.close(move fd)?
+        std.sys.Fs.rename(lock_path, target_path)?
+    } catch {
+        e => {
+            let _ = try std.sys.Fs.remove(lock_path)
+            fail bgit.Error.Io { msg: "commit $lock_path -> $target_path: $e" }
+        }
+    }
+}
+
+pub fn LockFile.rollback(move lk: LockFile) needs { std.sys.Fs } {
+    let LockFile { target_path: _, lock_path, fd } = move lk
+    std.sys.Fs.close_quiet(move fd)
+    let _ = try std.sys.Fs.remove(lock_path)
+}
+
+pub fn write_locked(target_path: str, bytes: [u8]) needs { std.sys.Fs } fails { bgit.Error } {
+    let lk = LockFile.acquire(target_path)?
+    let write_res = try lk.write_all(bytes)
+    match move write_res {
+        .Ok(_) => LockFile.commit(move lk)?
+        .Err(e) => {
+            LockFile.rollback(move lk)
+            fail e
+        }
+    }
+}
+
+test "write_locked creates file, overwrites atomically, and cleans up lockfile" {
+    provide { std.sys.MemFs } {
+        let target = "/repo/.git/refs/heads/main"
+        write_locked(target, std.bytes.of_str("1111111111111111111111111111111111111111\n").view_of())?
+        assert std.sys.Fs.read_text(target)? == "1111111111111111111111111111111111111111\n"
+        assert !std.sys.Fs.exists("${target}.lock")?
+
+        write_locked(target, std.bytes.of_str("2222222222222222222222222222222222222222\n").view_of())?
+        assert std.sys.Fs.read_text(target)? == "2222222222222222222222222222222222222222\n"
+        assert !std.sys.Fs.exists("${target}.lock")?
+    }
+}
+
+test "double acquire returns Locked" {
+    provide { std.sys.MemFs } {
+        let target = "/repo/.git/index"
+        let lk1 = LockFile.acquire(target)?
+        let got_locked = try {
+            let lk2 = LockFile.acquire(target)?
+            LockFile.rollback(move lk2)
+            false
+        } catch {
+            bgit.Error.Locked { path } => path == "${target}.lock"
+            _ => false
+        }
+        LockFile.rollback(move lk1)
+        assert got_locked
+    }
+}
+
+test "rollback removes lockfile so re-acquire succeeds" {
+    provide { std.sys.MemFs } {
+        let target = "/repo/.git/HEAD"
+        let lk1 = LockFile.acquire(target)?
+        let held_exists = try { std.sys.Fs.exists("${target}.lock")? } catch { _ => false }
+        LockFile.rollback(move lk1)
+        assert held_exists
+        assert !std.sys.Fs.exists("${target}.lock")?
+
+        let lk2 = LockFile.acquire(target)?
+        let write_res = try lk2.write_all(std.bytes.of_str("ref: refs/heads/main\n").view_of())
+        match move write_res {
+            .Ok(_) => LockFile.commit(move lk2)?
+            .Err(e) => {
+                LockFile.rollback(move lk2)
+                fail e
+            }
+        }
+        assert std.sys.Fs.read_text(target)? == "ref: refs/heads/main\n"
+        assert !std.sys.Fs.exists("${target}.lock")?
+    }
+}

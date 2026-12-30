@@ -1,0 +1,1153 @@
+namespace bgit.transport
+
+@derive(Eq, Show)
+pub enum RemoteUrl {
+    Local { path: str }
+    Ssh { host: str, path: str, port: Option<str> }
+    Http { url: str }
+}
+
+pub struct RemoteRef {
+    pub name: str
+    pub oid: bgit.oid.Oid
+    pub peeled: Option<bgit.oid.Oid>
+}
+
+pub struct RefAdvertisement {
+    pub refs: Vec<RemoteRef>
+    pub head_symref: Option<str>
+    pub capabilities: Vec<str>
+}
+
+pub struct PushUpdate {
+    pub ref_name: str
+    pub old_oid: bgit.oid.Oid
+    pub new_oid: bgit.oid.Oid
+}
+
+pub struct PushRefStatus {
+    pub ref_name: str
+    pub ok: bool
+    pub msg: str
+}
+
+priv fn parse_ssh_authority(auth: str) -> (str, Option<str>) {
+    // Handle IPv6 bracket form like [::1]:2222 or user@[::1]:2222
+    let rbrack_opt: Option<u64> = try { .Some(std.text.find(auth, "]")?) } catch { _ => .None }
+    if rbrack_opt is .Some(rb) {
+        if rb + 1u64 < auth.len() && auth.byte(rb + 1u64) == 58u8 {
+            let host = auth[0..(rb + 1u64)].clone()
+            let port_str = auth[(rb + 2u64)..auth.len()].clone()
+            let port: Option<str> = if port_str.is_empty() { .None } else { .Some(port_str) }
+            return (host, port)
+        }
+        return (auth.clone(), .None)
+    }
+
+    // Search for ':' after '@' if present
+    let search_from: u64 = try {
+        let at = std.text.find(auth, "@")?
+        at + 1u64
+    } catch {
+        _ => 0u64
+    }
+    let colon_opt: Option<u64> = try {
+        .Some(std.text.find_from(auth, ":", search_from)?)
+    } catch {
+        _ => .None
+    }
+    match colon_opt {
+        .Some(c) => {
+            let host = auth[0..c].clone()
+            let port_str = auth[(c + 1u64)..auth.len()].clone()
+            let port: Option<str> = if port_str.is_empty() { .None } else { .Some(port_str) }
+            (host, port)
+        }
+        .None => (auth.clone(), .None)
+    }
+}
+
+pub fn parse_remote_url(raw: str) -> RemoteUrl {
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        return .Http { url: raw.clone() }
+    }
+    if raw.starts_with("file://") {
+        let rest = raw[7..raw.len()].clone()
+        if rest.starts_with("localhost/") {
+            return .Local { path: rest[9..rest.len()].clone() }
+        }
+        return .Local { path: rest }
+    }
+    if raw.starts_with("ssh://") {
+        let rest = raw[6..raw.len()].clone()
+        let slash_opt: Option<u64> = try { .Some(std.text.find(rest, "/")?) } catch { _ => .None }
+        match slash_opt {
+            .Some(sl) => {
+                let auth = rest[0..sl].clone()
+                let raw_path = rest[sl..rest.len()].clone()
+                let path = if raw_path.starts_with("/~") {
+                    raw_path[1..raw_path.len()].clone()
+                } else {
+                    raw_path
+                }
+                let (host, port) = parse_ssh_authority(auth)
+                return .Ssh { host, path, port }
+            }
+            .None => {
+                let (host, port) = parse_ssh_authority(rest)
+                return .Ssh { host, path: "", port }
+            }
+        }
+    }
+
+    // SCP-style [user@]host:path (has ':', no '/' before ':', does not start with '/' or '.')
+    if !raw.starts_with("/") && !raw.starts_with(".") {
+        let colon_opt: Option<u64> = try { .Some(std.text.find(raw, ":")?) } catch { _ => .None }
+        if colon_opt is .Some(c) && c > 0u64 {
+            let is_scheme = c + 2u64 < raw.len()
+                && raw.byte(c + 1u64) == 47u8
+                && raw.byte(c + 2u64) == 47u8
+            let before = raw[0..c].clone()
+            let has_slash_before = before.contains("/")
+            if !is_scheme && !has_slash_before {
+                let path = raw[(c + 1u64)..raw.len()].clone()
+                return .Ssh { host: before, path, port: .None }
+            }
+        }
+    }
+
+    .Local { path: raw.clone() }
+}
+
+priv fn bytes_starts_with(buf: [u8], prefix: str) -> bool {
+    let plen = prefix.len()
+    if buf.len < plen { return false }
+    for i in 0..plen {
+        if buf[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn trim_crlf_slice(buf: [u8]) -> [u8] {
+    let end = buf.len
+    while end > 0u64 && (buf[end - 1u64] == 10u8 || buf[end - 1u64] == 13u8) {
+        end = end - 1u64
+    }
+    buf[0..end]
+}
+
+pub fn parse_ref_advertisement(pkts: [bgit.pktline.Pkt]) -> RefAdvertisement fails { bgit.Error } {
+    let refs: Vec<RemoteRef> = []
+    let head_symref: Option<str> = .None
+    let capabilities: Vec<str> = []
+
+    let start: u64 = 0u64
+    // Skip Smart HTTP "# service=..." header and its terminating flush if present
+    if pkts.len > 0u64 {
+        let is_service_hdr = match pkts[0] {
+            .Data { bytes } => bytes_starts_with(bytes.view_of(), "# service=")
+            _ => false
+        }
+        if is_service_hdr {
+            start = 1u64
+            while start < pkts.len {
+                let is_fl = pkts[start] is .Flush
+                start = start + 1u64
+                if is_fl { break }
+            }
+        }
+    }
+
+    for i in start..pkts.len {
+        match pkts[i] {
+            .Flush => break
+            .Delim => {}
+            .ResponseEnd => break
+            .Data { bytes } => {
+                let raw = bytes.view_of()
+                let nul_pos: Option<u64> = .None
+                for k in 0..raw.len {
+                    if raw[k] == 0u8 {
+                        nul_pos = .Some(k)
+                        break
+                    }
+                }
+
+                let left_slice = match nul_pos {
+                    .Some(nul) => {
+                        let cap_slice = trim_crlf_slice(raw[(nul + 1u64)..raw.len])
+                        let cap_str = std.text.from_utf8_lossy(cap_slice).trim()
+                        if !cap_str.is_empty() {
+                            for cap in std.text.split_whitespace(cap_str) {
+                                if cap.starts_with("symref=HEAD:") {
+                                    head_symref = .Some(cap[12..cap.len()].clone())
+                                }
+                                capabilities.push(cap.clone())
+                            }
+                        }
+                        trim_crlf_slice(raw[0..nul])
+                    }
+                    .None => trim_crlf_slice(raw)
+                }
+
+                let left = try {
+                    std.text.from_utf8_slice(left_slice)?
+                } catch {
+                    _ => fail bgit.Error.Io { msg: "non-utf8 ref advertisement line" }
+                }
+                if left.is_empty() { continue }
+
+                let sp = try {
+                    left.find(" ")?
+                } catch {
+                    _ => fail bgit.Error.Io { msg: "malformed ref advertisement line: '$left'" }
+                }
+                let hex = left[0..sp].clone()
+                let ref_name = left[(sp + 1u64)..left.len()].trim()
+                let oid = bgit.oid.Oid.from_hex(hex)?
+
+                // Empty repository sentinel
+                if ref_name == "capabilities^{}" && oid.is_zero() {
+                    continue
+                }
+
+                // Peeled tag line attaches to the preceding ref with matching base name
+                if ref_name.ends_with("^{}") && ref_name.len() > 3u64 {
+                    let base = ref_name[0..(ref_name.len() - 3u64)].clone()
+                    let j = refs.len()
+                    while j > 0u64 {
+                        j = j - 1u64
+                        if refs[j].name == base {
+                            refs[j].peeled = .Some(oid)
+                            break
+                        }
+                    }
+                } else {
+                    refs.push(RemoteRef { name: ref_name, oid, peeled: .None })
+                }
+            }
+        }
+    }
+
+    RefAdvertisement { refs, head_symref, capabilities }
+}
+
+priv fn has_cap(adv: RefAdvertisement, name: str) -> bool {
+    for c in adv.capabilities {
+        if c == name { return true }
+    }
+    false
+}
+
+priv fn has_cap_prefix(adv: RefAdvertisement, prefix: str) -> bool {
+    for c in adv.capabilities {
+        if c.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn escape_single_quotes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 39u8 { // '\''
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn make_pipe_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+}
+
+priv fn make_command(program: str, move args: Vec<str>) -> std.sys.Command {
+    std.sys.Command {
+        program: program.clone(),
+        args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+}
+
+priv fn build_service_command(
+    parsed: RemoteUrl,
+    service: str,
+) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { bgit.Error } {
+    match parsed {
+        .Local { path } => {
+            if std.sys.which(service, .AllowScripts).is_some() {
+                let args: Vec<str> = [path.clone()]
+                make_command(service, move args)
+            } else {
+                // Fall back to `git upload-pack <path>` / `git receive-pack <path>`
+                let sub = if service.starts_with("git-") {
+                    service[4..service.len()].clone()
+                } else {
+                    service.clone()
+                }
+                let args: Vec<str> = [sub, path.clone()]
+                make_command("git", move args)
+            }
+        }
+        .Ssh { host, path, port } => {
+            if host.is_empty() || host.starts_with("-") {
+                fail bgit.Error.Usage { msg: "invalid ssh host: '$host'" }
+            }
+            let escaped_path = escape_single_quotes(path)
+            let remote_cmd = "$service '$escaped_path'"
+
+            let ssh_cmd_opt = std.sys.Env.var("GIT_SSH_COMMAND")
+            if ssh_cmd_opt is .Some(raw_ssh_cmd) {
+                let ssh_cmd = raw_ssh_cmd.trim()
+                if !ssh_cmd.is_empty() {
+                    let args: Vec<str> = ["-c", "$ssh_cmd \"$@\"", "_"]
+                    if port is .Some(p) {
+                        args.push("-p")
+                        args.push(p.clone())
+                    }
+                    args.push(host.clone())
+                    args.push(remote_cmd)
+                    return make_command("/bin/sh", move args)
+                }
+            }
+
+            let ssh_bin = match std.sys.Env.var("GIT_SSH") {
+                .Some(b) => {
+                    let t = b.trim()
+                    if t.is_empty() { "ssh" } else { t }
+                }
+                .None => "ssh"
+            }
+            let args: Vec<str> = []
+            if port is .Some(p) {
+                args.push("-p")
+                args.push(p.clone())
+            }
+            args.push(host.clone())
+            args.push(remote_cmd)
+            make_command(ssh_bin, move args)
+        }
+        .Http { .. } => {
+            fail bgit.Error.Usage { msg: "internal error: expected local or ssh remote" }
+        }
+    }
+}
+
+priv fn spawn_service(
+    cmd: std.sys.Command,
+    label: str,
+) -> std.sys.IoChild needs { std.sys.Process } fails { bgit.Error } {
+    try {
+        std.sys.spawn_io(cmd, make_pipe_options())?
+    } catch {
+        e => fail bgit.Error.Io { msg: "spawn $label: $e" }
+    }
+}
+
+priv fn write_child_all(
+    mut child: std.sys.IoChild,
+    bytes: [u8],
+    label: str,
+) fails { bgit.Error } {
+    try {
+        child.write_all(bytes)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write $label: $e" }
+    }
+}
+
+priv fn drain_child_stderr(mut child: std.sys.IoChild) -> str {
+    let err_buf = std.bytes.Bytes.new()
+    loop () {
+        let n: u64 = try { child.read_stderr_some(mut err_buf)? } catch { _ => 0u64 }
+        if n == 0u64 { break }
+        continue()
+    }
+    std.text.from_utf8_lossy(err_buf.view_of()).trim()
+}
+
+priv fn drain_child_stdout(
+    mut child: std.sys.IoChild,
+    mut out: std.bytes.Bytes,
+    label: str,
+) fails { bgit.Error } {
+    loop () {
+        let n = try {
+            child.read_stdout_some(mut out)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "read $label: $e" }
+        }
+        if n == 0u64 { break }
+        continue()
+    }
+}
+
+priv fn read_adv_from_child(
+    mut child: std.sys.IoChild,
+    label: str,
+) -> (RefAdvertisement, Vec<u8>) fails { bgit.Error } {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let pos: u64 = 0u64
+    let pkts: Vec<bgit.pktline.Pkt> = []
+
+    loop () {
+        let parsed_opt = bgit.pktline.read_pkt_from_buf(raw.view_of(), pos)?
+        match move parsed_opt {
+            .Some((pkt, next_pos)) => {
+                pos = next_pos
+                let is_flush = pkt is .Flush
+                pkts.push(move pkt)
+                if is_flush { break }
+                continue()
+            }
+            .None => {
+                let n = try {
+                    child.read_stdout_some(mut raw)?
+                } catch {
+                    e => fail bgit.Error.Io { msg: "read $label ref advertisement: $e" }
+                }
+                if n == 0u64 {
+                    let err_msg = drain_child_stderr(mut child)
+                    if !err_msg.is_empty() {
+                        fail bgit.Error.Io { msg: "$label failed: $err_msg" }
+                    }
+                    fail bgit.Error.Io { msg: "$label closed connection before ref advertisement" }
+                }
+                continue()
+            }
+        }
+    }
+
+    let adv = parse_ref_advertisement(pkts.view_of())?
+    let leftover = std.bytes.Bytes.new()
+    if pos < raw.len() {
+        leftover.push_bytes(raw.view_of()[pos..raw.len()])
+    }
+    (move adv, std.bytes.Bytes.into_vec(move leftover))
+}
+
+priv fn check_exit_ok(exit: std.sys.Exit, label: str, stderr_text: str) fails { bgit.Error } {
+    match exit {
+        .Code { code } => {
+            if code != 0u8 {
+                if !stderr_text.is_empty() {
+                    fail bgit.Error.Io { msg: "$label failed (exit $code): $stderr_text" }
+                }
+                fail bgit.Error.Io { msg: "$label failed with exit code $code" }
+            }
+        }
+        .Signal { number } => {
+            fail bgit.Error.Io { msg: "$label terminated by signal $number" }
+        }
+        .Unknown => {
+            fail bgit.Error.Io { msg: "$label exited with unknown status" }
+        }
+    }
+}
+
+priv fn clean_http_url(url: str) -> str {
+    let cur = url.clone()
+    while cur.len() > 1u64 && cur.ends_with("/") {
+        cur = cur[0..(cur.len() - 1u64)].clone()
+    }
+    cur
+}
+
+priv fn run_curl_exchange(
+    mut child: std.sys.IoChild,
+    body_opt: Option<[u8]>,
+    label: str,
+) -> (Vec<u8>, str) needs { std.sys.Process } fails { bgit.Error } {
+    if body_opt is .Some(body) {
+        if body.len > 0u64 {
+            write_child_all(mut child, body, label)?
+        }
+    }
+    child.close_stdin()
+    let out = std.bytes.Bytes.with_capacity(4096)
+    drain_child_stdout(mut child, mut out, label)?
+    let err_text = drain_child_stderr(mut child)
+    (std.bytes.Bytes.into_vec(move out), err_text)
+}
+
+priv fn curl_get_bytes(url: str) -> Vec<u8> needs { std.sys.Process } fails { bgit.Error } {
+    let args: Vec<str> = ["-sS", "-f", "-L", url.clone()]
+    let child = spawn_service(make_command("curl", move args), "curl")?
+    let res = try run_curl_exchange(mut child, .None, "curl")
+    match move res {
+        .Ok((bytes, err_text)) => {
+            let exit = try {
+                std.sys.IoChild.close_exit(move child)?
+            } catch {
+                e => fail bgit.Error.Io { msg: "wait curl: $e" }
+            }
+            check_exit_ok(exit, "curl", err_text)?
+            move bytes
+        }
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        }
+    }
+}
+
+priv fn curl_post_bytes(
+    url: str,
+    content_type: str,
+    accept: str,
+    body: [u8],
+) -> Vec<u8> needs { std.sys.Process } fails { bgit.Error } {
+    let args: Vec<str> = [
+        "-sS",
+        "-f",
+        "-L",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: $content_type",
+        "-H",
+        "Accept: $accept",
+        "--data-binary",
+        "@-",
+        url.clone(),
+    ]
+    let child = spawn_service(make_command("curl", move args), "curl")?
+    let res = try run_curl_exchange(mut child, .Some(body), "curl")
+    match move res {
+        .Ok((bytes, err_text)) => {
+            let exit = try {
+                std.sys.IoChild.close_exit(move child)?
+            } catch {
+                e => fail bgit.Error.Io { msg: "wait curl: $e" }
+            }
+            check_exit_ok(exit, "curl", err_text)?
+            move bytes
+        }
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        }
+    }
+}
+
+priv fn http_get_adv(url: str, service: str) -> RefAdvertisement needs { std.sys.Process } fails { bgit.Error } {
+    let base = clean_http_url(url)
+    let raw = curl_get_bytes("${base}/info/refs?service=${service}")?
+    let pkts = bgit.pktline.parse_pkts(raw.view_of())?
+    parse_ref_advertisement(pkts.view_of())?
+}
+
+priv fn ls_remote_child_exchange(
+    mut child: std.sys.IoChild,
+) -> (RefAdvertisement, str) needs { std.sys.Process } fails { bgit.Error } {
+    let (adv, _) = read_adv_from_child(mut child, "git-upload-pack")?
+    let flush_buf = std.bytes.Bytes.with_capacity(4)
+    bgit.pktline.push_flush(mut flush_buf)
+    let _ = try child.write_all(flush_buf.view_of())
+    child.close_stdin()
+    let err_text = drain_child_stderr(mut child)
+    (move adv, err_text)
+}
+
+pub fn ls_remote(url: str) -> RefAdvertisement needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bgit.Error } {
+    let parsed = parse_remote_url(url)
+    match parsed {
+        .Http { url: http_url } => http_get_adv(http_url, "git-upload-pack")?
+        _ => {
+            let cmd = build_service_command(parsed, "git-upload-pack")?
+            let child = spawn_service(cmd, "git-upload-pack")?
+            let res = try ls_remote_child_exchange(mut child)
+            match move res {
+                .Ok((adv, err_text)) => {
+                    let exit = try {
+                        std.sys.IoChild.close_exit(move child)?
+                    } catch {
+                        e => fail bgit.Error.Io { msg: "wait git-upload-pack: $e" }
+                    }
+                    check_exit_ok(exit, "git-upload-pack", err_text)?
+                    move adv
+                }
+                .Err(e) => {
+                    std.sys.IoChild.abort(move child)
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+priv fn build_upload_pack_request(
+    adv: RefAdvertisement,
+    wants: [bgit.oid.Oid],
+    local_haves: [bgit.oid.Oid],
+) -> (Vec<u8>, bool) {
+    let use_sideband_64k = has_cap(adv, "side-band-64k")
+    let use_sideband = use_sideband_64k || has_cap(adv, "side-band")
+
+    let caps: Vec<str> = []
+    if use_sideband_64k {
+        caps.push("side-band-64k")
+    } else if use_sideband {
+        caps.push("side-band")
+    }
+    if has_cap(adv, "ofs-delta") {
+        caps.push("ofs-delta")
+    }
+    if has_cap_prefix(adv, "agent=") {
+        caps.push("agent=bgit/0.4.0")
+    }
+    let cap_str = std.text.join(caps, " ")
+
+    let req = std.bytes.Bytes.with_capacity(wants.len * 52u64 + 256u64)
+    let want_set = Set.new<bgit.oid.Oid>()
+    for i in 0..wants.len {
+        let w = wants[i]
+        let _ = want_set.insert(w)
+        if i == 0u64 && !cap_str.is_empty() {
+            bgit.pktline.push_pkt_str(mut req, "want ${w.to_hex()} ${cap_str}\n")
+        } else {
+            bgit.pktline.push_pkt_str(mut req, "want ${w.to_hex()}\n")
+        }
+    }
+    bgit.pktline.push_flush(mut req)
+
+    // Send up to 64 deduplicated local haves (skipping zero OIDs and OIDs we are wanting)
+    let seen_haves = Set.new<bgit.oid.Oid>()
+    let have_count: u64 = 0u64
+    for h in local_haves {
+        if have_count >= 64u64 { break }
+        if h.is_zero() || want_set.contains(h) { continue }
+        if seen_haves.insert(h) {
+            bgit.pktline.push_pkt_str(mut req, "have ${h.to_hex()}\n")
+            have_count = have_count + 1u64
+        }
+    }
+    bgit.pktline.push_pkt_str(mut req, "done\n")
+    (std.bytes.Bytes.into_vec(move req), use_sideband)
+}
+
+priv fn is_ack_or_nak(bytes: [u8]) -> bool {
+    if bytes_starts_with(bytes, "ACK ") { return true }
+    let trimmed = trim_crlf_slice(bytes)
+    trimmed.len == 3u64 && trimmed[0] == 78u8 && trimmed[1] == 65u8 && trimmed[2] == 75u8 // "NAK"
+}
+
+priv fn parse_upload_pack_response(
+    resp: [u8],
+    use_sideband: bool,
+) -> (Vec<u8>, str) fails { bgit.Error } {
+    let pos: u64 = 0u64
+    loop () {
+        if pos >= resp.len { break }
+        if !use_sideband
+            && pos + 4u64 <= resp.len
+            && resp[pos] == 80u8
+            && resp[pos + 1u64] == 65u8
+            && resp[pos + 2u64] == 67u8
+            && resp[pos + 3u64] == 75u8
+        {
+            break
+        }
+        let pkt_opt = bgit.pktline.read_pkt_from_buf(resp, pos)?
+        match move pkt_opt {
+            .None => break
+            .Some((pkt, next_pos)) => {
+                match pkt {
+                    .Data { bytes } => {
+                        let bv = bytes.view_of()
+                        if bytes_starts_with(bv, "ERR ") {
+                            let emsg = std.text.from_utf8_lossy(bv[4..bv.len]).trim()
+                            fail bgit.Error.Io { msg: "remote error: $emsg" }
+                        }
+                        if is_ack_or_nak(bv) {
+                            pos = next_pos
+                            continue()
+                        }
+                        // First non-ACK/NAK packet belongs to sideband stream
+                        break
+                    }
+                    .Flush => {
+                        pos = next_pos
+                        continue()
+                    }
+                    .Delim => {
+                        pos = next_pos
+                        continue()
+                    }
+                    .ResponseEnd => {
+                        pos = next_pos
+                        continue()
+                    }
+                }
+            }
+        }
+    }
+
+    if pos >= resp.len {
+        return ([], "")
+    }
+    let tail = resp[pos..resp.len]
+    if use_sideband {
+        let sb_pkts = bgit.pktline.parse_pkts(tail)?
+        let sb = bgit.pktline.demux_sideband(sb_pkts.view_of())
+        if sb.error is .Some(err) {
+            fail bgit.Error.Io { msg: "remote error: ${err.trim()}" }
+        }
+        return (move sb.pack_bytes, move sb.progress)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(tail.len)
+    out.push_bytes(tail)
+    (std.bytes.Bytes.into_vec(move out), "")
+}
+
+priv fn dedup_nonzero_oids(raw: [bgit.oid.Oid]) -> Vec<bgit.oid.Oid> {
+    let seen = Set.new<bgit.oid.Oid>()
+    let out: Vec<bgit.oid.Oid> = []
+    for o in raw {
+        if !o.is_zero() && seen.insert(o) {
+            out.push(o)
+        }
+    }
+    move out
+}
+
+priv fn fetch_child_exchange(
+    mut child: std.sys.IoChild,
+    local_haves: [bgit.oid.Oid],
+    want_fn: (RefAdvertisement) -> Vec<bgit.oid.Oid>,
+) -> (RefAdvertisement, Vec<u8>, str, str) needs { std.sys.Process } fails { bgit.Error } {
+    let (adv, leftover) = read_adv_from_child(mut child, "git-upload-pack")?
+    let raw_wants = want_fn(adv)
+    let wants = dedup_nonzero_oids(raw_wants.view_of())
+
+    if wants.len() == 0u64 {
+        let flush_buf = std.bytes.Bytes.with_capacity(4)
+        bgit.pktline.push_flush(mut flush_buf)
+        let _ = try child.write_all(flush_buf.view_of())
+        child.close_stdin()
+        let err_text = drain_child_stderr(mut child)
+        return (move adv, [], "", err_text)
+    }
+
+    let (req_bytes, use_sideband) = build_upload_pack_request(adv, wants.view_of(), local_haves)
+    write_child_all(mut child, req_bytes.view_of(), "git-upload-pack")?
+    child.close_stdin()
+
+    let resp_buf = std.bytes.Bytes.with_capacity(leftover.len() + 8192u64)
+    if leftover.len() > 0u64 {
+        resp_buf.push_bytes(leftover.view_of())
+    }
+    drain_child_stdout(mut child, mut resp_buf, "git-upload-pack")?
+    let err_text = drain_child_stderr(mut child)
+
+    let (pack_bytes, progress) = parse_upload_pack_response(resp_buf.view_of(), use_sideband)?
+    (move adv, move pack_bytes, move progress, err_text)
+}
+
+pub fn fetch_with_filter(
+    url: str,
+    local_haves: [bgit.oid.Oid],
+    want_fn: (RefAdvertisement) -> Vec<bgit.oid.Oid>,
+) -> (RefAdvertisement, Vec<u8>, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bgit.Error } {
+    let parsed = parse_remote_url(url)
+    match parsed {
+        .Http { url: http_url } => {
+            let adv = http_get_adv(http_url, "git-upload-pack")?
+            let raw_wants = want_fn(adv)
+            let wants = dedup_nonzero_oids(raw_wants.view_of())
+            if wants.len() == 0u64 {
+                return (move adv, [], "")
+            }
+            let (req_bytes, use_sideband) = build_upload_pack_request(adv, wants.view_of(), local_haves)
+            let base = clean_http_url(http_url)
+            let resp = curl_post_bytes(
+                "${base}/git-upload-pack",
+                "application/x-git-upload-pack-request",
+                "application/x-git-upload-pack-result",
+                req_bytes.view_of(),
+            )?
+            let (pack_bytes, progress) = parse_upload_pack_response(resp.view_of(), use_sideband)?
+            (move adv, move pack_bytes, move progress)
+        }
+        _ => {
+            let cmd = build_service_command(parsed, "git-upload-pack")?
+            let child = spawn_service(cmd, "git-upload-pack")?
+            let res = try fetch_child_exchange(mut child, local_haves, want_fn)
+            match move res {
+                .Ok((adv, pack_bytes, progress, err_text)) => {
+                    let exit = try {
+                        std.sys.IoChild.close_exit(move child)?
+                    } catch {
+                        e => fail bgit.Error.Io { msg: "wait git-upload-pack: $e" }
+                    }
+                    check_exit_ok(exit, "git-upload-pack", err_text)?
+                    (move adv, move pack_bytes, move progress)
+                }
+                .Err(e) => {
+                    std.sys.IoChild.abort(move child)
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+pub fn fetch_pack(
+    url: str,
+    local_haves: [bgit.oid.Oid],
+    want_oids: [bgit.oid.Oid],
+    adv_in: Option<RefAdvertisement>,
+) -> (RefAdvertisement, Vec<u8>, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bgit.Error } {
+    let parsed = parse_remote_url(url)
+    if parsed is .Http { url: http_url } && adv_in is .Some(pre_adv) {
+        let wants = dedup_nonzero_oids(want_oids)
+        if wants.len() == 0u64 {
+            return (pre_adv.clone(), [], "")
+        }
+        let (req_bytes, use_sideband) = build_upload_pack_request(pre_adv, wants.view_of(), local_haves)
+        let base = clean_http_url(http_url)
+        let resp = curl_post_bytes(
+            "${base}/git-upload-pack",
+            "application/x-git-upload-pack-request",
+            "application/x-git-upload-pack-result",
+            req_bytes.view_of(),
+        )?
+        let (pack_bytes, progress) = parse_upload_pack_response(resp.view_of(), use_sideband)?
+        return (pre_adv.clone(), move pack_bytes, move progress)
+    }
+    fetch_with_filter(url, local_haves) { _ =>
+        dedup_nonzero_oids(want_oids)
+    }?
+}
+
+priv fn build_empty_pack_v2() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("PACK")
+    out.push_u32_be(2u32)
+    out.push_u32_be(0u32)
+    let h = std.crypto.Sha1.new()
+    h.update(out.view_of())
+    let sha = h.finish()
+    out.push_bytes(sha)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_receive_pack_request(
+    adv: RefAdvertisement,
+    updates: [PushUpdate],
+    pack_bytes: [u8],
+) -> (Vec<u8>, bool, bool) {
+    let want_report = has_cap(adv, "report-status")
+    let use_sideband = has_cap(adv, "side-band-64k")
+
+    let caps: Vec<str> = []
+    if want_report {
+        caps.push("report-status")
+    }
+    if use_sideband {
+        caps.push("side-band-64k")
+    }
+    if has_cap_prefix(adv, "agent=") {
+        caps.push("agent=bgit/0.4.0")
+    }
+    let cap_str = std.text.join(caps, " ")
+
+    let needs_pack = false
+    for u in updates {
+        if !u.new_oid.is_zero() {
+            needs_pack = true
+            break
+        }
+    }
+
+    let req = std.bytes.Bytes.with_capacity(updates.len * 128u64 + pack_bytes.len + 64u64)
+    for i in 0..updates.len {
+        let u = updates[i]
+        let line = std.bytes.Bytes.with_capacity(128)
+        line.push_str(u.old_oid.to_hex())
+        line.push_byte(32u8)
+        line.push_str(u.new_oid.to_hex())
+        line.push_byte(32u8)
+        line.push_str(u.ref_name)
+        if i == 0u64 && !cap_str.is_empty() {
+            line.push_byte(0u8)
+            line.push_str(cap_str)
+        }
+        line.push_byte(10u8)
+        bgit.pktline.push_pkt(mut req, line.view_of())
+    }
+    bgit.pktline.push_flush(mut req)
+
+    if needs_pack {
+        if pack_bytes.len > 0u64 {
+            req.push_bytes(pack_bytes)
+        } else {
+            let empty_pack = build_empty_pack_v2()
+            req.push_bytes(empty_pack.view_of())
+        }
+    }
+
+    (std.bytes.Bytes.into_vec(move req), want_report, use_sideband)
+}
+
+priv fn synth_ok_statuses(updates: [PushUpdate]) -> Vec<PushRefStatus> {
+    let out: Vec<PushRefStatus> = []
+    for u in updates {
+        out.push(PushRefStatus { ref_name: u.ref_name.clone(), ok: true, msg: "" })
+    }
+    move out
+}
+
+priv fn parse_report_status_pkts(
+    raw: [u8],
+    updates: [PushUpdate],
+) -> Vec<PushRefStatus> fails { bgit.Error } {
+    if raw.len == 0u64 {
+        return synth_ok_statuses(updates)
+    }
+    let pkts = bgit.pktline.parse_pkts(raw)?
+    let statuses: Vec<PushRefStatus> = []
+    for pkt in pkts {
+        match pkt {
+            .Flush => break
+            .Delim => {}
+            .ResponseEnd => break
+            .Data { bytes } => {
+                let line = std.text.from_utf8_lossy(bytes.view_of()).trim()
+                if line.starts_with("unpack ") {
+                    let st = line[7..line.len()].trim()
+                    if st != "ok" {
+                        fail bgit.Error.Io { msg: "remote unpack failed: $st" }
+                    }
+                } else if line.starts_with("ok ") {
+                    let ref_name = line[3..line.len()].trim()
+                    statuses.push(PushRefStatus { ref_name, ok: true, msg: "" })
+                } else if line.starts_with("ng ") {
+                    let rest = line[3..line.len()].trim()
+                    let sp_opt: Option<u64> = try { .Some(rest.find(" ")?) } catch { _ => .None }
+                    match sp_opt {
+                        .Some(sp) => {
+                            let ref_name = rest[0..sp].clone()
+                            let reason = rest[(sp + 1u64)..rest.len()].trim()
+                            statuses.push(PushRefStatus { ref_name, ok: false, msg: reason })
+                        }
+                        .None => {
+                            statuses.push(PushRefStatus { ref_name: rest, ok: false, msg: "rejected" })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move statuses
+}
+
+priv fn parse_receive_pack_response(
+    resp: [u8],
+    updates: [PushUpdate],
+    want_report: bool,
+    use_sideband: bool,
+) -> (Vec<PushRefStatus>, str) fails { bgit.Error } {
+    if !want_report && !use_sideband {
+        return (synth_ok_statuses(updates), "")
+    }
+    if use_sideband {
+        if resp.len == 0u64 {
+            return (synth_ok_statuses(updates), "")
+        }
+        let outer = bgit.pktline.parse_pkts(resp)?
+        let sb = bgit.pktline.demux_sideband(outer.view_of())
+        if sb.error is .Some(err) {
+            fail bgit.Error.Io { msg: "remote error: ${err.trim()}" }
+        }
+        let statuses = parse_report_status_pkts(sb.pack_bytes.view_of(), updates)?
+        return (move statuses, move sb.progress)
+    }
+    let statuses = parse_report_status_pkts(resp, updates)?
+    (move statuses, "")
+}
+
+priv fn push_child_exchange(
+    mut child: std.sys.IoChild,
+    updates: [PushUpdate],
+    pack_bytes: [u8],
+) -> (Vec<PushRefStatus>, str, str) needs { std.sys.Process } fails { bgit.Error } {
+    let (adv, leftover) = read_adv_from_child(mut child, "git-receive-pack")?
+    let (req_bytes, want_report, use_sideband) = build_receive_pack_request(adv, updates, pack_bytes)
+    write_child_all(mut child, req_bytes.view_of(), "git-receive-pack")?
+    child.close_stdin()
+
+    let resp_buf = std.bytes.Bytes.with_capacity(leftover.len() + 1024u64)
+    if leftover.len() > 0u64 {
+        resp_buf.push_bytes(leftover.view_of())
+    }
+    drain_child_stdout(mut child, mut resp_buf, "git-receive-pack")?
+    let err_text = drain_child_stderr(mut child)
+
+    let (statuses, progress) = parse_receive_pack_response(
+        resp_buf.view_of(),
+        updates,
+        want_report,
+        use_sideband,
+    )?
+    (move statuses, move progress, err_text)
+}
+
+pub fn push_pack(
+    url: str,
+    updates: [PushUpdate],
+    pack_bytes: [u8],
+) -> (Vec<PushRefStatus>, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bgit.Error } {
+    if updates.len == 0u64 {
+        return ([], "")
+    }
+    let parsed = parse_remote_url(url)
+    match parsed {
+        .Http { url: http_url } => {
+            let adv = http_get_adv(http_url, "git-receive-pack")?
+            let (req_bytes, want_report, use_sideband) = build_receive_pack_request(adv, updates, pack_bytes)
+            let base = clean_http_url(http_url)
+            let resp = curl_post_bytes(
+                "${base}/git-receive-pack",
+                "application/x-git-receive-pack-request",
+                "application/x-git-receive-pack-result",
+                req_bytes.view_of(),
+            )?
+            parse_receive_pack_response(resp.view_of(), updates, want_report, use_sideband)?
+        }
+        _ => {
+            let cmd = build_service_command(parsed, "git-receive-pack")?
+            let child = spawn_service(cmd, "git-receive-pack")?
+            let res = try push_child_exchange(mut child, updates, pack_bytes)
+            match move res {
+                .Ok((statuses, progress, err_text)) => {
+                    let exit = try {
+                        std.sys.IoChild.close_exit(move child)?
+                    } catch {
+                        e => fail bgit.Error.Io { msg: "wait git-receive-pack: $e" }
+                    }
+                    let any_ng = false
+                    for s in statuses {
+                        if !s.ok {
+                            any_ng = true
+                            break
+                        }
+                    }
+                    if !any_ng {
+                        check_exit_ok(exit, "git-receive-pack", err_text)?
+                    }
+                    (move statuses, move progress)
+                }
+                .Err(e) => {
+                    std.sys.IoChild.abort(move child)
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+// --- Unit tests ---
+
+priv fn make_data_pkt_bytes(parts: [u8]) -> bgit.pktline.Pkt {
+    let b = std.bytes.Bytes.with_capacity(parts.len)
+    b.push_bytes(parts)
+    bgit.pktline.Pkt.Data { bytes: std.bytes.Bytes.into_vec(move b) }
+}
+
+test "transport parse_remote_url handles local file scp ssh and https" {
+    let u_local = parse_remote_url("/srv/git/repo.git")
+    assert u_local == RemoteUrl.Local { path: "/srv/git/repo.git" }
+
+    let u_rel = parse_remote_url("./sub/host:repo")
+    assert u_rel == RemoteUrl.Local { path: "./sub/host:repo" }
+
+    let u_dir_colon = parse_remote_url("dir/host:repo")
+    assert u_dir_colon == RemoteUrl.Local { path: "dir/host:repo" }
+
+    let u_file = parse_remote_url("file:///tmp/myrepo.git")
+    assert u_file == RemoteUrl.Local { path: "/tmp/myrepo.git" }
+
+    let u_file_host = parse_remote_url("file://localhost/tmp/myrepo.git")
+    assert u_file_host == RemoteUrl.Local { path: "/tmp/myrepo.git" }
+
+    let u_scp = parse_remote_url("git@github.com:org/repo.git")
+    assert u_scp == RemoteUrl.Ssh { host: "git@github.com", path: "org/repo.git", port: .None }
+
+    let u_ssh = parse_remote_url("ssh://git@example.org:2222/srv/repo.git")
+    assert u_ssh == RemoteUrl.Ssh { host: "git@example.org", path: "/srv/repo.git", port: .Some("2222") }
+
+    let u_ssh_tilde = parse_remote_url("ssh://alice@host/~alice/repo.git")
+    assert u_ssh_tilde == RemoteUrl.Ssh { host: "alice@host", path: "~alice/repo.git", port: .None }
+
+    let u_https = parse_remote_url("https://github.com/org/repo.git")
+    assert u_https == RemoteUrl.Http { url: "https://github.com/org/repo.git" }
+
+    let u_http = parse_remote_url("http://127.0.0.1:8080/repo.git")
+    assert u_http == RemoteUrl.Http { url: "http://127.0.0.1:8080/repo.git" }
+}
+
+test "transport parse_ref_advertisement normal refs peeled tags and symref" {
+    let oid_main = bgit.oid.Oid.from_hex("1111111111111111111111111111111111111111")?
+    let oid_tag = bgit.oid.Oid.from_hex("2222222222222222222222222222222222222222")?
+    let oid_peeled = bgit.oid.Oid.from_hex("3333333333333333333333333333333333333333")?
+
+    let line0 = std.bytes.Bytes.new()
+    line0.push_str("${oid_main.to_hex()} HEAD")
+    line0.push_byte(0u8)
+    line0.push_str("multi_ack side-band-64k ofs-delta symref=HEAD:refs/heads/main agent=git/2.45\n")
+
+    let pkts: Vec<bgit.pktline.Pkt> = [
+        make_data_pkt_bytes(std.bytes.of_str("# service=git-upload-pack\n").view_of()),
+        bgit.pktline.Pkt.Flush,
+        make_data_pkt_bytes(line0.view_of()),
+        make_data_pkt_bytes(std.bytes.of_str("${oid_main.to_hex()} refs/heads/main\n").view_of()),
+        make_data_pkt_bytes(std.bytes.of_str("${oid_tag.to_hex()} refs/tags/v1.0\n").view_of()),
+        make_data_pkt_bytes(std.bytes.of_str("${oid_peeled.to_hex()} refs/tags/v1.0^{}\n").view_of()),
+        bgit.pktline.Pkt.Flush,
+    ]
+
+    let adv = parse_ref_advertisement(pkts.view_of())?
+    assert adv.head_symref == .Some("refs/heads/main")
+    assert adv.capabilities.contains("side-band-64k")
+    assert adv.capabilities.contains("ofs-delta")
+    assert adv.refs.len() == 3u64
+    assert adv.refs[0].name == "HEAD" && adv.refs[0].oid == oid_main && adv.refs[0].peeled.is_none()
+    assert adv.refs[1].name == "refs/heads/main" && adv.refs[1].oid == oid_main
+    assert adv.refs[2].name == "refs/tags/v1.0" && adv.refs[2].oid == oid_tag && adv.refs[2].peeled == .Some(oid_peeled)
+}
+
+test "transport parse_ref_advertisement empty repo sentinel" {
+    let zero = bgit.oid.Oid.zero()
+    let line0 = std.bytes.Bytes.new()
+    line0.push_str("${zero.to_hex()} capabilities^{}")
+    line0.push_byte(0u8)
+    line0.push_str("report-status delete-refs side-band-64k agent=git/2.45\n")
+
+    let pkts: Vec<bgit.pktline.Pkt> = [
+        make_data_pkt_bytes(line0.view_of()),
+        bgit.pktline.Pkt.Flush,
+    ]
+
+    let adv = parse_ref_advertisement(pkts.view_of())?
+    assert adv.refs.len() == 0u64
+    assert adv.head_symref.is_none()
+    assert adv.capabilities.contains("report-status")
+    assert adv.capabilities.contains("delete-refs")
+    assert adv.capabilities.contains("side-band-64k")
+}

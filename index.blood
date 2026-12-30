@@ -1,0 +1,218 @@
+namespace bgit.index
+
+pub struct IndexEntry {
+    pub ctime_s: u32
+    pub ctime_ns: u32
+    pub mtime_s: u32
+    pub mtime_ns: u32
+    pub dev: u32
+    pub ino: u32
+    pub mode: u32
+    pub uid: u32
+    pub gid: u32
+    pub file_size: u32
+    pub oid: bgit.oid.Oid
+    pub flags: u16
+    pub stage: u8
+    pub path: str
+}
+
+pub struct CacheTree {
+    pub name: str
+    pub entry_count: i64
+    pub oid: Option<bgit.oid.Oid>
+    pub children: Vec<CacheTree>
+}
+
+pub struct ParsedIndex {
+    pub entries: Vec<IndexEntry>
+    pub cache_tree: Option<CacheTree>
+}
+
+/// Read and parse `.git/index` including the `TREE` cache extension via zero-copy `mmap_ro_os`.
+pub fn read_index_full(git_dir: str) -> ParsedIndex needs { std.sys.Fs } fails { bgit.Error } {
+    let path = std.path.join(git_dir, "index")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return ParsedIndex { entries: [], cache_tree: .None } }
+    let mapped = try {
+        std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    } catch { e => fail bgit.Error.Io { msg: "mmap index: $e" } }
+    defer { let _ = try std.ReadMap.close(move mapped) }
+    parse_index_full(mapped.view_of())?
+}
+
+/// Read and parse `.git/index` (supports versions 2, 3, and 4).
+pub fn read_index(git_dir: str) -> Vec<IndexEntry> needs { std.sys.Fs } fails { bgit.Error } {
+    read_index_full(git_dir)?.entries
+}
+
+priv fn parse_cache_tree_node(ext: [u8], pos: u64) -> Option<(CacheTree, u64)> {
+    if pos >= ext.len { return .None }
+    // NUL-terminated path component
+    let nul = pos
+    loop (k: u64 = pos) {
+        if k >= ext.len { return .None }
+        if ext[k] == 0u8 { nul = k; break }
+        continue(k + 1)
+    }
+    let name = try { std.text.from_utf8_slice(ext[pos..nul])? } catch { _ => return .None }
+    let p = nul + 1
+
+    // Space-separated entry_count (may be -1)
+    let sp = p
+    loop (k: u64 = p) {
+        if k >= ext.len { return .None }
+        if ext[k] == 32u8 { sp = k; break }
+        continue(k + 1)
+    }
+    let ec_str = try { std.text.from_utf8_slice(ext[p..sp])? } catch { _ => return .None }
+    let entry_count = std.num.parse_i64(ec_str) ?? -1
+    p = sp + 1
+
+    // Newline-terminated subtree_count
+    let nl = p
+    loop (k: u64 = p) {
+        if k >= ext.len { return .None }
+        if ext[k] == 10u8 { nl = k; break }
+        continue(k + 1)
+    }
+    let sc_str = try { std.text.from_utf8_slice(ext[p..nl])? } catch { _ => return .None }
+    let subtree_count = std.num.parse_u64(sc_str) ?? 0
+    p = nl + 1
+
+    let oid: Option<bgit.oid.Oid> = if entry_count >= 0 {
+        if p + 20 > ext.len { return .None }
+        let o = try { bgit.oid.Oid.from_slice(ext, p)? } catch { _ => return .None }
+        p = p + 20
+        .Some(o)
+    } else {
+        .None
+    }
+
+    let children = Vec.with_capacity<CacheTree>(subtree_count)
+    for _ in 0..subtree_count {
+        let .Some((child, next_p)) = parse_cache_tree_node(ext, p) else { return .None }
+        children.push(move child)
+        p = next_p
+    }
+    .Some((CacheTree { name, entry_count, oid, children }, p))
+}
+
+pub fn parse_index(data: [u8]) -> Vec<IndexEntry> fails { bgit.Error } {
+    parse_index_full(data)?.entries
+}
+
+pub fn parse_index_full(data: [u8]) -> ParsedIndex fails { bgit.Error } {
+    if data.len < 12 {
+        fail bgit.Error.BadIndex { msg: "index too short" }
+    }
+    // Signature: "DIRC"
+    if data[0] != 68u8 || data[1] != 73u8 || data[2] != 82u8 || data[3] != 67u8 {
+        fail bgit.Error.BadIndex { msg: "bad DIRC signature" }
+    }
+    let version = bgit.oid.read_u32_be(data, 4)
+    if version < 2u32 || version > 4u32 {
+        fail bgit.Error.BadIndex { msg: "unsupported index version $version" }
+    }
+    let count = bgit.oid.read_u32_be(data, 8).to_u64()
+    let entries = Vec.with_capacity<IndexEntry>(count)
+    let prev_path = ""
+    let pos: u64 = 12
+
+    for _ in 0..count {
+        if pos + 62 > data.len {
+            fail bgit.Error.BadIndex { msg: "truncated index entry" }
+        }
+        let entry_start = pos
+        let ctime_s = bgit.oid.read_u32_be(data, pos)
+        let ctime_ns = bgit.oid.read_u32_be(data, pos + 4)
+        let mtime_s = bgit.oid.read_u32_be(data, pos + 8)
+        let mtime_ns = bgit.oid.read_u32_be(data, pos + 12)
+        let dev = bgit.oid.read_u32_be(data, pos + 16)
+        let ino = bgit.oid.read_u32_be(data, pos + 20)
+        let mode = bgit.oid.read_u32_be(data, pos + 24)
+        let uid = bgit.oid.read_u32_be(data, pos + 28)
+        let gid = bgit.oid.read_u32_be(data, pos + 32)
+        let file_size = bgit.oid.read_u32_be(data, pos + 36)
+        let oid = bgit.oid.Oid.from_slice(data, pos + 40)?
+        let flags = bgit.oid.read_u16_be(data, pos + 60)
+        let stage = ((flags >> 12) & 3u16).to_u8()
+        let extended = (flags & 0x4000u16) != 0u16
+        pos = pos + 62
+        if version >= 3u32 && extended {
+            if pos + 2 > data.len { fail bgit.Error.BadIndex { msg: "truncated v3 extended flags" } }
+            pos = pos + 2
+        }
+
+        let path = ""
+        if version == 4u32 {
+            // Prefix-compressed path: varint strip_len + NUL-terminated suffix
+            let strip_len: u64 = 0
+            loop (cur: u64 = pos, acc: u64 = 0) {
+                if cur >= data.len { fail bgit.Error.BadIndex { msg: "truncated v4 varint" } }
+                let b = data[cur]
+                let next_acc = (acc << 7) | (b & 0x7fu8).to_u64()
+                if (b & 0x80u8) == 0u8 {
+                    pos = cur + 1
+                    strip_len = next_acc
+                    break
+                }
+                continue(cur + 1, next_acc + 1)
+            }
+            let nul = pos
+            loop (k: u64 = pos) {
+                if k >= data.len { fail bgit.Error.BadIndex { msg: "truncated v4 path" } }
+                if data[k] == 0u8 { nul = k; break }
+                continue(k + 1)
+            }
+            let suffix = try { std.text.from_utf8_slice(data[pos..nul])? } catch { _ => fail bgit.Error.BadIndex { msg: "non-utf8 v4 path" } }
+            let keep = if strip_len <= prev_path.len() { prev_path.len() - strip_len } else { 0 }
+            path = "${prev_path[0..keep]}$suffix"
+            pos = nul + 1
+        } else {
+            // v2 / v3: NUL-terminated path padded to 8-byte boundary from entry_start
+            let nul = pos
+            loop (k: u64 = pos) {
+                if k >= data.len { fail bgit.Error.BadIndex { msg: "truncated entry path" } }
+                if data[k] == 0u8 { nul = k; break }
+                continue(k + 1)
+            }
+            path = try { std.text.from_utf8_slice(data[pos..nul])? } catch { _ => fail bgit.Error.BadIndex { msg: "non-utf8 entry path" } }
+            let raw_len = (nul - entry_start) + 1
+            let pad = (8 - (raw_len % 8)) % 8
+            pos = nul + 1 + pad
+        }
+
+        if version == 4u32 {
+            prev_path = path.clone()
+        }
+        entries.push(IndexEntry {
+            ctime_s, ctime_ns, mtime_s, mtime_ns,
+            dev, ino, mode, uid, gid, file_size,
+            oid, flags, stage, path,
+        })
+    }
+    // Parse optional index extensions (specifically "TREE" cache) before trailing 20-byte checksum
+    let cache_tree: Option<CacheTree> = .None
+    let limit = if data.len >= 20 { data.len - 20 } else { data.len }
+    loop () {
+        if pos + 8 > limit { break }
+        let s0 = data[pos]
+        let s1 = data[pos + 1]
+        let s2 = data[pos + 2]
+        let s3 = data[pos + 3]
+        let ext_len = bgit.oid.read_u32_be(data, pos + 4).to_u64()
+        let ext_start = pos + 8
+        if ext_start + ext_len > limit { break }
+        // "TREE" = 84, 82, 69, 69
+        if s0 == 84u8 && s1 == 82u8 && s2 == 69u8 && s3 == 69u8 {
+            if parse_cache_tree_node(data[ext_start..(ext_start + ext_len)], 0) is .Some((ct, _)) {
+                cache_tree = .Some(move ct)
+            }
+            break
+        }
+        pos = ext_start + ext_len
+        continue()
+    }
+    ParsedIndex { entries: move entries, cache_tree }
+}

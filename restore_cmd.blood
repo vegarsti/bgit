@@ -1,0 +1,461 @@
+namespace bgit.restore_cmd
+
+pub struct RestoreOpts {
+    pub staged: bool
+    pub worktree: bool
+    pub source: Option<str>
+    pub paths: Vec<str>
+}
+
+priv fn collect_tree_matches(
+    mut store: bgit.object.ObjectStore,
+    tree_oid: bgit.oid.Oid,
+    rel: str,
+    mut source_entries: Map<str, bgit.object.FlatEntry>,
+    mut matched_set: Set<str>,
+) -> bool needs { std.sys.Fs } fails { bgit.Error } {
+    if rel.is_empty() {
+        let flat = bgit.object.flatten_tree(mut store, tree_oid)?
+        let found = flat.len() > 0
+        let pairs = std.Map.into_entries(move flat)
+        for pair in move pairs {
+            let (k, fe) = move pair
+            let _ = matched_set.insert(k.clone())
+            source_entries.insert(move k, fe)
+        }
+        return found
+    }
+    let te_res = try bgit.object.lookup_tree_path(mut store, tree_oid, rel)
+    match move te_res {
+        .Ok(te) => {
+            if te.is_dir() {
+                let sub_flat = bgit.object.flatten_tree(mut store, te.oid)?
+                let found = sub_flat.len() > 0
+                let pairs = std.Map.into_entries(move sub_flat)
+                for pair in move pairs {
+                    let (sub_k, fe) = move pair
+                    let full_rel = "$rel/$sub_k"
+                    let _ = matched_set.insert(full_rel.clone())
+                    source_entries.insert(move full_rel, fe)
+                }
+                found
+            } else {
+                let _ = matched_set.insert(rel.clone())
+                source_entries.insert(rel.clone(), bgit.object.FlatEntry { mode: te.mode, oid: te.oid })
+                true
+            }
+        }
+        .Err(e) => {
+            match e {
+                .NotFound { .. } => false
+                _ => fail e
+            }
+        }
+    }
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    cwd: str,
+    opts: RestoreOpts,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    if opts.paths.len() == 0 {
+        fail bgit.Error.Usage { msg: "you must specify path(s) to restore" }
+    }
+
+    let do_staged = opts.staged
+    let do_worktree = if !opts.staged && !opts.worktree { true } else { opts.worktree }
+
+    let store = r.object_store()
+    defer store.close()
+
+    let norm_specs: Vec<(str, str)> = []
+    for raw in opts.paths {
+        let rel = bgit.worktree_ops.normalize_pathspec(r.root, cwd, raw)?
+        norm_specs.push((raw.clone(), move rel))
+    }
+
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    let parsed_ct = move parsed.cache_tree
+    let stage0 = Map.new<str, bgit.index.IndexEntry>()
+    let unmerged = Map.new<str, Vec<bgit.index.IndexEntry>>()
+    for e in move parsed.entries {
+        let key = e.path.clone()
+        if e.stage == 0u8 {
+            stage0.insert(move key, move e)
+        } else {
+            unmerged.push_entry(move key, move e)
+        }
+    }
+
+    let use_tree_source = opts.source.is_some() || do_staged
+    let source_tree_opt: Option<bgit.oid.Oid> = match opts.source {
+        .Some(rev) => {
+            let oid = r.resolve_rev(mut store, rev)?
+            .Some(bgit.repo.peel_to_commit(mut store, oid)?.tree)
+        }
+        .None => {
+            if do_staged {
+                match r.resolve_ref("HEAD")? {
+                    .Some(h) => .Some(bgit.repo.peel_to_commit(mut store, h)?.tree)
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+
+    let source_entries = Map.new<str, bgit.object.FlatEntry>()
+    let matched_set = Set.new<str>()
+
+    if use_tree_source {
+        for spec_pair in norm_specs {
+            let raw = spec_pair.0
+            let rel = spec_pair.1
+            let spec_matched = false
+
+            if source_tree_opt is .Some(toid) {
+                if collect_tree_matches(mut store, toid, rel, mut source_entries, mut matched_set)? {
+                    spec_matched = true
+                }
+            }
+
+            if do_staged {
+                for k in stage0.keys_view() {
+                    if bgit.worktree_ops.path_matches_spec(k, rel) {
+                        let _ = matched_set.insert(k.clone())
+                        spec_matched = true
+                    }
+                }
+                for k in unmerged.keys_view() {
+                    if bgit.worktree_ops.path_matches_spec(k, rel) {
+                        let _ = matched_set.insert(k.clone())
+                        spec_matched = true
+                    }
+                }
+            }
+
+            if !spec_matched {
+                fail bgit.Error.NotFound {
+                    what: "pathspec '$raw' did not match any file(s) known to git",
+                }
+            }
+        }
+    } else {
+        // Restore worktree directly from current index
+        for spec_pair in norm_specs {
+            let raw = spec_pair.0
+            let rel = spec_pair.1
+            let spec_matched = false
+            let hit_unmerged = false
+
+            for k in stage0.keys_view() {
+                if bgit.worktree_ops.path_matches_spec(k, rel) {
+                    let _ = matched_set.insert(k.clone())
+                    spec_matched = true
+                }
+            }
+            if !spec_matched {
+                for k in unmerged.keys_view() {
+                    if bgit.worktree_ops.path_matches_spec(k, rel) {
+                        hit_unmerged = true
+                        break
+                    }
+                }
+                if hit_unmerged {
+                    fail bgit.Error.Usage { msg: "path '$raw' is unmerged" }
+                }
+                fail bgit.Error.NotFound {
+                    what: "pathspec '$raw' did not match any file(s) known to git",
+                }
+            }
+        }
+    }
+
+    let matched_paths: Vec<str> = []
+    for p in matched_set.items_view() {
+        matched_paths.push(p.clone())
+    }
+    matched_paths.sort()
+
+    let changed_paths: Vec<str> = []
+    let index_modified = false
+
+    for p in matched_paths {
+        if !use_tree_source {
+            // Restore worktree from current stage-0 index entry
+            let .Some(ie) = stage0.lookup(p) else { continue }
+            let data: Vec<u8> = if ie.mode == 0o160000u32 {
+                []
+            } else {
+                store.read(ie.oid)?.data
+            }
+            let st = bgit.worktree_ops.write_worktree_entry(r.root, p, ie.mode, data.view_of())?
+            let refreshed = bgit.worktree_ops.index_entry_from_stat(p, ie.mode, ie.oid, st, data.len())
+            stage0.insert(p.clone(), move refreshed)
+            changed_paths.push(p.clone())
+            index_modified = true
+        } else {
+            match source_entries.lookup(p) {
+                .Some(fe) => {
+                    if do_worktree {
+                        let data: Vec<u8> = if fe.mode == 0o160000u32 {
+                            []
+                        } else {
+                            store.read(fe.oid)?.data
+                        }
+                        let st = bgit.worktree_ops.write_worktree_entry(r.root, p, fe.mode, data.view_of())?
+                        if do_staged {
+                            let _ = unmerged.remove(p)
+                            let new_ie = bgit.worktree_ops.index_entry_from_stat(p, fe.mode, fe.oid, st, data.len())
+                            stage0.insert(p.clone(), move new_ie)
+                            changed_paths.push(p.clone())
+                            index_modified = true
+                        }
+                    } else if do_staged {
+                        let had_unmerged = unmerged.remove(p).is_some()
+                        match stage0.lookup(p) {
+                            .Some(existing) => {
+                                if existing.oid == fe.oid && existing.mode == fe.mode {
+                                    if had_unmerged {
+                                        changed_paths.push(p.clone())
+                                        index_modified = true
+                                    }
+                                } else {
+                                    let entry = bgit.worktree_ops.zero_stat_index_entry(p, fe.mode, fe.oid)
+                                    stage0.insert(p.clone(), move entry)
+                                    changed_paths.push(p.clone())
+                                    index_modified = true
+                                }
+                            }
+                            .None => {
+                                let entry = bgit.worktree_ops.zero_stat_index_entry(p, fe.mode, fe.oid)
+                                stage0.insert(p.clone(), move entry)
+                                changed_paths.push(p.clone())
+                                index_modified = true
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    // Entry exists in index but absent from source tree -> unstage it when do_staged
+                    if do_staged {
+                        let r0 = stage0.remove(p).is_some()
+                        let ru = unmerged.remove(p).is_some()
+                        if r0 || ru {
+                            changed_paths.push(p.clone())
+                            index_modified = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !index_modified {
+        return
+    }
+
+    let new_entries = Vec.with_capacity<bgit.index.IndexEntry>(stage0.len() + unmerged.len())
+    let s0_pairs = std.Map.into_entries(move stage0)
+    for pair in move s0_pairs {
+        let (_, e) = move pair
+        new_entries.push(move e)
+    }
+    let um_pairs = std.Map.into_entries(move unmerged)
+    for pair in move um_pairs {
+        let (_, list) = move pair
+        for e in move list {
+            new_entries.push(move e)
+        }
+    }
+    bgit.index.sort_index_entries(mut new_entries)
+
+    let new_ct: Option<bgit.index.CacheTree> = match parsed_ct {
+        .Some(ct) => .Some(bgit.index.invalidate_cache_tree(ct, changed_paths.view_of()))
+        .None => .None
+    }
+    bgit.index.write_index(r.git_dir, new_entries.view_of(), new_ct)?
+}
+
+priv fn setup_restore_test_repo(
+    root: str,
+) -> (bgit.repo.Repo, bgit.oid.Oid, bgit.oid.Oid) needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { bgit.Error } {
+    let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+        target_dir: root.clone(),
+        bare: false,
+        initial_branch: .Some("main"),
+    })?
+    let r = bgit.repo.Repo.discover(root)?
+    std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada")
+    std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000000 +0000")
+    std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada")
+    std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0000")
+
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+        std.sys.write_text(std.path.join(root, "a.txt"), "version-one\n")?
+        std.sys.write_text(std.path.join(root, "src/lib.txt"), "lib-version-one\n")?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write c1: $e" }
+    }
+    bgit.add_cmd.run(r, root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: ["commit 1"],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    let c1 = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+
+    try {
+        std.sys.write_text(std.path.join(root, "a.txt"), "v2\n")?
+        std.sys.write_text(std.path.join(root, "src/lib.txt"), "lib-v2\n")?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write c2: $e" }
+    }
+    bgit.add_cmd.run(r, root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: ["commit 2"],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    let c2 = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+    (r, c1, c2)
+}
+
+test "restore <path> restores modified and deleted files from index" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, _, _) = setup_restore_test_repo("/repo_rest_wt")?
+
+        // Modify a.txt in worktree and delete src/lib.txt from worktree
+        std.sys.write_text("/repo_rest_wt/a.txt", "dirty\n")?
+        std.sys.Fs.remove("/repo_rest_wt/src/lib.txt")?
+
+        run(r, "/repo_rest_wt", RestoreOpts {
+            staged: false,
+            worktree: false,
+            source: .None,
+            paths: ["a.txt", "src"],
+        })?
+
+        assert std.sys.Fs.read_text("/repo_rest_wt/a.txt")? == "v2\n"
+        assert std.sys.Fs.read_text("/repo_rest_wt/src/lib.txt")? == "lib-v2\n"
+        let st = bgit.status.compute_status(r)?
+        assert st.len() == 0
+
+        // Restoring an unknown pathspec fails with NotFound
+        let missing_err = try {
+            run(r, "/repo_rest_wt", RestoreOpts {
+                staged: false,
+                worktree: true,
+                source: .None,
+                paths: ["does_not_exist.txt"],
+            })?
+            false
+        } catch {
+            bgit.Error.NotFound { .. } => true
+            _ => false
+        }
+        assert missing_err
+    }
+}
+
+test "restore --staged unstages modified and newly added files while keeping worktree" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, _, _) = setup_restore_test_repo("/repo_rest_staged")?
+
+        std.sys.write_text("/repo_rest_staged/a.txt", "staged-v3\n")?
+        std.sys.write_text("/repo_rest_staged/fresh.txt", "new\n")?
+        bgit.add_cmd.run(r, "/repo_rest_staged", bgit.add_cmd.AddOpts {
+            all: true,
+            update: false,
+            force: false,
+            paths: [],
+        })?
+
+        run(r, "/repo_rest_staged", RestoreOpts {
+            staged: true,
+            worktree: false,
+            source: .None,
+            paths: ["a.txt", "fresh.txt"],
+        })?
+
+        // Worktree retains edits
+        assert std.sys.Fs.read_text("/repo_rest_staged/a.txt")? == "staged-v3\n"
+        assert std.sys.Fs.read_text("/repo_rest_staged/fresh.txt")? == "new\n"
+
+        // Index reverted to HEAD: a.txt is unstaged M, fresh.txt is untracked ??
+        let st = bgit.status.compute_status(r)?
+        assert st.len() == 2
+        assert st[0].path == "a.txt" && st[0].x == 32u8 && st[0].y == 77u8
+        assert st[1].path == "fresh.txt" && st[1].x == 63u8 && st[1].y == 63u8
+    }
+}
+
+test "restore --source <rev> restores worktree without touching index, and --staged --worktree updates both" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, c1, _) = setup_restore_test_repo("/repo_rest_src")?
+
+        // Restore a.txt from c1 into worktree only
+        run(r, "/repo_rest_src", RestoreOpts {
+            staged: false,
+            worktree: true,
+            source: .Some(c1.to_hex()),
+            paths: ["a.txt"],
+        })?
+        assert std.sys.Fs.read_text("/repo_rest_src/a.txt")? == "version-one\n"
+        let st1 = bgit.status.compute_status(r)?
+        assert st1.len() == 1
+        assert st1[0].path == "a.txt" && st1[0].x == 32u8 && st1[0].y == 77u8
+
+        // Restore src/lib.txt from HEAD~1 into both staged and worktree
+        run(r, "/repo_rest_src", RestoreOpts {
+            staged: true,
+            worktree: true,
+            source: .Some("HEAD~1"),
+            paths: ["src/lib.txt"],
+        })?
+        assert std.sys.Fs.read_text("/repo_rest_src/src/lib.txt")? == "lib-version-one\n"
+        let st2 = bgit.status.compute_status(r)?
+        assert st2.len() == 2
+        assert st2[0].path == "a.txt" && st2[0].x == 32u8 && st2[0].y == 77u8
+        assert st2[1].path == "src/lib.txt" && st2[1].x == 77u8 && st2[1].y == 32u8
+    }
+}

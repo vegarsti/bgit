@@ -1,0 +1,751 @@
+namespace bgit.status
+
+pub struct StatusEntry {
+    pub path: str
+    pub x: u8 // staged status: ' ', 'A', 'M', 'D', 'T', '?'
+    pub y: u8 // worktree status: ' ', 'M', 'D', 'T', '?'
+}
+
+pub fn stat_matches_index(e: bgit.index.IndexEntry, st: std.sys.Stat) -> bool {
+    // Never trust zeroed/invalidated stat metadata (racy-git, mixed reset, MemFs)
+    if (e.mtime_s == 0u32 && e.mtime_ns == 0u32) || st.modified.ns <= 0 {
+        return false
+    }
+    if st.kind == .Symlink {
+        if e.mode != 0o120000u32 || st.len != e.file_size.to_u64() { return false }
+    } else if st.kind == .File {
+        let is_exec = (st.mode & 0o111u16) != 0u16
+        let wt_mode: u32 = if is_exec { 0o100755u32 } else { 0o100644u32 }
+        if wt_mode != e.mode { return false }
+        if st.len != e.file_size.to_u64() { return false }
+    } else {
+        return false
+    }
+    let mtime_s = (st.modified.ns / 1_000_000_000).to_u32()
+    if mtime_s != e.mtime_s { return false }
+    if e.mtime_ns != 0u32 {
+        let mtime_ns = (st.modified.ns % 1_000_000_000).to_u32()
+        if mtime_ns != e.mtime_ns { return false }
+    }
+    if e.ino != 0u32 && st.inode != 0u64 {
+        if (st.inode & 0xffffffffu64).to_u32() != e.ino { return false }
+    }
+    true
+}
+
+priv fn worktree_status_for_entry(root: str, e: bgit.index.IndexEntry) -> u8 needs { std.sys.Fs } {
+    if e.mode == 0o160000u32 { return 32u8 } // skip submodule gitlinks
+    let full = std.path.join(root, e.path)
+    let st = try { std.sys.Fs.stat(full)? } catch { _ => return 68u8 } // 'D'
+    // Typecheck
+    let idx_is_link = e.mode == 0o120000u32
+    if idx_is_link && st.kind != .Symlink { return 84u8 } // 'T'
+    if !idx_is_link && st.kind != .File { return 84u8 } // 'T'
+
+    if stat_matches_index(e, st) {
+        return 32u8 // ' '
+    }
+    // Check mode difference first
+    if !idx_is_link {
+        let is_exec = (st.mode & 0o111u16) != 0u16
+        let wt_mode: u32 = if is_exec { 0o100755u32 } else { 0o100644u32 }
+        if wt_mode != e.mode { return 77u8 } // 'M'
+    }
+    // Hash content to confirm
+    let bytes = if st.kind == .Symlink {
+        let target = try { std.sys.Fs.read_link(full)? } catch { _ => return 77u8 }
+        std.bytes.of_str(target)
+    } else {
+        try { std.sys.Fs.read(full)? } catch { _ => return 77u8 }
+    }
+    let oid = bgit.oid.hash_object("blob", bytes.view_of())
+    if oid == e.oid { 32u8 } else { 77u8 }
+}
+
+priv fn is_tracked(entries: [bgit.index.IndexEntry], path: str) -> bool {
+    loop (lo: u64 = 0, hi: u64 = entries.len) {
+        if lo >= hi { break false }
+        let mid = lo + (hi - lo) / 2
+        let p = entries[mid].path
+        if p == path { break true }
+        if p < path { continue(mid + 1, hi) } else { continue(lo, mid) }
+    }
+}
+
+priv fn lower_bound_prefix(entries: [bgit.index.IndexEntry], lo_in: u64, hi_in: u64, prefix: str) -> u64 {
+    loop (lo: u64 = lo_in, hi: u64 = hi_in) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if entries[mid].path < prefix { continue(mid + 1, hi) } else { continue(lo, mid) }
+    }
+}
+
+priv fn range_for_dir(entries: [bgit.index.IndexEntry], lo: u64, hi: u64, dir_slash: str) -> (u64, u64) {
+    let start = lower_bound_prefix(entries, lo, hi, dir_slash)
+    let end = start
+    loop (k: u64 = start) {
+        if k >= hi { end = hi; break }
+        if !entries[k].path.starts_with(dir_slash) { end = k; break }
+        continue(k + 1)
+    }
+    (start, end)
+}
+
+priv fn find_cache_child(ct: Option<bgit.index.CacheTree>, name: str) -> Option<bgit.index.CacheTree> {
+    let .Some(node) = ct else { return .None }
+    for c in node.children {
+        if c.name == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Recursively diff HEAD tree against sorted stage-0 index entries, skipping any subtree
+/// whose `.git/index` `TREE` cache OID matches `head_tree_oid`.
+priv fn diff_head_vs_index_rec(
+    mut store: bgit.object.ObjectStore,
+    head_tree_oid: bgit.oid.Oid,
+    prefix: str,
+    entries: [bgit.index.IndexEntry],
+    lo: u64,
+    hi: u64,
+    cache_tree: Option<bgit.index.CacheTree>,
+    mut staged_x: Map<str, u8>,
+    mut deleted: Vec<str>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    if cache_tree is .Some(ct) {
+        if ct.entry_count >= 0 && ct.oid == .Some(head_tree_oid) {
+            // Entire subtree matches HEAD in O(1)!
+            return
+        }
+    }
+
+    let raw = store.read(head_tree_oid)?
+    if raw.kind != .Tree {
+        fail bgit.Error.BadObject { msg: "expected tree, got ${raw.kind.name()}" }
+    }
+    let tree_entries = bgit.object.parse_tree(raw.data.view_of())?
+
+    // Separate HEAD direct files and subdirs
+    let head_files = Map.new<str, bgit.object.TreeEntry>()
+    let head_dirs = Map.new<str, bgit.oid.Oid>()
+    for te in move tree_entries {
+        if te.is_dir() {
+            head_dirs.insert(te.name.clone(), te.oid)
+        } else {
+            head_files.insert(te.name.clone(), move te)
+        }
+    }
+
+    // Walk index entries in [lo..hi) grouped by immediate child name under `prefix`
+    let prefix_len = if prefix.is_empty() { 0u64 } else { prefix.len() + 1 }
+    let seen_files = Set.new<str>()
+    let seen_dirs = Set.new<str>()
+
+    let i = lo
+    loop () {
+        if i >= hi { break }
+        let p = entries[i].path
+        let rest = p[prefix_len..p.len()]
+        let slash = try { rest.find("/")? } catch { _ => rest.len() }
+        if slash < rest.len() {
+            // Subdirectory group
+            let dname = rest[0..slash].clone()
+            let dir_path = if prefix.is_empty() { dname.clone() } else { "$prefix/$dname" }
+            let dir_slash = "$dir_path/"
+            let (_, sub_hi) = range_for_dir(entries, i, hi, dir_slash)
+            let _ = seen_dirs.insert(dname.clone())
+            match head_dirs.lookup(dname) {
+                .Some(sub_head_oid) => {
+                    let sub_ct = find_cache_child(cache_tree, dname)
+                    diff_head_vs_index_rec(mut store, sub_head_oid, dir_path, entries, i, sub_hi, sub_ct, mut staged_x, mut deleted)?
+                }
+                .None => {
+                    // Entire subdir is newly added in index
+                    for k in i..sub_hi {
+                        staged_x.insert(entries[k].path.clone(), 65u8) // 'A'
+                    }
+                }
+            }
+            i = sub_hi
+        } else {
+            // Direct file in this directory
+            let fname = rest.clone()
+            let _ = seen_files.insert(fname.clone())
+            match head_files.lookup(fname) {
+                .Some(he) => {
+                    let ie = entries[i]
+                    if he.oid != ie.oid || he.mode != ie.mode {
+                        let code: u8 = if (he.mode == 0o120000u32) != (ie.mode == 0o120000u32) { 84u8 } else { 77u8 }
+                        staged_x.insert(ie.path.clone(), code)
+                    }
+                }
+                .None => {
+                    staged_x.insert(entries[i].path.clone(), 65u8) // 'A'
+                }
+            }
+            i = i + 1
+        }
+        continue()
+    }
+
+    // Any HEAD files not in index are staged deletions
+    for fname in head_files.keys_view() {
+        if !seen_files.contains(fname) {
+            let full = if prefix.is_empty() { fname.clone() } else { "$prefix/$fname" }
+            deleted.push(move full)
+        }
+    }
+    // Any HEAD subdirs not in index have all their blobs deleted
+    for dname in head_dirs.keys_view() {
+        if !seen_dirs.contains(dname) {
+            if head_dirs.lookup(dname) is .Some(sub_oid) {
+                let dir_path = if prefix.is_empty() { dname.clone() } else { "$prefix/$dname" }
+                let flat = bgit.object.flatten_tree(mut store, sub_oid)?
+                for rel in flat.keys_view() {
+                    deleted.push("$dir_path/$rel")
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_untracked(
+    root: str,
+    rel_dir: str,
+    tracked: [bgit.index.IndexEntry],
+    mut matcher: bgit.ignore.IgnoreMatcher,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let abs_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = try { std.sys.Fs.list(abs_dir)? } catch { _ => [] }
+
+    // Only attempt to read `.gitignore` if it actually appears in this directory's listing
+    let prev_rules_len = matcher.rules.len()
+    let has_gi = false
+    for e in entries {
+        if e.name == ".gitignore" && e.kind != .Dir {
+            has_gi = true
+            break
+        }
+    }
+    if has_gi {
+        matcher.load_file(rel_dir, std.path.join(abs_dir, ".gitignore"))
+    }
+
+    for e in entries {
+        if e.name == ".git" { continue }
+        let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+        let is_dir = e.kind == .Dir
+        if is_dir {
+            if matcher.is_ignored(rel, true) { continue }
+            collect_untracked(root, rel, tracked, mut matcher, mut out)
+        } else {
+            // Check tracked FIRST: avoids running .gitignore glob matching on 99.9% of files!
+            if is_tracked(tracked, rel) { continue }
+            if matcher.is_ignored(rel, false) { continue }
+            out.push(move rel)
+        }
+    }
+
+    // Pop local .gitignore rules when leaving directory
+    loop () {
+        if matcher.rules.len() <= prev_rules_len { break }
+        let _ = try { matcher.rules.pop()? } catch { _ => break }
+        continue()
+    }
+}
+
+priv fn unmerged_xy(mask: u8) -> (u8, u8) {
+    // mask bits: bit 0 = stage 1 (base), bit 1 = stage 2 (ours), bit 2 = stage 3 (theirs)
+    if mask == 7u8 { return (85u8, 85u8) } // UU
+    if mask == 6u8 { return (65u8, 65u8) } // AA
+    if mask == 1u8 { return (68u8, 68u8) } // DD
+    if mask == 5u8 { return (68u8, 85u8) } // DU
+    if mask == 3u8 { return (85u8, 68u8) } // UD
+    if mask == 2u8 { return (65u8, 85u8) } // AU
+    if mask == 4u8 { return (85u8, 65u8) } // UA
+    (85u8, 85u8)
+}
+
+priv fn load_global_excludes(r: bgit.repo.Repo, mut m: bgit.ignore.IgnoreMatcher) needs { std.sys.Fs, std.sys.Env } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    if cfg.get("core.excludesfile") is .Some(raw_p) {
+        let p = if raw_p.starts_with("~/") {
+            match std.sys.Env.var("HOME") {
+                .Some(h) => std.path.join(h, raw_p[2..raw_p.len()].clone())
+                .None => raw_p
+            }
+        } else {
+            raw_p
+        }
+        m.load_file("", p)
+        return
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            m.load_file("", std.path.join(xdg, "git/ignore"))
+            return
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            m.load_file("", std.path.join(home, ".config/git/ignore"))
+        }
+    }
+}
+
+pub fn compute_status(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    let stage0 = Vec.with_capacity<bgit.index.IndexEntry>(parsed.entries.len())
+    let unmerged_masks = Map.new<str, u8>()
+    let has_unmerged = false
+    for e in move parsed.entries {
+        if e.stage == 0u8 {
+            stage0.push(move e)
+        } else {
+            has_unmerged = true
+            let bit: u8 = if e.stage == 1u8 { 1u8 } else if e.stage == 2u8 { 2u8 } else { 4u8 }
+            let prev = unmerged_masks.lookup(e.path) ?? 0u8
+            unmerged_masks.insert(e.path.clone(), prev | bit)
+        }
+    }
+
+    let staged_x = Map.new<str, u8>()
+    let deleted: Vec<str> = []
+
+    match r.resolve_ref("HEAD")? {
+        .Some(head_oid) => {
+            let c = bgit.repo.peel_to_commit(mut store, head_oid)?
+            let ct: Option<bgit.index.CacheTree> = if has_unmerged { .None } else { parsed.cache_tree }
+            diff_head_vs_index_rec(
+                mut store,
+                c.tree,
+                "",
+                stage0.view_of(),
+                0,
+                stage0.len(),
+                ct,
+                mut staged_x,
+                mut deleted,
+            )?
+        }
+        .None => {
+            for e in stage0 {
+                staged_x.insert(e.path.clone(), 65u8)
+            }
+        }
+    }
+
+    // Load global excludes on the main thread before spawning worker (Env is not shareable)
+    let base_matcher = bgit.ignore.IgnoreMatcher.new()
+    load_global_excludes(r, mut base_matcher)
+    base_matcher.load_file("", std.path.join(r.common_dir, "info/exclude"))
+
+    // Parallel working-tree statting + parallel untracked walk
+    let n = stage0.len()
+    let wt_codes = Vec.with_capacity<u8>(n)
+    for _ in 0..n { wt_codes.push(32u8) }
+    let untracked: Vec<str> = []
+
+    scope {
+        let untracked_task = fork {
+            let root_matcher = base_matcher.clone()
+            let root_entries = try { std.sys.Fs.list(r.root)? } catch { _ => [] }
+            let has_root_gi = false
+            for e in root_entries {
+                if e.name == ".gitignore" && e.kind != .Dir { has_root_gi = true; break }
+            }
+            if has_root_gi {
+                root_matcher.load_file("", std.path.join(r.root, ".gitignore"))
+            }
+            let u: Vec<str> = []
+            let top_dirs: Vec<str> = []
+            for e in root_entries {
+                if e.name == ".git" { continue }
+                if e.kind == .Dir {
+                    if !root_matcher.is_ignored(e.name, true) {
+                        top_dirs.push(e.name.clone())
+                    }
+                } else {
+                    if !is_tracked(stage0.view_of(), e.name) && !root_matcher.is_ignored(e.name, false) {
+                        u.push(e.name.clone())
+                    }
+                }
+            }
+            // Fan out 2 levels deep so monorepo subdirs (e.g. packages/*, src/*) spread across all cores!
+            let work_dirs: Vec<(str, bgit.ignore.IgnoreMatcher)> = []
+            for d1 in top_dirs {
+                let d1_abs = std.path.join(r.root, d1)
+                let d1_entries = try { std.sys.Fs.list(d1_abs)? } catch { _ => [] }
+                let m1 = root_matcher.clone()
+                let has_d1_gi = false
+                for e in d1_entries {
+                    if e.name == ".gitignore" && e.kind != .Dir { has_d1_gi = true; break }
+                }
+                if has_d1_gi {
+                    m1.load_file(d1, std.path.join(d1_abs, ".gitignore"))
+                }
+                for e in d1_entries {
+                    if e.name == ".git" { continue }
+                    let rel = "$d1/${e.name}"
+                    if e.kind == .Dir {
+                        if !m1.is_ignored(rel, true) {
+                            work_dirs.push((move rel, m1.clone()))
+                        }
+                    } else {
+                        if !is_tracked(stage0.view_of(), rel) && !m1.is_ignored(rel, false) {
+                            u.push(move rel)
+                        }
+                    }
+                }
+            }
+            if work_dirs.len() > 0 {
+                let per_dir = std.tasks.par_map_dynamic(work_dirs.view_of(), 1u64, |item| {
+                    let (dir_rel, m_in) = item
+                    let m = m_in.clone()
+                    let sub_u: Vec<str> = []
+                    collect_untracked(r.root, dir_rel, stage0.view_of(), mut m, mut sub_u)
+                    move sub_u
+                })
+                for sub_u in move per_dir {
+                    for p in move sub_u { u.push(move p) }
+                }
+            }
+            u.sort()
+            move u
+        }
+
+        if n > 0 {
+            let chunk_len: u64 = 64
+            std.tasks.par_for_chunks_mut(mut wt_codes, chunk_len, |chunk_idx, mut chunk| {
+                let base = chunk_idx * chunk_len
+                for k in 0..chunk.len {
+                    chunk[k] = worktree_status_for_entry(r.root, stage0[base + k])
+                }
+            })
+        }
+
+        untracked = std.tasks.Task.join_ok(move untracked_task)
+    }
+
+    let results: Vec<StatusEntry> = []
+    for i in 0..n {
+        let e = stage0[i]
+        let x: u8 = staged_x.lookup(e.path) ?? 32u8
+        let y: u8 = wt_codes[i]
+        if x != 32u8 || y != 32u8 {
+            results.push(StatusEntry { path: e.path.clone(), x, y })
+        }
+    }
+
+    if has_unmerged {
+        let um_paths: Vec<str> = []
+        for p in unmerged_masks.keys_view() { um_paths.push(p.clone()) }
+        um_paths.sort()
+        for p in move um_paths {
+            let mask = unmerged_masks.lookup(p) ?? 7u8
+            let (ux, uy) = unmerged_xy(mask)
+            results.push(StatusEntry { path: move p, x: ux, y: uy })
+        }
+    }
+
+    if deleted.len() > 0 {
+        deleted.sort()
+        for d in move deleted {
+            if unmerged_masks.lookup(d) is .None {
+                results.push(StatusEntry { path: move d, x: 68u8, y: 32u8 })
+            }
+        }
+    }
+
+    for u in move untracked {
+        if unmerged_masks.lookup(u) is .None {
+            results.push(StatusEntry { path: move u, x: 63u8, y: 63u8 }) // "??"
+        }
+    }
+    move results
+}
+
+priv fn status_label(code: u8) -> str {
+    if code == 65u8 { return "new file:" }
+    if code == 77u8 { return "modified:" }
+    if code == 68u8 { return "deleted:" }
+    if code == 84u8 { return "typechange:" }
+    "changed:"
+}
+
+/// O(ahead + behind) ahead/behind count using Git-style bidirectional timestamp-ordered walk
+/// (never scans full history when local and upstream are close!).
+priv fn ahead_behind(
+    mut store: bgit.object.ObjectStore,
+    local_oid: bgit.oid.Oid,
+    up_oid: bgit.oid.Oid,
+) -> (u64, u64) needs { std.sys.Fs } fails { bgit.Error } {
+    if local_oid == up_oid { return (0, 0) }
+    // Bitmask per commit: 1 = reachable from local, 2 = reachable from upstream, 3 = common ancestor
+    let flags = Map.new<bgit.oid.Oid, u8>()
+    let frontier: Vec<bgit.object.CommitLight> = []
+
+    let lc_raw = store.read(local_oid)?
+    let lc = bgit.object.parse_commit_light(local_oid, lc_raw.data.view_of())?
+    let uc_raw = store.read(up_oid)?
+    let uc = bgit.object.parse_commit_light(up_oid, uc_raw.data.view_of())?
+
+    flags.insert(local_oid, 1u8)
+    flags.insert(up_oid, 2u8)
+    frontier.push(move lc)
+    frontier.push(move uc)
+
+    let ahead: u64 = 0
+    let behind: u64 = 0
+
+    loop () {
+        if frontier.len() == 0 { break }
+        // Stop as soon as every remaining frontier node is a common ancestor (color == 3)
+        let has_diff = false
+        let best_idx: u64 = 0
+        let best_ts: i64 = frontier[0].commit_ts
+        for i in 0..frontier.len() {
+            let f = flags.lookup(frontier[i].oid) ?? 0u8
+            if f != 3u8 { has_diff = true }
+            if frontier[i].commit_ts > best_ts {
+                best_ts = frontier[i].commit_ts
+                best_idx = i
+            }
+        }
+        if !has_diff { break }
+
+        let last_idx = frontier.len() - 1
+        let cur = if best_idx == last_idx {
+            try { frontier.pop()? } catch { _ => break }
+        } else {
+            let last = try { frontier.pop()? } catch { _ => break }
+            let picked = frontier[best_idx].clone()
+            frontier[best_idx] = move last
+            move picked
+        }
+
+        let cur_f = flags.lookup(cur.oid) ?? 0u8
+        if cur_f == 1u8 {
+            ahead = ahead + 1
+        } else if cur_f == 2u8 {
+            behind = behind + 1
+        }
+
+        for p_oid in cur.parents {
+            match flags.lookup(p_oid) {
+                .Some(pf) => {
+                    let nf = pf | cur_f
+                    if nf != pf {
+                        flags.insert(p_oid, nf)
+                    }
+                }
+                .None => {
+                    flags.insert(p_oid, cur_f)
+                    let p_raw = store.read(p_oid)?
+                    if p_raw.kind == .Commit {
+                        let pc = bgit.object.parse_commit_light(p_oid, p_raw.data.view_of())?
+                        frontier.push(move pc)
+                    }
+                }
+            }
+        }
+        continue()
+    }
+    (ahead, behind)
+}
+
+priv fn short_branch_header(r: bgit.repo.Repo) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Error } {
+    match r.read_head()? {
+        .Detached { .. } => "## HEAD (no branch)\n"
+        .Sym { ref_name } => {
+            let b = if ref_name.starts_with("refs/heads/") { ref_name[11..ref_name.len()].clone() } else { ref_name.clone() }
+            let local_opt = r.resolve_ref(ref_name)?
+            let .Some(local_oid) = local_opt else {
+                return "## No commits yet on $b\n"
+            }
+            let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+            let rem_opt = cfg.get("branch.$b.remote")
+            let merge_opt = cfg.get("branch.$b.merge")
+            match (rem_opt, merge_opt) {
+                (.Some(rem), .Some(mref)) => {
+                    let short_m = if mref.starts_with("refs/heads/") { mref[11..mref.len()].clone() } else { mref }
+                    let up_ref = "refs/remotes/$rem/$short_m"
+                    let up_label = "$rem/$short_m"
+                    match r.resolve_ref(up_ref)? {
+                        .Some(up_oid) => {
+                            let store = r.object_store()
+                            defer store.close()
+                            let (ahead, behind) = ahead_behind(mut store, local_oid, up_oid)?
+                            if ahead == 0 && behind == 0 {
+                                "## $b...$up_label\n"
+                            } else if ahead > 0 && behind == 0 {
+                                "## $b...$up_label [ahead $ahead]\n"
+                            } else if ahead == 0 && behind > 0 {
+                                "## $b...$up_label [behind $behind]\n"
+                            } else {
+                                "## $b...$up_label [ahead $ahead, behind $behind]\n"
+                            }
+                        }
+                        .None => "## $b...$up_label [gone]\n"
+                    }
+                }
+                _ => "## $b\n"
+            }
+        }
+    }
+}
+
+pub fn run_porcelain_v2(r: bgit.repo.Repo, show_branch: bool) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
+    let entries = compute_status(r)?
+    let out = std.bytes.Bytes.new()
+    if show_branch {
+        match r.read_head()? {
+            .Detached { oid } => {
+                out.push_str("# branch.oid ${oid.to_hex()}\n")
+                out.push_str("# branch.head (detached)\n")
+            }
+            .Sym { ref_name } => {
+                let b = if ref_name.starts_with("refs/heads/") { ref_name[11..ref_name.len()].clone() } else { ref_name.clone() }
+                match r.resolve_ref(ref_name)? {
+                    .None => {
+                        out.push_str("# branch.oid (initial)\n")
+                        out.push_str("# branch.head $b\n")
+                    }
+                    .Some(local_oid) => {
+                        out.push_str("# branch.oid ${local_oid.to_hex()}\n")
+                        out.push_str("# branch.head $b\n")
+                        let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+                        if cfg.get("branch.$b.remote") is .Some(rem) {
+                            if cfg.get("branch.$b.merge") is .Some(mref) {
+                                let short_m = if mref.starts_with("refs/heads/") { mref[11..mref.len()].clone() } else { mref }
+                                let up_ref = "refs/remotes/$rem/$short_m"
+                                out.push_str("# branch.upstream $rem/$short_m\n")
+                                if r.resolve_ref(up_ref)? is .Some(up_oid) {
+                                    let store = r.object_store()
+                                    defer store.close()
+                                    let (ahead, behind) = ahead_behind(mut store, local_oid, up_oid)?
+                                    out.push_str("# branch.ab +$ahead -$behind\n")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for e in entries {
+        if e.x == 63u8 && e.y == 63u8 {
+            out.push_str("? ${e.path}\n")
+        } else {
+            let cx: u8 = if e.x == 32u8 { 46u8 } else { e.x }
+            let cy: u8 = if e.y == 32u8 { 46u8 } else { e.y }
+            let is_um = e.x == 85u8 || e.y == 85u8 || (e.x == 65u8 && e.y == 65u8) || (e.x == 68u8 && e.y == 68u8)
+            if is_um {
+                out.push_str("u ")
+            } else {
+                out.push_str("1 ")
+            }
+            out.push_byte(cx)
+            out.push_byte(cy)
+            out.push_str(" N... 000000 000000 000000 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000 ${e.path}\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn run(r: bgit.repo.Repo, short: bool) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
+    run_with_opts(r, short, false)?
+}
+
+pub fn run_with_opts(r: bgit.repo.Repo, short: bool, show_branch: bool) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
+    let entries = compute_status(r)?
+    let out = std.bytes.Bytes.new()
+    if short {
+        if show_branch {
+            out.push_str(short_branch_header(r)?)
+        }
+        for e in entries {
+            out.push_byte(e.x)
+            out.push_byte(e.y)
+            out.push_byte(32u8)
+            out.push_str(e.path)
+            out.push_byte(10u8)
+        }
+        return out.to_str() ?? ""
+    }
+
+    match r.read_head()? {
+        .Sym { ref_name } => {
+            let b = if ref_name.starts_with("refs/heads/") { ref_name[11..ref_name.len()].clone() } else { ref_name }
+            out.push_str("On branch $b\n")
+        }
+        .Detached { oid } => {
+            out.push_str("HEAD detached at ${oid.short(7)}\n")
+        }
+    }
+
+    let staged: Vec<StatusEntry> = []
+    let unmerged: Vec<StatusEntry> = []
+    let unstaged: Vec<StatusEntry> = []
+    let untracked: Vec<str> = []
+    for e in entries {
+        if e.x == 63u8 && e.y == 63u8 {
+            untracked.push(e.path.clone())
+        } else if e.x == 85u8 || e.y == 85u8 || (e.x == 65u8 && e.y == 65u8) || (e.x == 68u8 && e.y == 68u8) {
+            unmerged.push(StatusEntry { path: e.path.clone(), x: e.x, y: e.y })
+        } else {
+            if e.x != 32u8 { staged.push(StatusEntry { path: e.path.clone(), x: e.x, y: e.y }) }
+            if e.y != 32u8 { unstaged.push(StatusEntry { path: e.path.clone(), x: e.x, y: e.y }) }
+        }
+    }
+
+    if staged.len() == 0 && unmerged.len() == 0 && unstaged.len() == 0 && untracked.len() == 0 {
+        out.push_str("nothing to commit, working tree clean\n")
+        return out.to_str() ?? ""
+    }
+
+    if staged.len() > 0 {
+        out.push_str("Changes to be committed:\n")
+        for s in staged {
+            out.push_str("\t${status_label(s.x)}   ${s.path}\n")
+        }
+        out.push_str("\n")
+    }
+    if unmerged.len() > 0 {
+        out.push_str("Unmerged paths:\n")
+        for u in unmerged {
+            let lbl = if u.x == 85u8 && u.y == 85u8 {
+                "both modified:"
+            } else if u.x == 65u8 && u.y == 65u8 {
+                "both added:"
+            } else if u.x == 68u8 && u.y == 85u8 {
+                "deleted by us:"
+            } else if u.x == 85u8 && u.y == 68u8 {
+                "deleted by them:"
+            } else {
+                "unmerged:"
+            }
+            out.push_str("\t$lbl   ${u.path}\n")
+        }
+        out.push_str("\n")
+    }
+    if unstaged.len() > 0 {
+        out.push_str("Changes not staged for commit:\n")
+        for u in unstaged {
+            out.push_str("\t${status_label(u.y)}   ${u.path}\n")
+        }
+        out.push_str("\n")
+    }
+    if untracked.len() > 0 {
+        out.push_str("Untracked files:\n")
+        for u in untracked {
+            out.push_str("\t$u\n")
+        }
+    }
+    out.to_str() ?? ""
+}

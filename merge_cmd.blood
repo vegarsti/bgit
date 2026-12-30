@@ -1,0 +1,904 @@
+namespace bgit.merge_cmd
+
+pub struct MergeOpts {
+    pub target: Option<str>
+    pub no_ff: bool
+    pub ff_only: bool
+    pub no_commit: bool
+    pub abort: bool
+    pub continue_merge: bool
+    pub message: Option<str>
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+priv fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch { _ => .None }
+}
+
+priv fn write_git_state_file(
+    r: bgit.repo.Repo,
+    name: str,
+    content: str,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let path = std.path.join(r.git_dir, name)
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write $path: $e" }
+    }
+}
+
+priv fn cleanup_merge_state(r: bgit.repo.Repo) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(std.path.join(r.git_dir, "MERGE_HEAD"))
+    let _ = try std.sys.Fs.remove(std.path.join(r.git_dir, "MERGE_MSG"))
+    let _ = try std.sys.Fs.remove(std.path.join(r.git_dir, "MERGE_MODE"))
+}
+
+priv fn resolve_committer_best_effort(
+    r: bgit.repo.Repo,
+) -> bgit.object.Identity needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    try {
+        bgit.config.resolve_identity(cfg, true)?
+    } catch {
+        _ => {
+            let now = std.sys.Clock.wall()
+            let ts: i64 = now.ns / 1_000_000_000i64
+            let off: i64 = try { std.sys.Clock.zone_offset(now)? } catch { _ => 0i64 }
+            let name = (cfg.get("user.name") ?? "").trim()
+            let email = (cfg.get("user.email") ?? "").trim()
+            bgit.object.Identity {
+                name: if name.is_empty() { "bgit" } else { name },
+                email: if email.is_empty() { "bgit@localhost" } else { email },
+                timestamp: ts,
+                tz: bgit.config.format_tz_offset(off),
+            }
+        }
+    }
+}
+
+priv fn strip_merge_msg_comments(raw: str) -> str {
+    let kept: Vec<str> = []
+    for line in raw.lines() {
+        if !line.starts_with("#") {
+            kept.push(line.clone())
+        }
+    }
+    while kept.len() > 0u64 && kept[kept.len() - 1u64].trim().is_empty() {
+        let _ = try { kept.pop()? } catch { _ => break }
+    }
+    if kept.len() == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for line in kept {
+        out.push_str(line)
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn lookup_tree_flat(
+    mut store: bgit.object.ObjectStore,
+    tree_oid: bgit.oid.Oid,
+    rel_path: str,
+) -> Option<bgit.object.FlatEntry> needs { std.sys.Fs } fails { bgit.Error } {
+    try {
+        let te = bgit.object.lookup_tree_path(mut store, tree_oid, rel_path)?
+        if te.is_dir() {
+            .None
+        } else {
+            .Some(bgit.object.FlatEntry { mode: te.mode, oid: te.oid })
+        }
+    } catch {
+        bgit.Error.NotFound { .. } => .None
+        e => fail e
+    }
+}
+
+priv fn check_merge_clean(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    ours_tree: bgit.oid.Oid,
+    idx_map: Map<str, bgit.index.IndexEntry>,
+    res: bgit.merge_engine.TreeMergeResult,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    for p in res.worktree_deletes {
+        match idx_map.lookup(p) {
+            .Some(ie) => {
+                let ours_fe = lookup_tree_flat(mut store, ours_tree, p)?
+                if ours_fe != .Some(bgit.object.FlatEntry { mode: ie.mode, oid: ie.oid })
+                    || bgit.worktree_ops.is_worktree_dirty(r.root, ie)
+                {
+                    fail bgit.Error.Usage {
+                        msg: "Your local changes to the following files would be overwritten by merge:\n\t$p\nPlease commit your changes or stash them before you merge.",
+                    }
+                }
+            }
+            .None => {
+                let full = std.path.join(r.root, p)
+                if lstat_opt(full) is .Some(st) && st.kind != .Dir {
+                    fail bgit.Error.Usage {
+                        msg: "The following untracked working tree files would be overwritten by merge:\n\t$p\nPlease move or remove them before you merge.",
+                    }
+                }
+            }
+        }
+    }
+
+    for p in res.worktree_writes.keys_view() {
+        match idx_map.lookup(p) {
+            .Some(ie) => {
+                let ours_fe = lookup_tree_flat(mut store, ours_tree, p)?
+                if ours_fe != .Some(bgit.object.FlatEntry { mode: ie.mode, oid: ie.oid })
+                    || bgit.worktree_ops.is_worktree_dirty(r.root, ie)
+                {
+                    fail bgit.Error.Usage {
+                        msg: "Your local changes to the following files would be overwritten by merge:\n\t$p\nPlease commit your changes or stash them before you merge.",
+                    }
+                }
+            }
+            .None => {
+                if lookup_tree_flat(mut store, ours_tree, p)?.is_some() {
+                    fail bgit.Error.Usage {
+                        msg: "Your local changes to the following files would be overwritten by merge:\n\t$p\nPlease commit your changes or stash them before you merge.",
+                    }
+                }
+                let full = std.path.join(r.root, p)
+                if lstat_opt(full) is .Some(st) && st.kind != .Dir {
+                    fail bgit.Error.Usage {
+                        msg: "The following untracked working tree files would be overwritten by merge:\n\t$p\nPlease move or remove them before you merge.",
+                    }
+                }
+            }
+        }
+    }
+
+    for c in res.conflicts {
+        if c.ours.is_some() && !res.worktree_writes.contains(c.path) {
+            if idx_map.lookup(c.path) is .Some(ie) {
+                if bgit.worktree_ops.is_worktree_dirty(r.root, ie) {
+                    fail bgit.Error.Usage {
+                        msg: "Your local changes to the following files would be overwritten by merge:\n\t${c.path}\nPlease commit your changes or stash them before you merge.",
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_abort(r: bgit.repo.Repo) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let merge_head_path = std.path.join(r.git_dir, "MERGE_HEAD")
+    if !path_exists(merge_head_path) {
+        fail bgit.Error.Usage { msg: "There is no merge to abort (MERGE_HEAD missing)." }
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    let .Some(head_oid) = r.resolve_ref("HEAD")? else {
+        fail bgit.Error.Usage { msg: "cannot abort merge on unborn HEAD" }
+    }
+    let head_commit = bgit.repo.peel_to_commit(mut store, head_oid)?
+
+    // Track unmerged paths before checkout so modify/delete files absent from HEAD are also removed
+    let pre_entries = bgit.index.read_index(r.git_dir)?
+    let unmerged_paths = Set.new<str>()
+    for e in pre_entries {
+        if e.stage != 0u8 {
+            let _ = unmerged_paths.insert(e.path.clone())
+        }
+    }
+
+    bgit.worktree_ops.checkout_tree_transition(
+        r,
+        mut store,
+        .Some(head_commit.tree),
+        head_commit.tree,
+        true,
+        true,
+    )?
+
+    if unmerged_paths.len() > 0u64 {
+        let post_entries = bgit.index.read_index(r.git_dir)?
+        let post_set = Set.new<str>()
+        for e in post_entries {
+            let _ = post_set.insert(e.path.clone())
+        }
+        for p in unmerged_paths.items_view() {
+            if !post_set.contains(p) {
+                bgit.worktree_ops.remove_worktree_file(r.root, p)
+            }
+        }
+    }
+
+    cleanup_merge_state(r)
+    ""
+}
+
+priv fn run_continue(
+    r: bgit.repo.Repo,
+    message_opt: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { bgit.Error } {
+    let merge_head_path = std.path.join(r.git_dir, "MERGE_HEAD")
+    if !path_exists(merge_head_path) {
+        fail bgit.Error.Usage { msg: "There is no merge in progress (MERGE_HEAD missing)." }
+    }
+
+    let entries = bgit.index.read_index(r.git_dir)?
+    for e in entries {
+        if e.stage != 0u8 {
+            fail bgit.Error.Usage {
+                msg: "Committing is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'bgit add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.",
+            }
+        }
+    }
+
+    let msg = match message_opt {
+        .Some(m) => m.clone()
+        .None => {
+            let merge_msg_path = std.path.join(r.git_dir, "MERGE_MSG")
+            if !path_exists(merge_msg_path) {
+                fail bgit.Error.Usage { msg: "commit message required (-m)" }
+            }
+            let raw = try {
+                std.sys.Fs.read_text(merge_msg_path)?
+            } catch {
+                _ => fail bgit.Error.Io { msg: "read $merge_msg_path" }
+            }
+            let cleaned = strip_merge_msg_comments(raw)
+            if cleaned.trim().is_empty() {
+                fail bgit.Error.Usage { msg: "Aborting commit due to empty commit message." }
+            }
+            cleaned
+        }
+    }
+
+    let out = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: [move msg],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: false,
+        trailers: [],
+    })?
+    let _ = try std.sys.Fs.remove(std.path.join(r.git_dir, "MERGE_MODE"))
+    out
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    opts: MergeOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { bgit.Error } {
+    if opts.abort && opts.continue_merge {
+        fail bgit.Error.Usage { msg: "options '--abort' and '--continue' cannot be used together" }
+    }
+    if opts.no_ff && opts.ff_only {
+        fail bgit.Error.Usage { msg: "options '--no-ff' and '--ff-only' cannot be used together" }
+    }
+
+    if opts.abort {
+        return run_abort(r)?
+    }
+    if opts.continue_merge {
+        return run_continue(r, opts.message)?
+    }
+
+    if path_exists(std.path.join(r.git_dir, "MERGE_HEAD")) {
+        fail bgit.Error.Usage {
+            msg: "You have not concluded your merge (MERGE_HEAD exists). Please, commit your changes before merging.",
+        }
+    }
+
+    let target_spec = match opts.target {
+        .Some(t) => t.clone()
+        .None => fail bgit.Error.Usage { msg: "missing branch or commit argument to merge" }
+    }
+
+    // Check index has no unmerged entries and build stage-0 map for dirty-worktree validation
+    let idx_entries = bgit.index.read_index(r.git_dir)?
+    let idx_map = Map.new<str, bgit.index.IndexEntry>()
+    for e in move idx_entries {
+        if e.stage != 0u8 {
+            fail bgit.Error.Usage {
+                msg: "Merging is not possible because you have unmerged files.",
+            }
+        }
+        idx_map.insert(e.path.clone(), move e)
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    let .Some(ours_oid) = r.resolve_ref("HEAD")? else {
+        fail bgit.Error.Usage { msg: "cannot merge into an unborn branch (no HEAD commit)" }
+    }
+    let theirs_oid = r.resolve_rev(mut store, target_spec)?
+    let ours_commit = bgit.repo.peel_to_commit(mut store, ours_oid)?
+    let theirs_commit = bgit.repo.peel_to_commit(mut store, theirs_oid)?
+
+    // Already up to date
+    if bgit.merge_engine.is_ancestor(mut store, theirs_commit.oid, ours_commit.oid)? {
+        return "Already up to date.\n"
+    }
+
+    // Fast-forward merge
+    if bgit.merge_engine.is_ancestor(mut store, ours_commit.oid, theirs_commit.oid)? && !opts.no_ff {
+        bgit.worktree_ops.checkout_tree_transition(
+            r,
+            mut store,
+            .Some(ours_commit.tree),
+            theirs_commit.tree,
+            false,
+            false,
+        )?
+        bgit.refs.write_orig_head(r, ours_commit.oid)?
+        let committer = resolve_committer_best_effort(r)
+        bgit.refs.update_head_commit(
+            r,
+            theirs_commit.oid,
+            .Some(ours_commit.oid),
+            committer,
+            "merge $target_spec: Fast-forward",
+        )?
+        return "Updating ${ours_commit.oid.short(7)}..${theirs_commit.oid.short(7)}\nFast-forward\n"
+    }
+
+    if opts.ff_only {
+        fail bgit.Error.Usage { msg: "fatal: Not possible to fast-forward, aborting." }
+    }
+
+    // True 3-way merge
+    let base_oid_opt = bgit.merge_engine.find_merge_base(mut store, ours_commit.oid, theirs_commit.oid)?
+    let base_tree: Option<bgit.oid.Oid> = match base_oid_opt {
+        .Some(base_oid) => .Some(bgit.repo.peel_to_commit(mut store, base_oid)?.tree)
+        .None => .None
+    }
+
+    let res = bgit.merge_engine.merge_trees_3way(
+        mut store,
+        base_tree,
+        ours_commit.tree,
+        theirs_commit.tree,
+        "HEAD",
+        target_spec,
+    )?
+
+    // Verify dirty worktree / staged / untracked files will not be clobbered before modifying worktree
+    check_merge_clean(r, mut store, ours_commit.tree, idx_map, res)?
+
+    let (tree_opt, conflict_paths) = bgit.merge_engine.apply_merge_result(r, mut store, res)?
+    bgit.refs.write_orig_head(r, ours_commit.oid)?
+
+    let raw_msg = match opts.message {
+        .Some(m) => m.clone()
+        .None => "Merge branch '$target_spec'\n"
+    }
+    let merge_msg = if raw_msg.ends_with("\n") {
+        raw_msg
+    } else {
+        "${raw_msg}\n"
+    }
+
+    let .Some(merged_tree_oid) = tree_opt else {
+        write_git_state_file(r, "MERGE_HEAD", "${theirs_commit.oid.to_hex()}\n")?
+        let msg_buf = std.bytes.Bytes.new()
+        msg_buf.push_str(merge_msg)
+        msg_buf.push_str("\n# Conflicts:\n")
+        for cp in conflict_paths {
+            msg_buf.push_str("#\t$cp\n")
+        }
+        write_git_state_file(r, "MERGE_MSG", msg_buf.to_str() ?? merge_msg.clone())?
+        if opts.no_ff {
+            write_git_state_file(r, "MERGE_MODE", "no-ff\n")?
+        }
+
+        let err_buf = std.bytes.Bytes.new()
+        for c in res.conflicts {
+            err_buf.push_str("CONFLICT (${c.reason}): Merge conflict in ${c.path}\n")
+        }
+        err_buf.push_str("Automatic merge failed; fix conflicts and then commit the result.")
+        fail bgit.Error.Usage {
+            msg: err_buf.to_str() ?? "Automatic merge failed; fix conflicts and then commit the result.",
+        }
+    }
+
+    if opts.no_commit {
+        write_git_state_file(r, "MERGE_HEAD", "${theirs_commit.oid.to_hex()}\n")?
+        write_git_state_file(r, "MERGE_MSG", merge_msg)?
+        if opts.no_ff {
+            write_git_state_file(r, "MERGE_MODE", "no-ff\n")?
+        }
+        return "Automatic merge went well; stopped before committing as requested\n"
+    }
+
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    let author = bgit.config.resolve_identity(cfg, false)?
+    let committer = bgit.config.resolve_identity(cfg, true)?
+
+    let parents: Vec<bgit.oid.Oid> = [ours_commit.oid, theirs_commit.oid]
+    let commit_bytes = bgit.object.format_commit_bytes(
+        merged_tree_oid,
+        parents.view_of(),
+        author,
+        committer,
+        merge_msg,
+    )
+    let new_oid = store.write(.Commit, commit_bytes.view_of())?
+    bgit.refs.update_head_commit(
+        r,
+        new_oid,
+        .Some(ours_commit.oid),
+        committer,
+        "merge $target_spec: Merge made by the 'ort' strategy.",
+    )?
+    "Merge made by the 'ort' strategy.\n"
+}
+
+// --- Unit tests ---
+
+priv fn setup_merge_test_repo(
+    root: str,
+) -> bgit.repo.Repo needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } fails { bgit.Error } {
+    let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+        target_dir: root.clone(),
+        bare: false,
+        initial_branch: .Some("main"),
+    })?
+    let r = bgit.repo.Repo.discover(root)?
+    std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada")
+    std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000000 +0000")
+    std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada")
+    std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0000")
+    r
+}
+
+priv fn commit_all_for_test(
+    r: bgit.repo.Repo,
+    msg: str,
+) -> bgit.oid.Oid needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { bgit.Error } {
+    bgit.add_cmd.run(r, r.root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: [msg.clone()],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+}
+
+priv fn read_commit_for_merge_test(
+    r: bgit.repo.Repo,
+    oid: bgit.oid.Oid,
+) -> bgit.object.Commit needs { std.sys.Fs } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+    bgit.repo.peel_to_commit(mut store, oid)?
+}
+
+priv fn switch_branch_for_test(
+    r: bgit.repo.Repo,
+    name: str,
+    create: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let _ = if create {
+        bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .None,
+            create_branch: .Some(name.clone()),
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+    } else {
+        bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some(name.clone()),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+    }
+}
+
+test "merge fast-forward, already up to date, --no-ff, and --ff-only failure" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let r = setup_merge_test_repo("/repo_m_ff")?
+
+        std.sys.write_text("/repo_m_ff/a.txt", "v1\n")?
+        let c1 = commit_all_for_test(r, "initial")?
+
+        switch_branch_for_test(r, "feature", true)?
+        std.sys.write_text("/repo_m_ff/a.txt", "v2\n")?
+        std.sys.write_text("/repo_m_ff/b.txt", "feat\n")?
+        let c2 = commit_all_for_test(r, "feature work")?
+
+        switch_branch_for_test(r, "main", false)?
+        assert (r.resolve_ref("HEAD")?) == .Some(c1)
+
+        // 1. Fast-forward merge
+        let ff_out = run(r, MergeOpts {
+            target: .Some("feature"),
+            no_ff: false,
+            ff_only: false,
+            no_commit: false,
+            abort: false,
+            continue_merge: false,
+            message: .None,
+        })?
+        assert ff_out == "Updating ${c1.short(7)}..${c2.short(7)}\nFast-forward\n"
+        assert (r.resolve_ref("HEAD")?) == .Some(c2)
+        assert (r.resolve_ref("ORIG_HEAD")?) == .Some(c1)
+        assert std.sys.Fs.read_text("/repo_m_ff/a.txt")? == "v2\n"
+        assert std.sys.Fs.read_text("/repo_m_ff/b.txt")? == "feat\n"
+        assert std.sys.Fs.read_text("/repo_m_ff/.git/logs/HEAD")?.contains("merge feature: Fast-forward")
+
+        // 2. Already up to date
+        let up_out = run(r, MergeOpts {
+            target: .Some("feature"),
+            no_ff: false,
+            ff_only: false,
+            no_commit: false,
+            abort: false,
+            continue_merge: false,
+            message: .None,
+        })?
+        assert up_out == "Already up to date.\n"
+
+        // 3. --no-ff forces a 2-parent merge commit even when fast-forward is possible
+        switch_branch_for_test(r, "feature2", true)?
+        std.sys.write_text("/repo_m_ff/c.txt", "f2\n")?
+        let c3 = commit_all_for_test(r, "feature2 work")?
+
+        switch_branch_for_test(r, "main", false)?
+        let noff_out = run(r, MergeOpts {
+            target: .Some("feature2"),
+            no_ff: true,
+            ff_only: false,
+            no_commit: false,
+            abort: false,
+            continue_merge: false,
+            message: .None,
+        })?
+        assert noff_out == "Merge made by the 'ort' strategy.\n"
+        let m1_oid = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+        assert m1_oid != c3
+        let m1 = read_commit_for_merge_test(r, m1_oid)?
+        assert m1.parents.len() == 2u64 && m1.parents[0] == c2 && m1.parents[1] == c3
+        assert m1.message == "Merge branch 'feature2'\n"
+        assert std.sys.Fs.read_text("/repo_m_ff/c.txt")? == "f2\n"
+
+        // 4. --ff-only fails when branches have diverged
+        let _ = bgit.branch_cmd.run(r, .Create {
+            name: "diverged",
+            start_point: .Some(c2.to_hex()),
+            force: false,
+        })?
+        switch_branch_for_test(r, "diverged", false)?
+        std.sys.write_text("/repo_m_ff/d.txt", "div\n")?
+        let _ = commit_all_for_test(r, "diverged commit")?
+
+        switch_branch_for_test(r, "main", false)?
+        let ff_only_failed = try {
+            let _ = run(r, MergeOpts {
+                target: .Some("diverged"),
+                no_ff: false,
+                ff_only: true,
+                no_commit: false,
+                abort: false,
+                continue_merge: false,
+                message: .None,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("Not possible to fast-forward")
+            _ => false
+        }
+        assert ff_only_failed
+        assert (r.resolve_ref("HEAD")?) == .Some(m1_oid)
+    }
+}
+
+test "merge clean 3-way merge, --no-commit, and dirty worktree guard" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let r = setup_merge_test_repo("/repo_m_clean")?
+
+        std.sys.write_text("/repo_m_clean/shared.txt", "1\n2\n3\n4\n5\n")?
+        std.sys.write_text("/repo_m_clean/keep.txt", "keep\n")?
+        let _ = commit_all_for_test(r, "base")?
+
+        switch_branch_for_test(r, "feat", true)?
+        std.sys.write_text("/repo_m_clean/shared.txt", "1\n2\n3\n4\n5-feat\n")?
+        std.sys.write_text("/repo_m_clean/feat_new.txt", "fn\n")?
+        let c_feat = commit_all_for_test(r, "feat edit")?
+
+        switch_branch_for_test(r, "main", false)?
+        std.sys.write_text("/repo_m_clean/shared.txt", "1-main\n2\n3\n4\n5\n")?
+        std.sys.write_text("/repo_m_clean/main_new.txt", "mn\n")?
+        let c_main = commit_all_for_test(r, "main edit")?
+
+        // Dirty tracked file that would be overwritten blocks merge before modifying worktree
+        std.sys.write_text("/repo_m_clean/shared.txt", "dirty-local\n")?
+        let blocked = try {
+            let _ = run(r, MergeOpts {
+                target: .Some("feat"),
+                no_ff: false,
+                ff_only: false,
+                no_commit: false,
+                abort: false,
+                continue_merge: false,
+                message: .None,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("local changes") && msg.contains("shared.txt")
+            _ => false
+        }
+        assert blocked
+        assert !std.sys.Fs.exists("/repo_m_clean/feat_new.txt")?
+        assert (r.resolve_ref("HEAD")?) == .Some(c_main)
+
+        // Restore shared.txt; dirty an UNRELATED file keep.txt; test --no-commit
+        std.sys.write_text("/repo_m_clean/shared.txt", "1-main\n2\n3\n4\n5\n")?
+        std.sys.write_text("/repo_m_clean/keep.txt", "unrelated-dirty\n")?
+        let nc_out = run(r, MergeOpts {
+            target: .Some("feat"),
+            no_ff: false,
+            ff_only: false,
+            no_commit: true,
+            abort: false,
+            continue_merge: false,
+            message: .None,
+        })?
+        assert nc_out == "Automatic merge went well; stopped before committing as requested\n"
+        assert (r.resolve_ref("HEAD")?) == .Some(c_main)
+        assert std.sys.Fs.read_text("/repo_m_clean/.git/MERGE_HEAD")? == "${c_feat.to_hex()}\n"
+        assert std.sys.Fs.read_text("/repo_m_clean/.git/MERGE_MSG")? == "Merge branch 'feat'\n"
+        assert std.sys.Fs.read_text("/repo_m_clean/shared.txt")? == "1-main\n2\n3\n4\n5-feat\n"
+        assert std.sys.Fs.read_text("/repo_m_clean/feat_new.txt")? == "fn\n"
+        assert std.sys.Fs.read_text("/repo_m_clean/keep.txt")? == "unrelated-dirty\n"
+
+        // Abort the --no-commit merge, then run full clean 3-way merge with custom -m
+        let _ = run(r, MergeOpts {
+            target: .None,
+            no_ff: false,
+            ff_only: false,
+            no_commit: false,
+            abort: true,
+            continue_merge: false,
+            message: .None,
+        })?
+        let m_out = run(r, MergeOpts {
+            target: .Some("feat"),
+            no_ff: false,
+            ff_only: false,
+            no_commit: false,
+            abort: false,
+            continue_merge: false,
+            message: .Some("Merge feat cleanly"),
+        })?
+        assert m_out == "Merge made by the 'ort' strategy.\n"
+        let m_oid = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+        let m_commit = read_commit_for_merge_test(r, m_oid)?
+        assert m_commit.parents.len() == 2u64 && m_commit.parents[0] == c_main && m_commit.parents[1] == c_feat
+        assert m_commit.message == "Merge feat cleanly\n"
+        assert std.sys.Fs.read_text("/repo_m_clean/shared.txt")? == "1-main\n2\n3\n4\n5-feat\n"
+        assert std.sys.Fs.read_text("/repo_m_clean/feat_new.txt")? == "fn\n"
+        assert std.sys.Fs.read_text("/repo_m_clean/main_new.txt")? == "mn\n"
+        assert !std.sys.Fs.exists("/repo_m_clean/.git/MERGE_HEAD")?
+        let st = bgit.status.compute_status(r)?
+        assert st.len() == 0u64
+    }
+}
+
+test "merge conflict -> resolve -> add -> merge --continue" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let r = setup_merge_test_repo("/repo_m_cont")?
+
+        std.sys.write_text("/repo_m_cont/conflict.txt", "top\nbase\nbottom\n")?
+        let _ = commit_all_for_test(r, "base")?
+
+        switch_branch_for_test(r, "feat", true)?
+        std.sys.write_text("/repo_m_cont/conflict.txt", "top\nfeat\nbottom\n")?
+        std.sys.write_text("/repo_m_cont/feat.txt", "f\n")?
+        let c_feat = commit_all_for_test(r, "feat change")?
+
+        switch_branch_for_test(r, "main", false)?
+        std.sys.write_text("/repo_m_cont/conflict.txt", "top\nmain\nbottom\n")?
+        let c_main = commit_all_for_test(r, "main change")?
+
+        // Merging feat produces a conflict
+        let got_conflict = try {
+            let _ = run(r, MergeOpts {
+                target: .Some("feat"),
+                no_ff: false,
+                ff_only: false,
+                no_commit: false,
+                abort: false,
+                continue_merge: false,
+                message: .None,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("CONFLICT (content)") && msg.contains("conflict.txt")
+            _ => false
+        }
+        assert got_conflict
+        assert (r.resolve_ref("HEAD")?) == .Some(c_main)
+        assert (r.resolve_ref("ORIG_HEAD")?) == .Some(c_main)
+        assert std.sys.Fs.read_text("/repo_m_cont/.git/MERGE_HEAD")? == "${c_feat.to_hex()}\n"
+        let merge_msg = std.sys.Fs.read_text("/repo_m_cont/.git/MERGE_MSG")?
+        assert merge_msg.contains("Merge branch 'feat'") && merge_msg.contains("# Conflicts:") && merge_msg.contains("conflict.txt")
+        let wt_conf = std.sys.Fs.read_text("/repo_m_cont/conflict.txt")?
+        assert wt_conf.contains("<<<<<<< HEAD\nmain\n=======\nfeat\n>>>>>>> feat\n")
+        assert std.sys.Fs.read_text("/repo_m_cont/feat.txt")? == "f\n"
+
+        // --continue fails before conflict is resolved in index
+        let cont_blocked = try {
+            let _ = run(r, MergeOpts {
+                target: .None,
+                no_ff: false,
+                ff_only: false,
+                no_commit: false,
+                abort: false,
+                continue_merge: true,
+                message: .None,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("unmerged files")
+            _ => false
+        }
+        assert cont_blocked
+
+        // Resolve conflict, stage with bgit add, and run merge --continue
+        std.sys.write_text("/repo_m_cont/conflict.txt", "top\nresolved\nbottom\n")?
+        bgit.add_cmd.run(r, "/repo_m_cont", bgit.add_cmd.AddOpts {
+            all: false,
+            update: false,
+            force: false,
+            paths: ["conflict.txt"],
+        })?
+
+        let cont_out = run(r, MergeOpts {
+            target: .None,
+            no_ff: false,
+            ff_only: false,
+            no_commit: false,
+            abort: false,
+            continue_merge: true,
+            message: .None,
+        })?
+        let m_oid = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+        assert cont_out == "[main ${m_oid.short(7)}] Merge branch 'feat'\n"
+
+        let m_commit = read_commit_for_merge_test(r, m_oid)?
+        assert m_commit.parents.len() == 2u64 && m_commit.parents[0] == c_main && m_commit.parents[1] == c_feat
+        assert m_commit.message == "Merge branch 'feat'\n"
+        assert !std.sys.Fs.exists("/repo_m_cont/.git/MERGE_HEAD")?
+        assert !std.sys.Fs.exists("/repo_m_cont/.git/MERGE_MSG")?
+        assert std.sys.Fs.read_text("/repo_m_cont/conflict.txt")? == "top\nresolved\nbottom\n"
+        assert std.sys.Fs.read_text("/repo_m_cont/feat.txt")? == "f\n"
+        let st = bgit.status.compute_status(r)?
+        assert st.len() == 0u64
+    }
+}
+
+test "merge conflict -> merge --abort restores worktree and index completely" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let r = setup_merge_test_repo("/repo_m_abort")?
+
+        std.sys.write_text("/repo_m_abort/conflict.txt", "top\nbase\nbottom\n")?
+        std.sys.write_text("/repo_m_abort/del_on_main.txt", "orig\n")?
+        let _ = commit_all_for_test(r, "base")?
+
+        switch_branch_for_test(r, "feat", true)?
+        std.sys.write_text("/repo_m_abort/conflict.txt", "top\nfeat\nbottom\n")?
+        std.sys.write_text("/repo_m_abort/del_on_main.txt", "feat-mod\n")?
+        std.sys.write_text("/repo_m_abort/feat_only.txt", "added\n")?
+        let _ = commit_all_for_test(r, "feat work")?
+
+        switch_branch_for_test(r, "main", false)?
+        std.sys.write_text("/repo_m_abort/conflict.txt", "top\nmain\nbottom\n")?
+        std.sys.Fs.remove("/repo_m_abort/del_on_main.txt")?
+        let c_main = commit_all_for_test(r, "main work")?
+
+        // Trigger both content and modify/delete conflicts + clean added file
+        let conflicted = try {
+            let _ = run(r, MergeOpts {
+                target: .Some("feat"),
+                no_ff: false,
+                ff_only: false,
+                no_commit: false,
+                abort: false,
+                continue_merge: false,
+                message: .None,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("CONFLICT")
+            _ => false
+        }
+        assert conflicted
+        assert std.sys.Fs.exists("/repo_m_abort/.git/MERGE_HEAD")?
+        assert std.sys.Fs.exists("/repo_m_abort/feat_only.txt")?
+        assert std.sys.Fs.exists("/repo_m_abort/del_on_main.txt")?
+
+        // Abort restores worktree and index cleanly to c_main
+        let abort_out = run(r, MergeOpts {
+            target: .None,
+            no_ff: false,
+            ff_only: false,
+            no_commit: false,
+            abort: true,
+            continue_merge: false,
+            message: .None,
+        })?
+        assert abort_out == ""
+        assert (r.resolve_ref("HEAD")?) == .Some(c_main)
+        assert std.sys.Fs.read_text("/repo_m_abort/conflict.txt")? == "top\nmain\nbottom\n"
+        assert !std.sys.Fs.exists("/repo_m_abort/feat_only.txt")?
+        assert !std.sys.Fs.exists("/repo_m_abort/del_on_main.txt")?
+        assert !std.sys.Fs.exists("/repo_m_abort/.git/MERGE_HEAD")?
+        assert !std.sys.Fs.exists("/repo_m_abort/.git/MERGE_MSG")?
+        assert !std.sys.Fs.exists("/repo_m_abort/.git/MERGE_MODE")?
+
+        let idx = bgit.index.read_index(r.git_dir)?
+        assert idx.len() == 1u64 && idx[0].path == "conflict.txt" && idx[0].stage == 0u8
+        let st = bgit.status.compute_status(r)?
+        assert st.len() == 0u64
+
+        // Second --abort fails when no merge is in progress
+        let no_merge_err = try {
+            let _ = run(r, MergeOpts {
+                target: .None,
+                no_ff: false,
+                ff_only: false,
+                no_commit: false,
+                abort: true,
+                continue_merge: false,
+                message: .None,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("no merge to abort")
+            _ => false
+        }
+        assert no_merge_err
+    }
+}

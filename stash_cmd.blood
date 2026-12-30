@@ -1,0 +1,787 @@
+namespace bgit.stash_cmd
+
+pub enum StashAction {
+    Push { message: Option<str>, include_untracked: bool }
+    List
+    Pop { index: u64 }
+    Apply { index: u64 }
+    Drop { index: u64 }
+    Clear
+}
+
+priv struct StashReflogEntry {
+    pub raw: str
+    pub new_oid: bgit.oid.Oid
+    pub message: str
+}
+
+priv fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn has_unmerged_entries(entries: [bgit.index.IndexEntry]) -> bool {
+    for e in entries {
+        if e.stage != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_reflog_line(line: str) -> Option<StashReflogEntry> {
+    if line.len() < 81 {
+        return .None
+    }
+    let sp1 = try { line.find(" ")? } catch { _ => return .None }
+    let sp2 = try { line.find_from(" ", sp1 + 1)? } catch { _ => return .None }
+    let new_hex = line[(sp1 + 1)..sp2].clone()
+    let new_oid = try { bgit.oid.Oid.from_hex(new_hex)? } catch { _ => return .None }
+    let tab_opt: Option<u64> = try { .Some(line.find("\t")?) } catch { _ => .None }
+    let message = match tab_opt {
+        .Some(t) => line[(t + 1)..line.len()].clone()
+        .None => ""
+    }
+    .Some(StashReflogEntry {
+        raw: line.clone(),
+        new_oid,
+        message,
+    })
+}
+
+priv fn read_stash_reflog(r: bgit.repo.Repo) -> Vec<StashReflogEntry> needs { std.sys.Fs } fails { bgit.Error } {
+    let path = bgit.refs.reflog_file_path(r, "refs/stash")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists {
+        return []
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail bgit.Error.Io { msg: "read $path" }
+    }
+    let out: Vec<StashReflogEntry> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if parse_reflog_line(line) is .Some(entry) {
+            out.push(move entry)
+        }
+    }
+    move out
+}
+
+priv fn collect_untracked_rec(
+    root: str,
+    rel_dir: str,
+    tracked: Set<str>,
+    mut matcher: bgit.ignore.IgnoreMatcher,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let abs_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "list $abs_dir: $e" }
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+
+    let prev_rules_len = matcher.rules.len()
+    let has_gi = false
+    for e in entries {
+        if e.name == ".gitignore" && e.kind != .Dir {
+            has_gi = true
+            break
+        }
+    }
+    if has_gi {
+        matcher.load_file(rel_dir, std.path.join(abs_dir, ".gitignore"))
+    }
+
+    for e in entries {
+        if e.name == ".git" { continue }
+        let child_rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+        if e.kind == .Dir {
+            if matcher.is_ignored(child_rel, true) { continue }
+            collect_untracked_rec(root, child_rel, tracked, mut matcher, mut out)?
+        } else if e.kind == .File || e.kind == .Symlink {
+            if tracked.contains(child_rel) { continue }
+            if matcher.is_ignored(child_rel, false) { continue }
+            out.push(move child_rel)
+        }
+    }
+
+    loop () {
+        if matcher.rules.len() <= prev_rules_len { break }
+        let _ = try { matcher.rules.pop()? } catch { _ => break }
+        continue()
+    }
+}
+
+priv fn read_worktree_blob_and_mode(
+    full_path: str,
+    st: std.sys.Stat,
+) -> Option<(u32, Vec<u8>)> needs { std.sys.Fs } fails { bgit.Error } {
+    if st.kind == .Symlink {
+        let target = try {
+            std.sys.Fs.read_link(full_path)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "read_link $full_path: $e" }
+        }
+        return .Some((0o120000u32, std.bytes.of_str(target)))
+    }
+    if st.kind == .File {
+        let data = try {
+            std.sys.Fs.read(full_path)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "read $full_path: $e" }
+        }
+        let wt_mode: u32 = if (st.mode & 0o111u16) != 0u16 { 0o100755u32 } else { 0o100644u32 }
+        return .Some((wt_mode, move data))
+    }
+    .None
+}
+
+priv fn run_push(
+    r: bgit.repo.Repo,
+    message: Option<str>,
+    include_untracked: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+
+    let .Some(head_oid) = r.resolve_ref("HEAD")? else {
+        fail bgit.Error.Usage { msg: "You do not have the initial commit yet" }
+    }
+    let head_commit = bgit.repo.peel_to_commit(mut store, head_oid)?
+
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    if has_unmerged_entries(parsed.entries.view_of()) {
+        fail bgit.Error.Usage { msg: "cannot stash with unmerged index entries" }
+    }
+
+    // Build index tree (reusing valid TREE cache nodes!)
+    let (i_tree, i_ct) = bgit.index.build_tree_from_index(
+        mut store,
+        parsed.entries.view_of(),
+        parsed.cache_tree,
+    )?
+
+    // Parallel stat pass over tracked files: 0 = clean (reuse index entry!), 1 = deleted, 2 = check/modified
+    let n = parsed.entries.len()
+    let wt_flags = Vec.with_capacity<u8>(n)
+    for _ in 0..n { wt_flags.push(0u8) }
+    if n > 0u64 {
+        let chunk_len: u64 = 64u64
+        std.tasks.par_for_chunks_mut(mut wt_flags, chunk_len, |chunk_idx, mut chunk| {
+            let base = chunk_idx * chunk_len
+            for k in 0..chunk.len {
+                let e = parsed.entries[base + k]
+                if e.mode == 0o160000u32 { continue }
+                let full = std.path.join(r.root, e.path)
+                let st_opt = lstat_opt(full)
+                match st_opt {
+                    .None => { chunk[k] = 1u8 }
+                    .Some(st) => {
+                        if !bgit.status.stat_matches_index(e, st) {
+                            chunk[k] = 2u8
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    // Build worktree entries, only reading/hashing files whose stat changed!
+    let wt_entries = Vec.with_capacity<bgit.index.IndexEntry>(n)
+    let wt_changed_paths: Vec<str> = []
+    let tracked_set = Set.new<str>()
+    for i in 0..n {
+        let e = parsed.entries[i]
+        if include_untracked {
+            let _ = tracked_set.insert(e.path.clone())
+        }
+        let fl = wt_flags[i]
+        if fl == 0u8 {
+            wt_entries.push(e.clone())
+            continue
+        }
+        if fl == 1u8 {
+            wt_changed_paths.push(e.path.clone())
+            continue
+        }
+        let full = std.path.join(r.root, e.path)
+        let .Some(st) = lstat_opt(full) else {
+            wt_changed_paths.push(e.path.clone())
+            continue
+        }
+        match read_worktree_blob_and_mode(full, st)? {
+            .Some((wt_mode, wt_bytes)) => {
+                let wt_oid = bgit.oid.hash_object("blob", wt_bytes.view_of())
+                if wt_oid != e.oid {
+                    let _ = store.write(.Blob, wt_bytes.view_of())?
+                }
+                if wt_oid != e.oid || wt_mode != e.mode {
+                    wt_changed_paths.push(e.path.clone())
+                }
+                wt_entries.push(bgit.worktree_ops.zero_stat_index_entry(e.path, wt_mode, wt_oid))
+            }
+            .None => {
+                wt_changed_paths.push(e.path.clone())
+            }
+        }
+    }
+    let w_tree = if wt_changed_paths.len() == 0u64 {
+        i_tree
+    } else {
+        let w_ct = bgit.index.invalidate_cache_tree(i_ct, wt_changed_paths.view_of())
+        let (wt_oid, _) = bgit.index.build_tree_from_index(mut store, wt_entries.view_of(), .Some(w_ct))?
+        wt_oid
+    }
+
+    // Optionally collect untracked non-ignored files
+    let untracked_paths: Vec<str> = []
+    if include_untracked {
+        let matcher = bgit.ignore.IgnoreMatcher.new()
+        matcher.load_file("", std.path.join(r.common_dir, "info/exclude"))
+        collect_untracked_rec(r.root, "", tracked_set, mut matcher, mut untracked_paths)?
+        untracked_paths.sort()
+    }
+
+    if i_tree == head_commit.tree && w_tree == head_commit.tree && untracked_paths.len() == 0 {
+        return "No local changes to save\n"
+    }
+
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    let committer = bgit.config.resolve_identity(cfg, true)?
+    let author = try {
+        bgit.config.resolve_identity(cfg, false)?
+    } catch {
+        _ => committer.clone()
+    }
+
+    let branch = (r.current_branch()?) ?? "(no branch)"
+    let head_short = head_commit.oid.short(7)
+    let head_subj = head_commit.subject()
+    let stash_msg = match message {
+        .Some(m) => "On $branch: $m"
+        .None => "WIP on $branch: $head_short $head_subj"
+    }
+
+    // Build optional 0-parent untracked commit
+    let u_oid: Option<bgit.oid.Oid> = if include_untracked && untracked_paths.len() > 0 {
+        let u_entries = Vec.with_capacity<bgit.index.IndexEntry>(untracked_paths.len())
+        for upath in untracked_paths {
+            let full = std.path.join(r.root, upath)
+            let .Some(st) = lstat_opt(full) else { continue }
+            if read_worktree_blob_and_mode(full, st)? is .Some((u_mode, u_bytes)) {
+                let blob_oid = store.write(.Blob, u_bytes.view_of())?
+                u_entries.push(bgit.worktree_ops.zero_stat_index_entry(upath, u_mode, blob_oid))
+            }
+        }
+        let (u_tree, _) = bgit.index.build_tree_from_index(mut store, u_entries.view_of(), .None)?
+        let no_parents: Vec<bgit.oid.Oid> = []
+        let u_msg = "untracked files on $branch: $head_short $head_subj\n"
+        let u_bytes = bgit.object.format_commit_bytes(
+            u_tree,
+            no_parents.view_of(),
+            author,
+            committer,
+            u_msg,
+        )
+        .Some(store.write(.Commit, u_bytes.view_of())?)
+    } else {
+        .None
+    }
+
+    // Build index commit
+    let i_parents: Vec<bgit.oid.Oid> = [head_commit.oid]
+    let i_msg = "index on $branch: $head_short $head_subj\n"
+    let i_bytes = bgit.object.format_commit_bytes(
+        i_tree,
+        i_parents.view_of(),
+        author,
+        committer,
+        i_msg,
+    )
+    let i_oid = store.write(.Commit, i_bytes.view_of())?
+
+    // Build worktree stash commit
+    let w_parents: Vec<bgit.oid.Oid> = [head_commit.oid, i_oid]
+    if u_oid is .Some(uo) {
+        w_parents.push(uo)
+    }
+    let w_bytes = bgit.object.format_commit_bytes(
+        w_tree,
+        w_parents.view_of(),
+        author,
+        committer,
+        "$stash_msg\n",
+    )
+    let w_oid = store.write(.Commit, w_bytes.view_of())?
+
+    // Update refs/stash and append to logs/refs/stash
+    bgit.refs.update_ref(r, "refs/stash", w_oid, .None, committer, stash_msg)?
+
+    // Reset worktree & index to HEAD, and remove stashed untracked files
+    bgit.worktree_ops.checkout_tree_transition(
+        r,
+        mut store,
+        .Some(head_commit.tree),
+        head_commit.tree,
+        true,
+        true,
+    )?
+    if include_untracked {
+        for upath in untracked_paths {
+            bgit.worktree_ops.remove_worktree_file(r.root, upath)
+        }
+    }
+
+    "Saved working directory and index state $stash_msg\n"
+}
+
+priv fn run_list(r: bgit.repo.Repo) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let lines = read_stash_reflog(r)?
+    if lines.len() == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let idx: u64 = 0u64
+    let pos = lines.len()
+    while pos > 0u64 {
+        pos = pos - 1u64
+        out.push_str("stash@{$idx}: ${lines[pos].message}\n")
+        idx = idx + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_drop(r: bgit.repo.Repo, index: u64) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let lines = read_stash_reflog(r)?
+    if index >= lines.len() {
+        fail bgit.Error.NotFound { what: "stash@{$index}" }
+    }
+    let drop_pos = lines.len() - 1u64 - index
+    let dropped_oid = lines[drop_pos].new_oid
+
+    let remaining: Vec<StashReflogEntry> = []
+    for i in 0..lines.len() {
+        if i != drop_pos {
+            remaining.push(lines[i].clone())
+        }
+    }
+
+    if remaining.len() == 0 {
+        bgit.refs.delete_ref(r, "refs/stash")?
+    } else {
+        // Rewrite logs/refs/stash keeping reflog chain consistent
+        let buf = std.bytes.Bytes.new()
+        let prev_oid = bgit.oid.Oid.zero()
+        for entry in remaining {
+            let tail = if entry.raw.len() >= 40 {
+                entry.raw[40..entry.raw.len()].clone()
+            } else {
+                ""
+            }
+            buf.push_str(prev_oid.to_hex())
+            buf.push_str(tail)
+            buf.push_byte(10u8)
+            prev_oid = entry.new_oid
+        }
+        let log_path = bgit.refs.reflog_file_path(r, "refs/stash")
+        bgit.lock.write_locked(log_path, buf.view_of())?
+
+        let top_oid = remaining[remaining.len() - 1u64].new_oid
+        let dummy = bgit.object.Identity { name: "", email: "", timestamp: 0i64, tz: "+0000" }
+        // Empty reflog_msg updates refs/stash atomically without appending a new reflog line
+        bgit.refs.update_ref(r, "refs/stash", top_oid, .None, dummy, "")?
+    }
+
+    "Dropped stash@{$index} (${dropped_oid.to_hex()})\n"
+}
+
+priv fn run_apply_or_pop(
+    r: bgit.repo.Repo,
+    index: u64,
+    drop_after: bool,
+) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let lines = read_stash_reflog(r)?
+    if index >= lines.len() {
+        fail bgit.Error.NotFound { what: "stash@{$index}" }
+    }
+    let pos = lines.len() - 1u64 - index
+    let w_oid = lines[pos].new_oid
+
+    let cur_entries = bgit.index.read_index(r.git_dir)?
+    if has_unmerged_entries(cur_entries.view_of()) {
+        fail bgit.Error.Usage { msg: "cannot apply stash with unmerged index entries" }
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    let .Some(head_oid) = r.resolve_ref("HEAD")? else {
+        fail bgit.Error.Usage { msg: "cannot apply stash on unborn HEAD" }
+    }
+    let head_commit = bgit.repo.peel_to_commit(mut store, head_oid)?
+
+    let w_commit = bgit.repo.peel_to_commit(mut store, w_oid)?
+    if w_commit.parents.len() < 2 {
+        fail bgit.Error.BadObject { msg: "${w_oid.to_hex()} is not a stash-like commit" }
+    }
+    let base_commit = bgit.repo.peel_to_commit(mut store, w_commit.parents[0])?
+
+    // Check untracked files from 3rd parent (if any) before mutating worktree
+    let untracked_flat: Option<Map<str, bgit.object.FlatEntry>> = if w_commit.parents.len() >= 3 {
+        let u_commit = bgit.repo.peel_to_commit(mut store, w_commit.parents[2])?
+        let flat = bgit.object.flatten_tree(mut store, u_commit.tree)?
+        for k in flat.keys_view() {
+            let full = std.path.join(r.root, k)
+            if lstat_opt(full).is_some() {
+                fail bgit.Error.Usage { msg: "$k already exists, no checkout" }
+            }
+        }
+        .Some(move flat)
+    } else {
+        .None
+    }
+
+    let res = bgit.merge_engine.merge_trees_3way(
+        mut store,
+        .Some(base_commit.tree),
+        head_commit.tree,
+        w_commit.tree,
+        "Updated upstream",
+        "Stashed changes",
+    )?
+    let (tree_opt, conflicts) = bgit.merge_engine.apply_merge_result(r, mut store, res)?
+
+    // Materialize stashed untracked files back into worktree (leaving them untracked in index)
+    if untracked_flat is .Some(u_flat) {
+        let u_paths: Vec<str> = []
+        for k in u_flat.keys_view() {
+            u_paths.push(k.clone())
+        }
+        u_paths.sort()
+        for p in u_paths {
+            let .Some(fe) = u_flat.lookup(p) else { continue }
+            let data: Vec<u8> = if fe.mode == 0o160000u32 {
+                []
+            } else {
+                store.read(fe.oid)?.data
+            }
+            let _ = bgit.worktree_ops.write_worktree_entry(r.root, p, fe.mode, data.view_of())?
+        }
+    }
+
+    if tree_opt is .None {
+        // Never drop on pop when conflicts occur (matching Git)
+        let msg_buf = std.bytes.Bytes.new()
+        for p in conflicts {
+            msg_buf.push_str("CONFLICT (content): Merge conflict in $p\n")
+        }
+        if drop_after {
+            msg_buf.push_str("The stash entry is kept in case you need it again.")
+        } else {
+            msg_buf.push_str("Could not apply stash@{$index} cleanly due to conflicts.")
+        }
+        fail bgit.Error.Usage { msg: msg_buf.to_str() ?? "stash apply conflict" }
+    }
+
+    if drop_after {
+        return run_drop(r, index)?
+    }
+    ""
+}
+
+priv fn run_clear(r: bgit.repo.Repo) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    bgit.refs.delete_ref(r, "refs/stash")?
+    let _ = try std.sys.Fs.remove(bgit.refs.reflog_file_path(r, "refs/stash"))
+    ""
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    action: StashAction,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { bgit.Error } {
+    match action {
+        .Push { message, include_untracked } => run_push(r, message, include_untracked)?
+        .List => run_list(r)?
+        .Pop { index } => run_apply_or_pop(r, index, true)?
+        .Apply { index } => run_apply_or_pop(r, index, false)?
+        .Drop { index } => run_drop(r, index)?
+        .Clear => run_clear(r)?
+    }
+}
+
+priv fn setup_stash_repo(
+    root: str,
+) -> (bgit.repo.Repo, bgit.oid.Oid) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Env.TestControl,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+} fails { bgit.Error } {
+    let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+        target_dir: root.clone(),
+        bare: false,
+        initial_branch: .Some("main"),
+    })?
+    let r = bgit.repo.Repo.discover(root)?
+    std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada Lovelace")
+    std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000000 +0000")
+    std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada Lovelace")
+    std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0000")
+
+    try {
+        std.sys.write_text(std.path.join(root, "a.txt"), "line1\nline2\nline3\n")?
+        std.sys.write_text(std.path.join(root, "b.txt"), "keep\n")?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write seed: $e" }
+    }
+    bgit.add_cmd.run(r, root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: ["initial commit"],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    let c0 = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+    (r, c0)
+}
+
+test "stash push, list, apply, pop, and empty working tree check" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, c0) = setup_stash_repo("/repo_st_basic")?
+
+        // Clean working tree -> No local changes to save
+        assert run(r, .List)? == ""
+        let clean_msg = run(r, .Push { message: .None, include_untracked: false })?
+        assert clean_msg == "No local changes to save\n"
+        assert (r.resolve_ref("refs/stash")?).is_none()
+
+        // Modify a.txt and delete b.txt, push with default WIP message
+        std.sys.write_text("/repo_st_basic/a.txt", "line1\nstashed-edit\nline3\n")?
+        std.sys.Fs.remove("/repo_st_basic/b.txt")?
+        let push1 = run(r, .Push { message: .None, include_untracked: false })?
+        assert push1 == "Saved working directory and index state WIP on main: ${c0.short(7)} initial commit\n"
+
+        // Worktree restored to HEAD
+        assert std.sys.Fs.read_text("/repo_st_basic/a.txt")? == "line1\nline2\nline3\n"
+        assert std.sys.Fs.read_text("/repo_st_basic/b.txt")? == "keep\n"
+        let stash1_oid = (r.resolve_ref("refs/stash")?) ?? bgit.oid.Oid.zero()
+        assert !stash1_oid.is_zero()
+
+        // Verify native 2-parent Git stash commit structure
+        let store = r.object_store()
+        defer store.close()
+        let w1 = bgit.repo.peel_to_commit(mut store, stash1_oid)?
+        assert w1.parents.len() == 2
+        assert w1.parents[0] == c0
+
+        // Push a second stash with custom message
+        std.sys.write_text("/repo_st_basic/b.txt", "second-stash\n")?
+        let push2 = run(r, .Push { message: .Some("custom note"), include_untracked: false })?
+        assert push2 == "Saved working directory and index state On main: custom note\n"
+        let stash2_oid = (r.resolve_ref("refs/stash")?) ?? bgit.oid.Oid.zero()
+
+        // List shows newest first
+        let list_out = run(r, .List)?
+        assert list_out == "stash@{0}: On main: custom note\nstash@{1}: WIP on main: ${c0.short(7)} initial commit\n"
+
+        // Apply stash@{0} restores b.txt without dropping it
+        let apply_out = run(r, .Apply { index: 0u64 })?
+        assert apply_out == ""
+        assert std.sys.Fs.read_text("/repo_st_basic/b.txt")? == "second-stash\n"
+        assert run(r, .List)? == list_out
+
+        // Reset worktree cleanly and pop stash@{1} (older entry)
+        let _ = bgit.reset_cmd.run(r, "/repo_st_basic", bgit.reset_cmd.ResetOpts {
+            mode: .Hard,
+            target: "HEAD",
+            paths: [],
+        })?
+        let pop1 = run(r, .Pop { index: 1u64 })?
+        assert pop1 == "Dropped stash@{1} (${stash1_oid.to_hex()})\n"
+        assert std.sys.Fs.read_text("/repo_st_basic/a.txt")? == "line1\nstashed-edit\nline3\n"
+        assert !std.sys.Fs.exists("/repo_st_basic/b.txt")?
+        assert (r.resolve_ref("refs/stash")?) == .Some(stash2_oid)
+        assert run(r, .List)? == "stash@{0}: On main: custom note\n"
+
+        // Reset and pop remaining stash@{0} -> refs/stash deleted
+        let _ = bgit.reset_cmd.run(r, "/repo_st_basic", bgit.reset_cmd.ResetOpts {
+            mode: .Hard,
+            target: "HEAD",
+            paths: [],
+        })?
+        let pop0 = run(r, .Pop { index: 0u64 })?
+        assert pop0 == "Dropped stash@{0} (${stash2_oid.to_hex()})\n"
+        assert std.sys.Fs.read_text("/repo_st_basic/b.txt")? == "second-stash\n"
+        assert (r.resolve_ref("refs/stash")?).is_none()
+        assert run(r, .List)? == ""
+    }
+}
+
+test "stash push -u includes untracked non-ignored files and pop restores them untracked" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, c0) = setup_stash_repo("/repo_st_untracked")?
+
+        std.sys.write_text("/repo_st_untracked/.gitignore", "*.log\n")?
+        bgit.add_cmd.run(r, "/repo_st_untracked", bgit.add_cmd.AddOpts {
+            all: false,
+            update: false,
+            force: false,
+            paths: [".gitignore"],
+        })?
+        let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+            messages: ["add gitignore"],
+            all: false,
+            amend: false,
+            allow_empty: false,
+            no_verify: true,
+            trailers: [],
+        })?
+        let head_oid = (r.resolve_ref("HEAD")?) ?? c0
+
+        std.sys.Fs.make_dir_all("/repo_st_untracked/notes")?
+        std.sys.write_text("/repo_st_untracked/notes/todo.txt", "remember this\n")?
+        std.sys.write_text("/repo_st_untracked/debug.log", "ignored log\n")?
+
+        // Without -u, untracked files are not stashed
+        let no_u = run(r, .Push { message: .None, include_untracked: false })?
+        assert no_u == "No local changes to save\n"
+        assert std.sys.Fs.exists("/repo_st_untracked/notes/todo.txt")?
+
+        // With -u, non-ignored untracked file is stashed into 3rd parent and removed from worktree; ignored stays
+        let with_u = run(r, .Push { message: .Some("save untracked"), include_untracked: true })?
+        assert with_u == "Saved working directory and index state On main: save untracked\n"
+        assert !std.sys.Fs.exists("/repo_st_untracked/notes/todo.txt")?
+        assert !std.sys.Fs.exists("/repo_st_untracked/notes")?
+        assert std.sys.Fs.exists("/repo_st_untracked/debug.log")?
+
+        let stash_oid = (r.resolve_ref("refs/stash")?) ?? bgit.oid.Oid.zero()
+        let store = r.object_store()
+        defer store.close()
+        let w_commit = bgit.repo.peel_to_commit(mut store, stash_oid)?
+        assert w_commit.parents.len() == 3
+        assert w_commit.parents[0] == head_oid
+        let u_commit = bgit.repo.peel_to_commit(mut store, w_commit.parents[2])?
+        assert u_commit.parents.len() == 0
+
+        // Pop restores notes/todo.txt to worktree without adding it to .git/index
+        let _ = run(r, .Pop { index: 0u64 })?
+        assert std.sys.Fs.read_text("/repo_st_untracked/notes/todo.txt")? == "remember this\n"
+        let idx = bgit.index.read_index(r.git_dir)?
+        let in_idx = false
+        for e in idx {
+            if e.path == "notes/todo.txt" {
+                in_idx = true
+            }
+        }
+        assert !in_idx
+    }
+}
+
+test "stash drop, clear, out-of-range error, and pop keeps stash on conflict" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, _) = setup_stash_repo("/repo_st_drop")?
+
+        // Push 3 stashes
+        std.sys.write_text("/repo_st_drop/a.txt", "line1\ns1\nline3\n")?
+        let _ = run(r, .Push { message: .Some("first"), include_untracked: false })?
+        let oid1 = (r.resolve_ref("refs/stash")?) ?? bgit.oid.Oid.zero()
+
+        std.sys.write_text("/repo_st_drop/a.txt", "line1\ns2\nline3\n")?
+        let _ = run(r, .Push { message: .Some("second"), include_untracked: false })?
+        let oid2 = (r.resolve_ref("refs/stash")?) ?? bgit.oid.Oid.zero()
+
+        std.sys.write_text("/repo_st_drop/a.txt", "line1\ns3\nline3\n")?
+        let _ = run(r, .Push { message: .Some("third"), include_untracked: false })?
+        let oid3 = (r.resolve_ref("refs/stash")?) ?? bgit.oid.Oid.zero()
+
+        // Out-of-range drop fails with NotFound
+        let oor = try {
+            let _ = run(r, .Drop { index: 5u64 })?
+            false
+        } catch {
+            bgit.Error.NotFound { what } => what == "stash@{5}"
+            _ => false
+        }
+        assert oor
+
+        // Drop top entry (stash@{0} == third) moves refs/stash to oid2 without extra reflog entry
+        let drop0 = run(r, .Drop { index: 0u64 })?
+        assert drop0 == "Dropped stash@{0} (${oid3.to_hex()})\n"
+        assert (r.resolve_ref("refs/stash")?) == .Some(oid2)
+        assert run(r, .List)? == "stash@{0}: On main: second\nstash@{1}: On main: first\n"
+
+        // Advance HEAD with conflicting edit on a.txt; pop fails and keeps stash@{0} intact!
+        std.sys.write_text("/repo_st_drop/a.txt", "line1\nmain-conflict\nline3\n")?
+        bgit.add_cmd.run(r, "/repo_st_drop", bgit.add_cmd.AddOpts {
+            all: true,
+            update: false,
+            force: false,
+            paths: [],
+        })?
+        let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+            messages: ["conflicting main change"],
+            all: false,
+            amend: false,
+            allow_empty: false,
+            no_verify: true,
+            trailers: [],
+        })?
+
+        let pop_conflict = try {
+            let _ = run(r, .Pop { index: 0u64 })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("a.txt") && msg.contains("kept")
+            _ => false
+        }
+        assert pop_conflict
+        assert (r.resolve_ref("refs/stash")?) == .Some(oid2)
+        assert run(r, .List)? == "stash@{0}: On main: second\nstash@{1}: On main: first\n"
+        let _ = oid1
+
+        // Clear removes refs/stash and logs/refs/stash completely
+        let clear_out = run(r, .Clear)?
+        assert clear_out == ""
+        assert (r.resolve_ref("refs/stash")?).is_none()
+        assert run(r, .List)? == ""
+        assert !std.sys.Fs.exists("/repo_st_drop/.git/logs/refs/stash")?
+    }
+}

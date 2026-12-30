@@ -1,0 +1,609 @@
+namespace bgit.remote_cmd
+
+pub struct RemoteInfo {
+    pub name: str
+    pub url: str
+    pub fetch_spec: str
+}
+
+pub enum RemoteAction {
+    List { verbose: bool }
+    Add { name: str, url: str }
+    Remove { name: str }
+    Rename { old_name: str, new_name: str }
+    GetUrl { name: str }
+    SetUrl { name: str, url: str }
+}
+
+priv fn escape_config_quoted(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 { // '\\'
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 34u8 { // '"'
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 10u8 { // '\n'
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 9u8 { // '\t'
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn format_config_value(value: str) -> str {
+    let n = value.len()
+    if n == 0u64 {
+        return "\"\""
+    }
+    let needs_quote = value.byte(0) == 32u8
+        || value.byte(0) == 9u8
+        || value.byte(n - 1u64) == 32u8
+        || value.byte(n - 1u64) == 9u8
+    if !needs_quote {
+        for i in 0..n {
+            let b = value.byte(i)
+            if b == 35u8 || b == 59u8 || b == 34u8 || b == 92u8 || b == 10u8 || b == 9u8 || b == 13u8 {
+                needs_quote = true
+                break
+            }
+        }
+    }
+    if needs_quote {
+        "\"${escape_config_quoted(value)}\""
+    } else {
+        value.clone()
+    }
+}
+
+priv fn format_section_header(section: str, subsection: Option<str>) -> str {
+    match subsection {
+        .Some(sub) => "[$section \"${escape_config_quoted(sub)}\"]"
+        .None => "[$section]"
+    }
+}
+
+priv fn parse_header_section(trimmed: str) -> Option<(str, Option<str>)> {
+    let n = trimmed.len()
+    if n < 2u64 || trimmed.byte(0) != 91u8 { // '['
+        return .None
+    }
+    let pos: u64 = 1u64
+    while pos < n && (trimmed.byte(pos) == 32u8 || trimmed.byte(pos) == 9u8) {
+        pos = pos + 1u64
+    }
+    let sec_start = pos
+    while pos < n {
+        let b = trimmed.byte(pos)
+        if b == 93u8 || b == 34u8 || b == 32u8 || b == 9u8 { break }
+        pos = pos + 1u64
+    }
+    if pos == sec_start {
+        return .None
+    }
+    let raw_sec = trimmed[sec_start..pos].clone()
+    while pos < n && (trimmed.byte(pos) == 32u8 || trimmed.byte(pos) == 9u8) {
+        pos = pos + 1u64
+    }
+
+    let section = ""
+    let subsection: Option<str> = .None
+    if pos < n && trimmed.byte(pos) == 34u8 { // '"'
+        section = std.text.ascii_lower_str(raw_sec)
+        let sub_buf = std.bytes.Bytes.new()
+        pos = pos + 1u64
+        let closed = false
+        while pos < n {
+            let b = trimmed.byte(pos)
+            if b == 92u8 && pos + 1u64 < n {
+                sub_buf.push_byte(trimmed.byte(pos + 1u64))
+                pos = pos + 2u64
+            } else if b == 34u8 {
+                pos = pos + 1u64
+                closed = true
+                break
+            } else {
+                sub_buf.push_byte(b)
+                pos = pos + 1u64
+            }
+        }
+        if !closed {
+            return .None
+        }
+        subsection = .Some(sub_buf.to_str() ?? "")
+        while pos < n && (trimmed.byte(pos) == 32u8 || trimmed.byte(pos) == 9u8) {
+            pos = pos + 1u64
+        }
+    } else {
+        let dot_opt: Option<u64> = try { .Some(std.text.find(raw_sec, ".")?) } catch { _ => .None }
+        if dot_opt is .Some(dot) {
+            section = std.text.ascii_lower_str(raw_sec[0..dot].clone())
+            subsection = .Some(std.text.ascii_lower_str(raw_sec[(dot + 1u64)..raw_sec.len()].clone()))
+        } else {
+            section = std.text.ascii_lower_str(raw_sec)
+        }
+    }
+
+    if pos >= n || trimmed.byte(pos) != 93u8 { // ']'
+        return .None
+    }
+    .Some((section, subsection))
+}
+
+priv fn header_matches(trimmed: str, want_sec_lower: str, want_sub: Option<str>) -> bool {
+    let .Some((sec, sub)) = parse_header_section(trimmed) else {
+        return false
+    }
+    if sec != want_sec_lower {
+        return false
+    }
+    sub == want_sub
+}
+
+priv fn extract_entry_key(trimmed: str) -> Option<str> {
+    if trimmed.is_empty() { return .None }
+    let b0 = trimmed.byte(0)
+    if b0 == 35u8 || b0 == 59u8 || b0 == 91u8 { return .None }
+    let end = trimmed.len()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 61u8 || b == 35u8 || b == 59u8 { // '=', '#', ';'
+            end = i
+            break
+        }
+    }
+    let raw_key = trimmed[0..end].trim()
+    if raw_key.is_empty() { return .None }
+    .Some(std.text.ascii_lower_str(raw_key))
+}
+
+priv fn read_config_lines(config_path: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Error } {
+    let exists = try { std.sys.Fs.exists(config_path)? } catch { _ => false }
+    if !exists {
+        return []
+    }
+    let text = try {
+        std.sys.Fs.read_text(config_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail bgit.Error.Io { msg: "read config $config_path: $kind" }
+        _ => fail bgit.Error.Config { msg: "invalid utf-8 in config $config_path" }
+    }
+    if text.is_empty() {
+        return []
+    }
+    text.lines()
+}
+
+pub fn set_config_key(
+    config_path: str,
+    section: str,
+    subsection: Option<str>,
+    key: str,
+    value: str,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let lines = read_config_lines(config_path)?
+    let want_sec_lower = std.text.ascii_lower_str(section)
+    let want_key_lower = std.text.ascii_lower_str(key)
+    let new_line = "\t${key} = ${format_config_value(value)}"
+
+    let in_target = false
+    let insert_idx: Option<u64> = .None
+    let replace_idx: Option<u64> = .None
+
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() && t.byte(0) == 91u8 {
+            if header_matches(t, want_sec_lower, subsection) {
+                in_target = true
+                insert_idx = .Some(i + 1u64)
+            } else {
+                in_target = false
+            }
+        } else if in_target {
+            if !t.is_empty() {
+                insert_idx = .Some(i + 1u64)
+                if extract_entry_key(t) is .Some(k) && k == want_key_lower {
+                    replace_idx = .Some(i)
+                }
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(lines.len() * 32u64 + 64u64)
+    if replace_idx is .Some(ridx) {
+        for i in 0..lines.len() {
+            if i == ridx {
+                out.push_str(new_line)
+            } else {
+                out.push_str(lines[i])
+            }
+            out.push_byte(10u8)
+        }
+    } else if insert_idx is .Some(ins) {
+        for i in 0..ins {
+            out.push_str(lines[i])
+            out.push_byte(10u8)
+        }
+        out.push_str(new_line)
+        out.push_byte(10u8)
+        for i in ins..lines.len() {
+            out.push_str(lines[i])
+            out.push_byte(10u8)
+        }
+    } else {
+        for i in 0..lines.len() {
+            out.push_str(lines[i])
+            out.push_byte(10u8)
+        }
+        out.push_str(format_section_header(section, subsection))
+        out.push_byte(10u8)
+        out.push_str(new_line)
+        out.push_byte(10u8)
+    }
+
+    bgit.lock.write_locked(config_path, out.view_of())?
+}
+
+pub fn remove_config_section(
+    config_path: str,
+    section: str,
+    subsection: Option<str>,
+) -> bool needs { std.sys.Fs } fails { bgit.Error } {
+    let exists = try { std.sys.Fs.exists(config_path)? } catch { _ => false }
+    if !exists {
+        return false
+    }
+    let lines = read_config_lines(config_path)?
+    let want_sec_lower = std.text.ascii_lower_str(section)
+
+    let in_target = false
+    let removed = false
+    let out = std.bytes.Bytes.with_capacity(lines.len() * 32u64)
+
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() && t.byte(0) == 91u8 {
+            if header_matches(t, want_sec_lower, subsection) {
+                in_target = true
+                removed = true
+                continue
+            } else {
+                in_target = false
+            }
+        }
+        if !in_target {
+            out.push_str(lines[i])
+            out.push_byte(10u8)
+        }
+    }
+
+    if !removed {
+        return false
+    }
+    bgit.lock.write_locked(config_path, out.view_of())?
+    true
+}
+
+pub fn list_remotes(r: bgit.repo.Repo) -> Vec<RemoteInfo> needs { std.sys.Fs, std.sys.Env } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    let out: Vec<RemoteInfo> = []
+    for k in cfg.entries.keys_view() {
+        if k.starts_with("remote.") && k.ends_with(".url") && k.len() > 11u64 {
+            let name = k[7..(k.len() - 4u64)].clone()
+            let url = cfg.entries.lookup(k) ?? ""
+            let fetch_spec = cfg.get("remote.$name.fetch") ?? ""
+            out.push(RemoteInfo { name, url, fetch_spec })
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    move out
+}
+
+priv fn validate_remote_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") {
+        return false
+    }
+    bgit.branch_cmd.validate_ref_name(name)
+}
+
+priv fn read_loose_symref_target(r: bgit.repo.Repo, ref_name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = bgit.refs.ref_file_path(r, ref_name)
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let t = text.trim()
+    if t.starts_with("ref:") {
+        return .Some(t[4..t.len()].trim())
+    }
+    .None
+}
+
+priv fn run_list(r: bgit.repo.Repo, verbose: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    let remotes = list_remotes(r)
+    let out = std.bytes.Bytes.new()
+    for ri in remotes {
+        if verbose {
+            let push_url = cfg.get("remote.${ri.name}.pushurl") ?? ri.url.clone()
+            out.push_str("${ri.name}\t${ri.url} (fetch)\n")
+            out.push_str("${ri.name}\t${push_url} (push)\n")
+        } else {
+            out.push_str("${ri.name}\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_add(
+    r: bgit.repo.Repo,
+    name: str,
+    url: str,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Error } {
+    if !validate_remote_name(name) {
+        fail bgit.Error.Usage { msg: "'$name' is not a valid remote name" }
+    }
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    if cfg.get("remote.$name.url").is_some() {
+        fail bgit.Error.Usage { msg: "remote $name already exists." }
+    }
+    let cfg_path = std.path.join(r.common_dir, "config")
+    set_config_key(cfg_path, "remote", .Some(name.clone()), "url", url)?
+    set_config_key(
+        cfg_path,
+        "remote",
+        .Some(name.clone()),
+        "fetch",
+        "+refs/heads/*:refs/remotes/$name/*",
+    )?
+    ""
+}
+
+priv fn run_remove(
+    r: bgit.repo.Repo,
+    name: str,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Error } {
+    let cfg_path = std.path.join(r.common_dir, "config")
+    let removed = remove_config_section(cfg_path, "remote", .Some(name.clone()))?
+    if !removed {
+        fail bgit.Error.NotFound { what: "remote '$name'" }
+    }
+    let prefix = "refs/remotes/$name/"
+    let sub_refs = bgit.refs.list_refs_with_prefix(r, prefix)
+    for sub in sub_refs {
+        bgit.refs.delete_ref(r, "${prefix}${sub}")?
+    }
+    let remote_dir = std.path.join(r.common_dir, "refs/remotes/$name")
+    let _ = try std.sys.Fs.remove_tree(remote_dir)
+    ""
+}
+
+priv fn run_rename(
+    r: bgit.repo.Repo,
+    old_name: str,
+    new_name: str,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Error } {
+    if !validate_remote_name(new_name) {
+        fail bgit.Error.Usage { msg: "'$new_name' is not a valid remote name" }
+    }
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    let .Some(old_url) = cfg.get("remote.$old_name.url") else {
+        fail bgit.Error.NotFound { what: "remote '$old_name'" }
+    }
+    if old_name == new_name {
+        return ""
+    }
+    if cfg.get("remote.$new_name.url").is_some() {
+        fail bgit.Error.Usage { msg: "remote $new_name already exists." }
+    }
+
+    let old_fetch = cfg.get("remote.$old_name.fetch") ?? ""
+    let old_target_pat = ":refs/remotes/$old_name/"
+    let new_target_pat = ":refs/remotes/$new_name/"
+    let new_fetch = if old_fetch.is_empty() {
+        "+refs/heads/*:refs/remotes/$new_name/*"
+    } else if old_fetch.contains(old_target_pat) {
+        old_fetch.replace(old_target_pat, new_target_pat)
+    } else {
+        old_fetch.clone()
+    }
+    let old_pushurl = cfg.get("remote.$old_name.pushurl")
+
+    let cfg_path = std.path.join(r.common_dir, "config")
+    let _ = remove_config_section(cfg_path, "remote", .Some(old_name.clone()))?
+    set_config_key(cfg_path, "remote", .Some(new_name.clone()), "url", old_url)?
+    if old_pushurl is .Some(pu) {
+        set_config_key(cfg_path, "remote", .Some(new_name.clone()), "pushurl", pu)?
+    }
+    set_config_key(cfg_path, "remote", .Some(new_name.clone()), "fetch", new_fetch)?
+
+    // Update any branch.<name>.remote tracking entries pointing at old_name
+    for k in cfg.entries.keys_view() {
+        if k.starts_with("branch.") && k.ends_with(".remote") && k.len() > 14u64 {
+            let v = cfg.entries.lookup(k) ?? ""
+            if v == old_name {
+                let bname = k[7..(k.len() - 7u64)].clone()
+                set_config_key(cfg_path, "branch", .Some(bname), "remote", new_name)?
+            }
+        }
+    }
+
+    // Move refs/remotes/<old_name>/* -> refs/remotes/<new_name>/*
+    let old_prefix = "refs/remotes/$old_name/"
+    let new_prefix = "refs/remotes/$new_name/"
+    let sub_refs = bgit.refs.list_refs_with_prefix(r, old_prefix)
+    let dummy_id = bgit.object.Identity { name: "", email: "", timestamp: 0, tz: "+0000" }
+    for sub in sub_refs {
+        let old_ref = "${old_prefix}${sub}"
+        let new_ref = "${new_prefix}${sub}"
+        match read_loose_symref_target(r, old_ref) {
+            .Some(sym_target) => {
+                let updated_target = if sym_target.starts_with(old_prefix) {
+                    "${new_prefix}${sym_target[old_prefix.len()..sym_target.len()]}"
+                } else {
+                    sym_target
+                }
+                let new_path = bgit.refs.ref_file_path(r, new_ref)
+                bgit.lock.write_locked(new_path, std.bytes.of_str("ref: $updated_target\n").view_of())?
+                bgit.refs.delete_ref(r, old_ref)?
+            }
+            .None => {
+                if r.resolve_ref(old_ref)? is .Some(oid) {
+                    bgit.refs.update_ref(r, new_ref, oid, .None, dummy_id, "")?
+                }
+                bgit.refs.delete_ref(r, old_ref)?
+            }
+        }
+    }
+    let old_dir = std.path.join(r.common_dir, "refs/remotes/$old_name")
+    let _ = try std.sys.Fs.remove_tree(old_dir)
+    ""
+}
+
+priv fn run_get_url(
+    r: bgit.repo.Repo,
+    name: str,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Error } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    let .Some(url) = cfg.get("remote.$name.url") else {
+        fail bgit.Error.NotFound { what: "remote '$name'" }
+    }
+    "$url\n"
+}
+
+priv fn run_set_url(
+    r: bgit.repo.Repo,
+    name: str,
+    url: str,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Error } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    if cfg.get("remote.$name.url").is_none() {
+        fail bgit.Error.NotFound { what: "remote '$name'" }
+    }
+    let cfg_path = std.path.join(r.common_dir, "config")
+    set_config_key(cfg_path, "remote", .Some(name.clone()), "url", url)?
+    ""
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    action: RemoteAction,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Error } {
+    match action {
+        .List { verbose } => run_list(r, verbose)
+        .Add { name, url } => run_add(r, name, url)?
+        .Remove { name } => run_remove(r, name)?
+        .Rename { old_name, new_name } => run_rename(r, old_name, new_name)?
+        .GetUrl { name } => run_get_url(r, name)?
+        .SetUrl { name, url } => run_set_url(r, name, url)?
+    }
+}
+
+// --- Unit tests ---
+
+test "remote_cmd config set_config_key and remove_config_section" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let cfg_path = "/repo/.git/config"
+        std.sys.write_text(cfg_path, "[core]\n\tbare = false\n")?
+
+        // Append new subsection and insert second key under it
+        set_config_key(cfg_path, "remote", .Some("origin"), "url", "https://example.org/a.git")?
+        set_config_key(cfg_path, "remote", .Some("origin"), "fetch", "+refs/heads/*:refs/remotes/origin/*")?
+
+        // Update existing key in place (case-insensitive section & key)
+        set_config_key(cfg_path, "core", .None, "bare", "true")?
+        set_config_key(cfg_path, "remote", .Some("origin"), "url", "ssh://git@example.org/b.git")?
+
+        let cfg = bgit.config.GitConfig.new()
+        cfg.parse_into(std.sys.Fs.read_text(cfg_path)?)
+        assert (cfg.get("core.bare") ?? "") == "true"
+        assert (cfg.get("remote.origin.url") ?? "") == "ssh://git@example.org/b.git"
+        assert (cfg.get("remote.origin.fetch") ?? "") == "+refs/heads/*:refs/remotes/origin/*"
+
+        // Remove section
+        assert remove_config_section(cfg_path, "remote", .Some("origin"))?
+        assert !remove_config_section(cfg_path, "remote", .Some("origin"))?
+
+        let cfg2 = bgit.config.GitConfig.new()
+        cfg2.parse_into(std.sys.Fs.read_text(cfg_path)?)
+        assert (cfg2.get("core.bare") ?? "") == "true"
+        assert cfg2.get("remote.origin.url").is_none()
+    }
+}
+
+test "remote_cmd add list get-url set-url rename remove with tracking refs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+            target_dir: "/rem_repo",
+            bare: false,
+            initial_branch: .Some("main"),
+        })?
+        let r = bgit.repo.Repo.discover("/rem_repo")?
+
+        assert run(r, .List { verbose: false })? == ""
+
+        let _ = run(r, .Add { name: "upstream", url: "/srv/upstream.git" })?
+        let _ = run(r, .Add { name: "origin", url: "https://example.org/repo.git" })?
+
+        // Duplicate add fails
+        let dup_failed = try {
+            let _ = run(r, .Add { name: "origin", url: "https://other.org/repo.git" })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("already exists")
+            _ => false
+        }
+        assert dup_failed
+
+        // List is sorted
+        assert run(r, .List { verbose: false })? == "origin\nupstream\n"
+        let verbose_out = run(r, .List { verbose: true })?
+        assert verbose_out == "origin\thttps://example.org/repo.git (fetch)\norigin\thttps://example.org/repo.git (push)\nupstream\t/srv/upstream.git (fetch)\nupstream\t/srv/upstream.git (push)\n"
+
+        assert run(r, .GetUrl { name: "origin" })? == "https://example.org/repo.git\n"
+        let _ = run(r, .SetUrl { name: "origin", url: "git@example.org:org/repo.git" })?
+        assert run(r, .GetUrl { name: "origin" })? == "git@example.org:org/repo.git\n"
+
+        // Seed tracking refs + symbolic HEAD + branch tracking config for origin
+        let c1 = bgit.oid.Oid.from_hex("1111111111111111111111111111111111111111")?
+        let dummy = bgit.object.Identity { name: "", email: "", timestamp: 0, tz: "+0000" }
+        bgit.refs.update_ref(r, "refs/remotes/origin/main", c1, .None, dummy, "")?
+        bgit.lock.write_locked(
+            bgit.refs.ref_file_path(r, "refs/remotes/origin/HEAD"),
+            std.bytes.of_str("ref: refs/remotes/origin/main\n").view_of(),
+        )?
+        set_config_key("/rem_repo/.git/config", "branch", .Some("main"), "remote", "origin")?
+
+        // Rename origin -> primary
+        let _ = run(r, .Rename { old_name: "origin", new_name: "primary" })?
+        assert run(r, .List { verbose: false })? == "primary\nupstream\n"
+        assert run(r, .GetUrl { name: "primary" })? == "git@example.org:org/repo.git\n"
+        assert (r.resolve_ref("refs/remotes/primary/main")?) == .Some(c1)
+        assert (r.resolve_ref("refs/remotes/origin/main")?).is_none()
+        assert std.sys.Fs.read_text("/rem_repo/.git/refs/remotes/primary/HEAD")? == "ref: refs/remotes/primary/main\n"
+        let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+        assert (cfg.get("remote.primary.fetch") ?? "") == "+refs/heads/*:refs/remotes/primary/*"
+        assert (cfg.get("branch.main.remote") ?? "") == "primary"
+
+        // Remove primary deletes section and tracking refs
+        let _ = run(r, .Remove { name: "primary" })?
+        assert run(r, .List { verbose: false })? == "upstream\n"
+        assert (r.resolve_ref("refs/remotes/primary/main")?).is_none()
+
+        let missing = try {
+            let _ = run(r, .GetUrl { name: "primary" })?
+            false
+        } catch {
+            bgit.Error.NotFound { .. } => true
+            _ => false
+        }
+        assert missing
+    }
+}

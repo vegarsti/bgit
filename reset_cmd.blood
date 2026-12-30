@@ -1,0 +1,476 @@
+namespace bgit.reset_cmd
+
+@derive(Copy, Eq, Show)
+pub enum ResetMode {
+    Soft
+    Mixed
+    Hard
+}
+
+pub struct ResetOpts {
+    pub mode: ResetMode
+    pub target: str
+    pub paths: Vec<str>
+}
+
+priv fn resolve_committer_best_effort(
+    r: bgit.repo.Repo,
+) -> bgit.object.Identity needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    try {
+        bgit.config.resolve_identity(cfg, true)?
+    } catch {
+        _ => {
+            let now = std.sys.Clock.wall()
+            let ts: i64 = now.ns / 1_000_000_000i64
+            let off: i64 = try { std.sys.Clock.zone_offset(now)? } catch { _ => 0i64 }
+            let name = (cfg.get("user.name") ?? "").trim()
+            let email = (cfg.get("user.email") ?? "").trim()
+            bgit.object.Identity {
+                name: if name.is_empty() { "bgit" } else { name },
+                email: if email.is_empty() { "bgit@localhost" } else { email },
+                timestamp: ts,
+                tz: bgit.config.format_tz_offset(off),
+            }
+        }
+    }
+}
+
+priv fn run_pathspec_reset(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    cwd: str,
+    opts: ResetOpts,
+) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    if opts.mode != .Mixed {
+        fail bgit.Error.Usage { msg: "Cannot do soft or hard reset with paths." }
+    }
+
+    let target_spec = if opts.target.is_empty() { "HEAD" } else { opts.target.clone() }
+    let target_tree_opt: Option<bgit.oid.Oid> = if target_spec == "HEAD" || target_spec == "@" {
+        match r.resolve_ref("HEAD")? {
+            .Some(h) => .Some(bgit.repo.peel_to_commit(mut store, h)?.tree)
+            .None => .None
+        }
+    } else {
+        let toid = r.resolve_rev(mut store, target_spec)?
+        .Some(bgit.repo.peel_to_commit(mut store, toid)?.tree)
+    }
+
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    let parsed_ct = move parsed.cache_tree
+    let stage0 = Map.new<str, bgit.index.IndexEntry>()
+    let unmerged = Map.new<str, Vec<bgit.index.IndexEntry>>()
+    for e in move parsed.entries {
+        let key = e.path.clone()
+        if e.stage == 0u8 {
+            stage0.insert(move key, move e)
+        } else {
+            unmerged.push_entry(move key, move e)
+        }
+    }
+
+    let norm_specs: Vec<str> = []
+    for p in opts.paths {
+        norm_specs.push(bgit.worktree_ops.normalize_pathspec(r.root, cwd, p)?)
+    }
+
+    let target_flat: Map<str, bgit.object.FlatEntry> = match target_tree_opt {
+        .Some(toid) => bgit.object.flatten_tree(mut store, toid)?
+        .None => Map.new<str, bgit.object.FlatEntry>()
+    }
+
+    let candidate_set = Set.new<str>()
+    for k in stage0.keys_view() {
+        let _ = candidate_set.insert(k.clone())
+    }
+    for k in unmerged.keys_view() {
+        let _ = candidate_set.insert(k.clone())
+    }
+    for k in target_flat.keys_view() {
+        let _ = candidate_set.insert(k.clone())
+    }
+
+    let matched: Vec<str> = []
+    for cand in candidate_set.items_view() {
+        let hit = false
+        for spec in norm_specs {
+            if bgit.worktree_ops.path_matches_spec(cand, spec) {
+                hit = true
+                break
+            }
+        }
+        if hit {
+            matched.push(cand.clone())
+        }
+    }
+    matched.sort()
+
+    let changed_paths: Vec<str> = []
+    let dirty = false
+
+    for path in matched {
+        let had_unmerged = unmerged.remove(path).is_some()
+        match target_flat.lookup(path) {
+            .Some(fe) => {
+                match stage0.lookup(path) {
+                    .Some(existing) => {
+                        if existing.oid == fe.oid && existing.mode == fe.mode {
+                            if had_unmerged {
+                                changed_paths.push(path.clone())
+                                dirty = true
+                            }
+                        } else {
+                            let entry = bgit.worktree_ops.zero_stat_index_entry(path, fe.mode, fe.oid)
+                            stage0.insert(path.clone(), move entry)
+                            changed_paths.push(path.clone())
+                            dirty = true
+                        }
+                    }
+                    .None => {
+                        let entry = bgit.worktree_ops.zero_stat_index_entry(path, fe.mode, fe.oid)
+                        stage0.insert(path.clone(), move entry)
+                        changed_paths.push(path.clone())
+                        dirty = true
+                    }
+                }
+            }
+            .None => {
+                let removed_s0 = stage0.remove(path).is_some()
+                if removed_s0 || had_unmerged {
+                    changed_paths.push(path.clone())
+                    dirty = true
+                }
+            }
+        }
+    }
+
+    if !dirty {
+        return ""
+    }
+
+    let new_entries = Vec.with_capacity<bgit.index.IndexEntry>(stage0.len() + unmerged.len())
+    let s0_pairs = std.Map.into_entries(move stage0)
+    for pair in move s0_pairs {
+        let (_, e) = move pair
+        new_entries.push(move e)
+    }
+    let um_pairs = std.Map.into_entries(move unmerged)
+    for pair in move um_pairs {
+        let (_, list) = move pair
+        for e in move list {
+            new_entries.push(move e)
+        }
+    }
+    bgit.index.sort_index_entries(mut new_entries)
+
+    let new_ct: Option<bgit.index.CacheTree> = match parsed_ct {
+        .Some(ct) => .Some(bgit.index.invalidate_cache_tree(ct, changed_paths.view_of()))
+        .None => .None
+    }
+    bgit.index.write_index(r.git_dir, new_entries.view_of(), new_ct)?
+    ""
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    cwd: str,
+    opts: ResetOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+
+    if opts.paths.len() > 0 {
+        return run_pathspec_reset(r, mut store, cwd, opts)?
+    }
+
+    let target_spec = if opts.target.is_empty() { "HEAD" } else { opts.target.clone() }
+    let target_oid = r.resolve_rev(mut store, target_spec)?
+    let target_commit = bgit.repo.peel_to_commit(mut store, target_oid)?
+
+    let old_head_opt = r.resolve_ref("HEAD")?
+    let old_tree_opt: Option<bgit.oid.Oid> = match old_head_opt {
+        .Some(h) => .Some(bgit.repo.peel_to_commit(mut store, h)?.tree)
+        .None => .None
+    }
+
+    if old_head_opt is .Some(oh) {
+        bgit.refs.write_orig_head(r, oh)?
+    }
+
+    let committer = resolve_committer_best_effort(r)
+    bgit.refs.update_head_commit(
+        r,
+        target_commit.oid,
+        .None,
+        committer,
+        "reset: moving to $target_spec",
+    )?
+
+    match opts.mode {
+        .Soft => ""
+        .Mixed => {
+            let old_entries = bgit.index.read_index(r.git_dir)?
+            let old_idx_map = Map.new<str, bgit.index.IndexEntry>()
+            for e in move old_entries {
+                if e.stage == 0u8 {
+                    old_idx_map.insert(e.path.clone(), move e)
+                }
+            }
+
+            let flat = bgit.object.flatten_tree(mut store, target_commit.tree)?
+            let paths: Vec<str> = []
+            for k in flat.keys_view() {
+                paths.push(k.clone())
+            }
+            paths.sort()
+
+            let new_entries = Vec.with_capacity<bgit.index.IndexEntry>(paths.len())
+            for p in paths {
+                let .Some(fe) = flat.lookup(p) else { continue }
+                match old_idx_map.lookup(p) {
+                    .Some(existing) => {
+                        if existing.oid == fe.oid && existing.mode == fe.mode {
+                            new_entries.push(move existing)
+                        } else {
+                            new_entries.push(bgit.worktree_ops.zero_stat_index_entry(p, fe.mode, fe.oid))
+                        }
+                    }
+                    .None => {
+                        new_entries.push(bgit.worktree_ops.zero_stat_index_entry(p, fe.mode, fe.oid))
+                    }
+                }
+            }
+            bgit.index.sort_index_entries(mut new_entries)
+            bgit.index.write_index(r.git_dir, new_entries.view_of(), .None)?
+            let _ = try std.sys.Fs.remove(std.path.join(r.git_dir, "MERGE_HEAD"))
+            let _ = try std.sys.Fs.remove(std.path.join(r.git_dir, "MERGE_MSG"))
+            ""
+        }
+        .Hard => {
+            bgit.worktree_ops.checkout_tree_transition(
+                r,
+                mut store,
+                old_tree_opt,
+                target_commit.tree,
+                true,
+                true,
+            )?
+            let _ = try std.sys.Fs.remove(std.path.join(r.git_dir, "MERGE_HEAD"))
+            let _ = try std.sys.Fs.remove(std.path.join(r.git_dir, "MERGE_MSG"))
+            "HEAD is now at ${target_commit.oid.short(7)} ${target_commit.subject()}\n"
+        }
+    }
+}
+
+priv fn setup_reset_test_repo(
+    root: str,
+) -> (bgit.repo.Repo, bgit.oid.Oid, bgit.oid.Oid) needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { bgit.Error } {
+    let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+        target_dir: root.clone(),
+        bare: false,
+        initial_branch: .Some("main"),
+    })?
+    let r = bgit.repo.Repo.discover(root)?
+    std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada")
+    std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000000 +0000")
+    std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada")
+    std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0000")
+
+    try {
+        std.sys.write_text(std.path.join(root, "a.txt"), "a-v1\n")?
+        std.sys.write_text(std.path.join(root, "keep.txt"), "keep\n")?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write seed: $e" }
+    }
+    bgit.add_cmd.run(r, root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: ["first commit"],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    let c1 = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(root, "dir"))?
+        std.sys.write_text(std.path.join(root, "a.txt"), "a-v2\n")?
+        std.sys.write_text(std.path.join(root, "dir/b.txt"), "b-v2\n")?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write c2: $e" }
+    }
+    bgit.add_cmd.run(r, root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: ["second commit"],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    let c2 = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+    (r, c1, c2)
+}
+
+test "reset --soft moves HEAD and ORIG_HEAD while keeping index and worktree" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, c1, c2) = setup_reset_test_repo("/repo_soft")?
+
+        let out = run(r, "/repo_soft", ResetOpts {
+            mode: .Soft,
+            target: "HEAD~1",
+            paths: [],
+        })?
+        assert out == ""
+        assert (r.resolve_ref("HEAD")?) == .Some(c1)
+        assert (r.resolve_ref("ORIG_HEAD")?) == .Some(c2)
+        assert std.sys.Fs.read_text("/repo_soft/a.txt")? == "a-v2\n"
+        assert std.sys.Fs.read_text("/repo_soft/dir/b.txt")? == "b-v2\n"
+
+        // Index still holds c2's changes, so status shows staged M a.txt and A dir/b.txt
+        let st = bgit.status.compute_status(r)?
+        assert st.len() == 2
+        assert st[0].path == "a.txt" && st[0].x == 77u8 && st[0].y == 32u8
+        assert st[1].path == "dir/b.txt" && st[1].x == 65u8 && st[1].y == 32u8
+    }
+}
+
+test "reset --mixed moves HEAD and resets index while keeping worktree" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, c1, c2) = setup_reset_test_repo("/repo_mixed")?
+
+        let out = run(r, "/repo_mixed", ResetOpts {
+            mode: .Mixed,
+            target: "HEAD~1",
+            paths: [],
+        })?
+        assert out == ""
+        assert (r.resolve_ref("HEAD")?) == .Some(c1)
+        assert (r.resolve_ref("ORIG_HEAD")?) == .Some(c2)
+
+        // Worktree still has c2 files
+        assert std.sys.Fs.read_text("/repo_mixed/a.txt")? == "a-v2\n"
+        assert std.sys.Fs.read_text("/repo_mixed/dir/b.txt")? == "b-v2\n"
+
+        // Index now matches c1: a.txt is unstaged modified, dir/b.txt is untracked
+        let idx = bgit.index.read_index(r.git_dir)?
+        assert idx.len() == 2
+        assert idx[0].path == "a.txt"
+        assert idx[1].path == "keep.txt"
+
+        let st = bgit.status.compute_status(r)?
+        assert st.len() == 2
+        assert st[0].path == "a.txt" && st[0].x == 32u8 && st[0].y == 77u8
+        assert st[1].path == "dir/b.txt" && st[1].x == 63u8 && st[1].y == 63u8
+    }
+}
+
+test "reset --hard resets HEAD, index, worktree, removes staged new files, and preserves untracked" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, c1, c2) = setup_reset_test_repo("/repo_hard")?
+
+        // Create a dirty tracked edit, a newly staged file, and an untracked file
+        std.sys.write_text("/repo_hard/keep.txt", "dirty-keep\n")?
+        std.sys.write_text("/repo_hard/staged_new.txt", "staged\n")?
+        bgit.add_cmd.run(r, "/repo_hard", bgit.add_cmd.AddOpts {
+            all: false,
+            update: false,
+            force: false,
+            paths: ["staged_new.txt"],
+        })?
+        std.sys.write_text("/repo_hard/untracked.txt", "leave me\n")?
+
+        let out = run(r, "/repo_hard", ResetOpts {
+            mode: .Hard,
+            target: "HEAD~1",
+            paths: [],
+        })?
+        assert out == "HEAD is now at ${c1.short(7)} first commit\n"
+        assert (r.resolve_ref("HEAD")?) == .Some(c1)
+        assert (r.resolve_ref("ORIG_HEAD")?) == .Some(c2)
+
+        assert std.sys.Fs.read_text("/repo_hard/a.txt")? == "a-v1\n"
+        assert std.sys.Fs.read_text("/repo_hard/keep.txt")? == "keep\n"
+        assert !std.sys.Fs.exists("/repo_hard/dir/b.txt")?
+        assert !std.sys.Fs.exists("/repo_hard/dir")?
+        assert !std.sys.Fs.exists("/repo_hard/staged_new.txt")?
+        assert std.sys.Fs.read_text("/repo_hard/untracked.txt")? == "leave me\n"
+
+        // Only untracked.txt shows in status
+        let st = bgit.status.compute_status(r)?
+        assert st.len() == 1
+        assert st[0].path == "untracked.txt" && st[0].x == 63u8 && st[0].y == 63u8
+    }
+}
+
+test "reset HEAD <path> unstages modified and newly added files without touching worktree" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, _, c2) = setup_reset_test_repo("/repo_path")?
+
+        std.sys.write_text("/repo_path/a.txt", "a-v3\n")?
+        std.sys.write_text("/repo_path/new.txt", "brand new\n")?
+        std.sys.write_text("/repo_path/keep.txt", "keep-v2\n")?
+        bgit.add_cmd.run(r, "/repo_path", bgit.add_cmd.AddOpts {
+            all: true,
+            update: false,
+            force: false,
+            paths: [],
+        })?
+
+        // Unstage only a.txt and new.txt, leaving keep.txt staged
+        let out = run(r, "/repo_path", ResetOpts {
+            mode: .Mixed,
+            target: "HEAD",
+            paths: ["a.txt", "new.txt"],
+        })?
+        assert out == ""
+        assert (r.resolve_ref("HEAD")?) == .Some(c2)
+        // Worktree files remain untouched
+        assert std.sys.Fs.read_text("/repo_path/a.txt")? == "a-v3\n"
+        assert std.sys.Fs.read_text("/repo_path/new.txt")? == "brand new\n"
+
+        let st = bgit.status.compute_status(r)?
+        assert st.len() == 3
+        assert st[0].path == "a.txt" && st[0].x == 32u8 && st[0].y == 77u8
+        assert st[1].path == "keep.txt" && st[1].x == 77u8 && st[1].y == 32u8
+        assert st[2].path == "new.txt" && st[2].x == 63u8 && st[2].y == 63u8
+    }
+}

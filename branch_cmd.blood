@@ -1,0 +1,573 @@
+namespace bgit.branch_cmd
+
+pub fn validate_ref_name(name: str) -> bool {
+    if name.is_empty() || name == "HEAD" || name == "@" {
+        return false
+    }
+    if name.starts_with("/")
+        || name.ends_with("/")
+        || name.starts_with(".")
+        || name.ends_with(".")
+    {
+        return false
+    }
+    if name.contains("//") || name.contains("..") || name.contains("@{") {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32u8
+            || b == 127u8
+            || b == 126u8 // '~'
+            || b == 94u8  // '^'
+            || b == 58u8  // ':'
+            || b == 63u8  // '?'
+            || b == 42u8  // '*'
+            || b == 91u8  // '['
+            || b == 92u8  // '\\'
+        {
+            return false
+        }
+    }
+    for comp in name.split("/") {
+        if comp.is_empty() || comp.starts_with(".") || comp.ends_with(".lock") {
+            return false
+        }
+    }
+    true
+}
+
+pub enum BranchAction {
+    List
+    Create { name: str, start_point: Option<str>, force: bool }
+    Delete { names: Vec<str>, force: bool }
+    Rename { old_name: Option<str>, new_name: str, force: bool }
+}
+
+priv fn resolve_committer_best_effort(
+    r: bgit.repo.Repo,
+) -> bgit.object.Identity needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    try {
+        bgit.config.resolve_identity(cfg, true)?
+    } catch {
+        _ => {
+            let now = std.sys.Clock.wall()
+            let ts: i64 = now.ns / 1000000000i64
+            let off: i64 = try { std.sys.Clock.zone_offset(now)? } catch { _ => 0i64 }
+            bgit.object.Identity {
+                name: "bgit",
+                email: "bgit@localhost",
+                timestamp: ts,
+                tz: bgit.config.format_tz_offset(off),
+            }
+        }
+    }
+}
+
+priv fn is_reachable(
+    mut store: bgit.object.ObjectStore,
+    from_oid: bgit.oid.Oid,
+    target_oid: bgit.oid.Oid,
+) -> bool needs { std.sys.Fs } fails { bgit.Error } {
+    if from_oid == target_oid {
+        return true
+    }
+    let start_commit = bgit.repo.peel_to_commit(mut store, from_oid)?
+    if start_commit.oid == target_oid {
+        return true
+    }
+    let seen = Set.new<bgit.oid.Oid>()
+    let _ = seen.insert(start_commit.oid)
+    let queue: Vec<bgit.oid.Oid> = []
+    queue.push(start_commit.oid)
+    let qhead: u64 = 0
+    while qhead < queue.len() {
+        let cur_oid = queue[qhead]
+        qhead = qhead + 1
+        let c = bgit.repo.peel_to_commit(mut store, cur_oid)?
+        for p in c.parents {
+            if p == target_oid {
+                return true
+            }
+            if !seen.contains(p) {
+                let _ = seen.insert(p)
+                queue.push(p)
+            }
+        }
+    }
+    false
+}
+
+priv fn run_list(r: bgit.repo.Repo) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let cur = r.current_branch()?
+    let branches = r.list_branches()
+    let out = std.bytes.Bytes.new()
+    for b in branches {
+        let is_cur = match cur {
+            .Some(name) => name == b
+            .None => false
+        }
+        if is_cur {
+            out.push_str("* $b\n")
+        } else {
+            out.push_str("  $b\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_create(
+    r: bgit.repo.Repo,
+    name: str,
+    start_point: Option<str>,
+    force: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    if !validate_ref_name(name) {
+        fail bgit.Error.Usage { msg: "'$name' is not a valid branch name" }
+    }
+    let ref_name = "refs/heads/$name"
+    if !force {
+        if r.resolve_ref(ref_name)? is .Some(_) {
+            fail bgit.Error.Usage { msg: "a branch named '$name' already exists" }
+        }
+    }
+    let store = r.object_store()
+    defer store.close()
+    let start_spec = match start_point {
+        .Some(sp) => sp.clone()
+        .None => "HEAD"
+    }
+    let oid = r.resolve_rev(mut store, start_spec)?
+    let c = bgit.repo.peel_to_commit(mut store, oid)?
+    let committer = resolve_committer_best_effort(r)
+    bgit.refs.update_ref(r, ref_name, c.oid, .None, committer, "branch: Created from $start_spec")?
+    ""
+}
+
+priv fn run_delete(
+    r: bgit.repo.Repo,
+    names: [str],
+    force: bool,
+) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+    let cur_head_ref: Option<str> = match r.read_head()? {
+        .Sym { ref_name } => .Some(ref_name)
+        .Detached { .. } => .None
+    }
+    let head_oid_opt = r.resolve_ref("HEAD")?
+    let out = std.bytes.Bytes.new()
+    for name in names {
+        let ref_name = "refs/heads/$name"
+        if cur_head_ref is .Some(cur_ref) && cur_ref == ref_name {
+            fail bgit.Error.Usage {
+                msg: "Cannot delete branch '$name' checked out at '${r.root}'",
+            }
+        }
+        let .Some(branch_oid) = r.resolve_ref(ref_name)? else {
+            fail bgit.Error.NotFound { what: "branch '$name'" }
+        }
+        if !force {
+            let merged = match head_oid_opt {
+                .Some(head_oid) => is_reachable(mut store, head_oid, branch_oid)?
+                .None => false
+            }
+            if !merged {
+                fail bgit.Error.Usage {
+                    msg: "The branch '$name' is not fully merged. If you are sure you want to delete it, run 'git branch -D $name'.",
+                }
+            }
+        }
+        bgit.refs.delete_ref(r, ref_name)?
+        out.push_str("Deleted branch $name (was ${branch_oid.short(7)}).\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_rename(
+    r: bgit.repo.Repo,
+    old_name: Option<str>,
+    new_name: str,
+    force: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let src_name = match old_name {
+        .Some(o) => o.clone()
+        .None => match r.current_branch()? {
+            .Some(b) => b
+            .None => fail bgit.Error.Usage { msg: "cannot rename detached HEAD" }
+        }
+    }
+    if !validate_ref_name(new_name) {
+        fail bgit.Error.Usage { msg: "'$new_name' is not a valid branch name" }
+    }
+    let src_ref = "refs/heads/$src_name"
+    let dst_ref = "refs/heads/$new_name"
+    let .Some(src_oid) = r.resolve_ref(src_ref)? else {
+        fail bgit.Error.NotFound { what: "branch '$src_name'" }
+    }
+    if src_ref != dst_ref {
+        if !force {
+            if r.resolve_ref(dst_ref)? is .Some(_) {
+                fail bgit.Error.Usage { msg: "a branch named '$new_name' already exists" }
+            }
+        }
+        let committer = resolve_committer_best_effort(r)
+        let reflog_msg = "Branch: renamed $src_ref to $dst_ref"
+        bgit.refs.update_ref(r, dst_ref, src_oid, .None, committer, reflog_msg)?
+        match r.read_head()? {
+            .Sym { ref_name } => {
+                if ref_name == src_ref {
+                    bgit.refs.update_head_sym(r, dst_ref, src_oid, src_oid, committer, reflog_msg)?
+                }
+            }
+            .Detached { .. } => {}
+        }
+        bgit.refs.delete_ref(r, src_ref)?
+    }
+    ""
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    action: BranchAction,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    match action {
+        .List => run_list(r)?
+        .Create { name, start_point, force } => run_create(r, name, start_point, force)?
+        .Delete { names, force } => run_delete(r, names.view_of(), force)?
+        .Rename { old_name, new_name, force } => run_rename(r, old_name, new_name, force)?
+    }
+}
+
+priv fn make_test_repo(root: str) -> bgit.repo.Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = std.path.join(root, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/tags"))?
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    bgit.repo.Repo {
+        root: root.clone(),
+        git_dir: git_dir.clone(),
+        common_dir: git_dir,
+    }
+}
+
+priv fn make_test_commit(
+    r: bgit.repo.Repo,
+    parents: [bgit.oid.Oid],
+    content: str,
+    msg: str,
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let blob_oid = bgit.object.write_loose_object(
+        r.objects_dir(),
+        .Blob,
+        std.bytes.of_str(content).view_of(),
+    )?
+    let entries: Vec<bgit.object.TreeEntry> = [
+        bgit.object.TreeEntry { mode: 0o100644u32, name: "file.txt", oid: blob_oid },
+    ]
+    let tree_bytes = bgit.object.format_tree_bytes(entries.view_of())
+    let tree_oid = bgit.object.write_loose_object(r.objects_dir(), .Tree, tree_bytes.view_of())?
+    let id = bgit.object.Identity {
+        name: "Ada",
+        email: "ada@ex.org",
+        timestamp: 1700000000,
+        tz: "+0000",
+    }
+    let commit_bytes = bgit.object.format_commit_bytes(tree_oid, parents, id, id, msg)
+    bgit.object.write_loose_object(r.objects_dir(), .Commit, commit_bytes.view_of())?
+}
+
+test "validate_ref_name accepts valid names and rejects invalid git ref names" {
+    assert validate_ref_name("main")
+    assert validate_ref_name("feature/foo-bar_1.2")
+    assert validate_ref_name("v1.0.0")
+    assert validate_ref_name("a@b")
+    assert validate_ref_name("lock")
+    assert validate_ref_name("foo.locked")
+    assert validate_ref_name("HEAD/sub")
+
+    assert !validate_ref_name("")
+    assert !validate_ref_name("HEAD")
+    assert !validate_ref_name("@")
+    assert !validate_ref_name("/main")
+    assert !validate_ref_name("main/")
+    assert !validate_ref_name(".main")
+    assert !validate_ref_name("main.")
+    assert !validate_ref_name("a//b")
+    assert !validate_ref_name("a..b")
+    assert !validate_ref_name("a@{b")
+    assert !validate_ref_name("foo.lock")
+    assert !validate_ref_name("a/b.lock")
+    assert !validate_ref_name("a.lock/b")
+    assert !validate_ref_name("a/.hidden")
+    assert !validate_ref_name("a b")
+    assert !validate_ref_name("a\tb")
+    assert !validate_ref_name("a\nb")
+    assert !validate_ref_name("a~1")
+    assert !validate_ref_name("a^1")
+    assert !validate_ref_name("a:b")
+    assert !validate_ref_name("a?b")
+    assert !validate_ref_name("a*b")
+    assert !validate_ref_name("a[b")
+    assert !validate_ref_name("a\\b")
+
+    let del_buf = std.bytes.Bytes.new()
+    del_buf.push_byte(97u8)
+    del_buf.push_byte(127u8)
+    assert !validate_ref_name(del_buf.to_str()?)
+
+    let ctrl_buf = std.bytes.Bytes.new()
+    ctrl_buf.push_byte(97u8)
+    ctrl_buf.push_byte(1u8)
+    assert !validate_ref_name(ctrl_buf.to_str()?)
+}
+
+test "branch list, create, start_point, tag peel, duplicate rejection, and force" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let r = make_test_repo("/repo")?
+        assert run(r, .List)? == ""
+
+        let no_parents: Vec<bgit.oid.Oid> = []
+        let c1 = make_test_commit(r, no_parents.view_of(), "v1\n", "first\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = make_test_commit(r, p1.view_of(), "v2\n", "second\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c2.to_hex()}\n")?
+
+        assert run(r, .List)? == "* main\n"
+
+        // Create branch without user.name/email configured (uses best-effort fallback committer)
+        let out_dev = run(r, .Create { name: "dev", start_point: .None, force: false })?
+        assert out_dev == ""
+        assert r.resolve_ref("refs/heads/dev")? == .Some(c2)
+        let dev_log = std.sys.Fs.read_text("/repo/.git/logs/refs/heads/dev")?
+        assert dev_log.contains("bgit <bgit@localhost> 0 +0000\tbranch: Created from HEAD")
+
+        // Configure committer and create nested branch from HEAD~1
+        std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada Lovelace")
+        std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+        std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0100")
+
+        let _ = run(r, .Create { name: "feature/sub", start_point: .Some("HEAD~1"), force: false })?
+        assert r.resolve_ref("refs/heads/feature/sub")? == .Some(c1)
+        let sub_log = std.sys.Fs.read_text("/repo/.git/logs/refs/heads/feature/sub")?
+        assert sub_log.contains("Ada Lovelace <ada@ex.org> 1700000000 +0100\tbranch: Created from HEAD~1")
+
+        assert run(r, .List)? == "  dev\n  feature/sub\n* main\n"
+
+        // Duplicate branch without force fails
+        let dup_err = try {
+            let _ = run(r, .Create { name: "feature/sub", start_point: .Some("HEAD"), force: false })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg == "a branch named 'feature/sub' already exists"
+            _ => false
+        }
+        assert dup_err
+        assert r.resolve_ref("refs/heads/feature/sub")? == .Some(c1)
+
+        // Duplicate branch with force succeeds and updates target
+        let _ = run(r, .Create { name: "feature/sub", start_point: .Some("HEAD"), force: true })?
+        assert r.resolve_ref("refs/heads/feature/sub")? == .Some(c2)
+
+        // Create from annotated tag peels to underlying commit OID
+        let tagger = bgit.object.Identity {
+            name: "Ada",
+            email: "ada@ex.org",
+            timestamp: 1700000000,
+            tz: "+0000",
+        }
+        let tag_bytes = bgit.object.format_tag_bytes(c1, .Commit, "v1", tagger, "release 1\n")
+        let tag_oid = bgit.object.write_loose_object(r.objects_dir(), .Tag, tag_bytes.view_of())?
+        std.sys.write_text("/repo/.git/refs/tags/v1", "${tag_oid.to_hex()}\n")?
+
+        let _ = run(r, .Create { name: "from-tag", start_point: .Some("v1"), force: false })?
+        assert r.resolve_ref("refs/heads/from-tag")? == .Some(c1)
+
+        // Create from non-commit object (blob) fails with BadObject
+        let blob_oid = bgit.object.write_loose_object(
+            r.objects_dir(),
+            .Blob,
+            std.bytes.of_str("just a blob\n").view_of(),
+        )?
+        let blob_err = try {
+            let _ = run(r, .Create { name: "bad-obj", start_point: .Some(blob_oid.to_hex()), force: false })?
+            false
+        } catch {
+            bgit.Error.BadObject { .. } => true
+            _ => false
+        }
+        assert blob_err
+
+        // Invalid branch name rejected
+        let invalid_err = try {
+            let _ = run(r, .Create { name: "bad..name", start_point: .None, force: false })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg == "'bad..name' is not a valid branch name"
+            _ => false
+        }
+        assert invalid_err
+
+        // Detached HEAD lists all branches without '*'
+        std.sys.write_text("/repo/.git/HEAD", "${c2.to_hex()}\n")?
+        assert run(r, .List)? == "  dev\n  feature/sub\n  from-tag\n  main\n"
+    }
+}
+
+test "branch delete checks checked-out, merge reachability, force, multi-delete, and packed-refs" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let r = make_test_repo("/repo")?
+
+        // Build DAG:
+        //   c1 -> c2 \
+        //     \-> c3 -> c4 (main, merge of c2 and c3)
+        //     \-> c5 (unmerged)
+        let no_parents: Vec<bgit.oid.Oid> = []
+        let c1 = make_test_commit(r, no_parents.view_of(), "c1\n", "c1\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = make_test_commit(r, p1.view_of(), "c2\n", "c2\n")?
+        let c3 = make_test_commit(r, p1.view_of(), "c3\n", "c3\n")?
+        let merge_parents: Vec<bgit.oid.Oid> = [c2, c3]
+        let c4 = make_test_commit(r, merge_parents.view_of(), "c4\n", "merge c2 and c3\n")?
+        let c5 = make_test_commit(r, p1.view_of(), "c5\n", "unmerged work\n")?
+
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c4.to_hex()}\n")?
+        std.sys.write_text("/repo/.git/refs/heads/merged1", "${c2.to_hex()}\n")?
+        std.sys.write_text("/repo/.git/refs/heads/merged2", "${c3.to_hex()}\n")?
+        std.sys.write_text("/repo/.git/refs/heads/unmerged", "${c5.to_hex()}\n")?
+        std.sys.write_text("/repo/.git/packed-refs", "# pack-refs with: peeled\n${c1.to_hex()} refs/heads/packed-br\n")?
+
+        // Cannot delete checked-out branch
+        let cur_err = try {
+            let _ = run(r, .Delete { names: ["main"], force: true })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg == "Cannot delete branch 'main' checked out at '/repo'"
+            _ => false
+        }
+        assert cur_err
+
+        // Deleting nonexistent branch fails with NotFound
+        let missing_err = try {
+            let _ = run(r, .Delete { names: ["missing"], force: false })?
+            false
+        } catch {
+            bgit.Error.NotFound { what } => what == "branch 'missing'"
+            _ => false
+        }
+        assert missing_err
+
+        // Unmerged branch rejected without force
+        let unmerged_err = try {
+            let _ = run(r, .Delete { names: ["unmerged"], force: false })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("not fully merged") && msg.contains("git branch -D unmerged")
+            _ => false
+        }
+        assert unmerged_err
+        assert r.resolve_ref("refs/heads/unmerged")? == .Some(c5)
+
+        // Merged branches (both first parent and second merge parent) deleted cleanly in one call
+        let del_out = run(r, .Delete { names: ["merged1", "merged2"], force: false })?
+        assert del_out == "Deleted branch merged1 (was ${c2.short(7)}).\nDeleted branch merged2 (was ${c3.short(7)}).\n"
+        assert r.resolve_ref("refs/heads/merged1")?.is_none()
+        assert r.resolve_ref("refs/heads/merged2")?.is_none()
+
+        // Packed branch reachable from HEAD deleted from packed-refs
+        let packed_out = run(r, .Delete { names: ["packed-br"], force: false })?
+        assert packed_out == "Deleted branch packed-br (was ${c1.short(7)}).\n"
+        assert r.resolve_ref("refs/heads/packed-br")?.is_none()
+
+        // Unmerged branch deleted with force
+        let force_out = run(r, .Delete { names: ["unmerged"], force: true })?
+        assert force_out == "Deleted branch unmerged (was ${c5.short(7)}).\n"
+        assert r.resolve_ref("refs/heads/unmerged")?.is_none()
+    }
+}
+
+test "branch rename current, non-current, force, self-rename, and detached HEAD error" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let r = make_test_repo("/repo")?
+
+        let no_parents: Vec<bgit.oid.Oid> = []
+        let c1 = make_test_commit(r, no_parents.view_of(), "v1\n", "c1\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = make_test_commit(r, p1.view_of(), "v2\n", "c2\n")?
+
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c2.to_hex()}\n")?
+        std.sys.write_text("/repo/.git/refs/heads/feat", "${c1.to_hex()}\n")?
+        std.sys.write_text("/repo/.git/refs/heads/other", "${c2.to_hex()}\n")?
+
+        // Rename current branch (old_name = .None) updates HEAD and reflogs
+        let _ = run(r, .Rename { old_name: .None, new_name: "trunk", force: false })?
+        let want_head = bgit.repo.Head.Sym { ref_name: "refs/heads/trunk" }
+        assert r.read_head()? == want_head
+        assert r.resolve_ref("refs/heads/trunk")? == .Some(c2)
+        assert r.resolve_ref("refs/heads/main")?.is_none()
+        let head_log = std.sys.Fs.read_text("/repo/.git/logs/HEAD")?
+        assert head_log.contains("Branch: renamed refs/heads/main to refs/heads/trunk")
+        let trunk_log = std.sys.Fs.read_text("/repo/.git/logs/refs/heads/trunk")?
+        assert trunk_log.contains("Branch: renamed refs/heads/main to refs/heads/trunk")
+
+        // Rename non-current branch leaves HEAD untouched
+        let _ = run(r, .Rename { old_name: .Some("feat"), new_name: "feat2", force: false })?
+        assert r.read_head()? == want_head
+        assert r.resolve_ref("refs/heads/feat2")? == .Some(c1)
+        assert r.resolve_ref("refs/heads/feat")?.is_none()
+
+        // Rename onto existing branch fails without force
+        let conflict_err = try {
+            let _ = run(r, .Rename { old_name: .Some("feat2"), new_name: "other", force: false })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg == "a branch named 'other' already exists"
+            _ => false
+        }
+        assert conflict_err
+        assert r.resolve_ref("refs/heads/feat2")? == .Some(c1)
+        assert r.resolve_ref("refs/heads/other")? == .Some(c2)
+
+        // Rename onto existing branch succeeds with force
+        let _ = run(r, .Rename { old_name: .Some("feat2"), new_name: "other", force: true })?
+        assert r.resolve_ref("refs/heads/feat2")?.is_none()
+        assert r.resolve_ref("refs/heads/other")? == .Some(c1)
+
+        // Self-rename is a safe no-op
+        let _ = run(r, .Rename { old_name: .Some("trunk"), new_name: "trunk", force: false })?
+        assert r.resolve_ref("refs/heads/trunk")? == .Some(c2)
+
+        // Invalid new_name rejected
+        let bad_new_err = try {
+            let _ = run(r, .Rename { old_name: .Some("trunk"), new_name: "bad~1", force: false })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg == "'bad~1' is not a valid branch name"
+            _ => false
+        }
+        assert bad_new_err
+
+        // Missing source branch fails with NotFound
+        let missing_err = try {
+            let _ = run(r, .Rename { old_name: .Some("ghost"), new_name: "alive", force: false })?
+            false
+        } catch {
+            bgit.Error.NotFound { what } => what == "branch 'ghost'"
+            _ => false
+        }
+        assert missing_err
+
+        // Detached HEAD with old_name = .None fails with Usage
+        std.sys.write_text("/repo/.git/HEAD", "${c2.to_hex()}\n")?
+        let detached_err = try {
+            let _ = run(r, .Rename { old_name: .None, new_name: "reattached", force: false })?
+            false
+        } catch {
+            bgit.Error.Usage { .. } => true
+            _ => false
+        }
+        assert detached_err
+    }
+}

@@ -1,0 +1,290 @@
+namespace bgit.pktline
+
+@derive(Eq)
+pub enum Pkt {
+    Flush
+    Delim
+    ResponseEnd
+    Data { bytes: Vec<u8> }
+}
+
+priv fn hex_digit_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 97u8 + (n - 10u8) }
+}
+
+priv fn parse_hex_nibble(c: u8) -> u64 fails { bgit.Error } {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_u64() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8 + 10u8).to_u64() }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8 + 10u8).to_u64() }
+    fail bgit.Error.BadPack { msg: "invalid hex digit in pkt-line length" }
+}
+
+/// Encode `data` as a Git pkt-line (`4 lowercase hex digits` for `data.len + 4`, followed by `data`).
+pub fn push_pkt(mut out: std.bytes.Bytes, data: [u8]) {
+    let total = data.len + 4
+    out.push_byte(hex_digit_lower(((total >> 12) & 0x0fu64).to_u8()))
+    out.push_byte(hex_digit_lower(((total >> 8) & 0x0fu64).to_u8()))
+    out.push_byte(hex_digit_lower(((total >> 4) & 0x0fu64).to_u8()))
+    out.push_byte(hex_digit_lower((total & 0x0fu64).to_u8()))
+    if data.len > 0 {
+        out.push_bytes(data)
+    }
+}
+
+/// Encode a UTF-8 string as a Git pkt-line.
+pub fn push_pkt_str(mut out: std.bytes.Bytes, s: str) {
+    push_pkt(mut out, std.bytes.of_str(s).view_of())
+}
+
+/// Append a Git flush packet (`"0000"`).
+pub fn push_flush(mut out: std.bytes.Bytes) {
+    out.push_str("0000")
+}
+
+/// Encode `data` into a fresh pkt-line byte vector.
+pub fn encode_pkt(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len + 4)
+    push_pkt(mut out, data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode `s` into a fresh pkt-line byte vector.
+pub fn encode_pkt_str(s: str) -> Vec<u8> {
+    encode_pkt(std.bytes.of_str(s).view_of())
+}
+
+/// Attempt to read one pkt-line from `buf` starting at `pos`.
+/// Returns `.None` if `buf` does not yet contain a complete packet (streaming).
+pub fn read_pkt_from_buf(buf: [u8], pos: u64) -> Option<(Pkt, u64)> fails { bgit.Error } {
+    if pos > buf.len || buf.len - pos < 4 {
+        return .None
+    }
+    let d0 = parse_hex_nibble(buf[pos])?
+    let d1 = parse_hex_nibble(buf[pos + 1])?
+    let d2 = parse_hex_nibble(buf[pos + 2])?
+    let d3 = parse_hex_nibble(buf[pos + 3])?
+    let pkt_len = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+
+    if pkt_len == 0 {
+        return .Some((.Flush, pos + 4))
+    }
+    if pkt_len == 1 {
+        return .Some((.Delim, pos + 4))
+    }
+    if pkt_len == 2 {
+        return .Some((.ResponseEnd, pos + 4))
+    }
+    if pkt_len == 3 {
+        fail bgit.Error.BadPack { msg: "invalid pkt-line length 0003" }
+    }
+    if pkt_len > buf.len - pos {
+        return .None
+    }
+    let payload_len = pkt_len - 4
+    let b = std.bytes.Bytes.with_capacity(payload_len)
+    if payload_len > 0 {
+        b.push_bytes(buf[(pos + 4)..(pos + pkt_len)])
+    }
+    let bytes = std.bytes.Bytes.into_vec(move b)
+    .Some((.Data { bytes: move bytes }, pos + pkt_len))
+}
+
+/// Parse an entire complete pkt-line stream into a vector of packets.
+/// Fails with `BadPack` if incomplete trailing bytes remain.
+pub fn parse_pkts(raw: [u8]) -> Vec<Pkt> fails { bgit.Error } {
+    let out: Vec<Pkt> = []
+    loop (pos: u64 = 0) {
+        if pos >= raw.len { break }
+        match read_pkt_from_buf(raw, pos)? {
+            .Some((pkt, next_pos)) => {
+                out.push(move pkt)
+                continue(next_pos)
+            }
+            .None => fail bgit.Error.BadPack { msg: "truncated pkt-line at offset $pos" }
+        }
+    }
+    move out
+}
+
+pub struct SidebandResult {
+    pub pack_bytes: Vec<u8>
+    pub progress: str
+    pub error: Option<str>
+}
+
+/// Demultiplex Git sideband packets (band 1 = pack data, band 2 = progress, band 3 = error).
+pub fn demux_sideband(pkts: [Pkt]) -> SidebandResult {
+    let pack_buf = std.bytes.Bytes.new()
+    let prog_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let has_err = false
+
+    for pkt in pkts {
+        match pkt {
+            .Data { bytes } => {
+                let n = bytes.len()
+                if n > 0 {
+                    let ch = bytes[0]
+                    let payload = bytes.view_of()[1..n]
+                    if ch == 1u8 {
+                        pack_buf.push_bytes(payload)
+                    } else if ch == 2u8 {
+                        prog_buf.push_bytes(payload)
+                    } else if ch == 3u8 {
+                        has_err = true
+                        err_buf.push_bytes(payload)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let progress = std.text.from_utf8_lossy(prog_buf.view_of())
+    let error: Option<str> = if has_err {
+        .Some(std.text.from_utf8_lossy(err_buf.view_of()))
+    } else {
+        .None
+    }
+    SidebandResult {
+        pack_bytes: std.bytes.Bytes.into_vec(move pack_buf),
+        progress,
+        error,
+    }
+}
+
+test "pktline encode and decode roundtrip" {
+    let empty_raw = encode_pkt_str("")
+    assert std.text.from_utf8_slice(empty_raw.view_of())? == "0004"
+
+    let hello = encode_pkt_str("hello\n")
+    assert std.text.from_utf8_slice(hello.view_of())? == "000ahello\n"
+
+    let stream = std.bytes.Bytes.new()
+    push_pkt_str(mut stream, "want 0123456789abcdef0123456789abcdef01234567\n")
+    push_pkt(mut stream, std.bytes.of_str("done\n").view_of())
+    push_flush(mut stream)
+    let pkts = parse_pkts(stream.view_of())?
+    assert pkts.len() == 3
+    match pkts[0] {
+        .Data { bytes } => assert std.text.from_utf8_slice(bytes.view_of())? == "want 0123456789abcdef0123456789abcdef01234567\n"
+        _ => assert false
+    }
+    match pkts[1] {
+        .Data { bytes } => assert std.text.from_utf8_slice(bytes.view_of())? == "done\n"
+        _ => assert false
+    }
+    assert pkts[2] == .Flush
+}
+
+test "pktline special control packets and invalid 0003" {
+    let raw = std.bytes.of_str("00000001000200040009hello")
+    let pkts = parse_pkts(raw.view_of())?
+    assert pkts.len() == 5
+    assert pkts[0] == .Flush
+    assert pkts[1] == .Delim
+    assert pkts[2] == .ResponseEnd
+    assert pkts[3] == .Data { bytes: [] }
+    assert pkts[4] == .Data { bytes: std.bytes.of_str("hello") }
+
+    // 0003 must fail with BadPack
+    let bad = std.bytes.of_str("0003")
+    let failed_0003 = try {
+        let _ = read_pkt_from_buf(bad.view_of(), 0)?
+        false
+    } catch { _ => true }
+    assert failed_0003
+
+    // Non-hex length must fail
+    let bad_hex = std.bytes.of_str("00zz")
+    let failed_hex = try {
+        let _ = read_pkt_from_buf(bad_hex.view_of(), 0)?
+        false
+    } catch { _ => true }
+    assert failed_hex
+}
+
+test "pktline partial streaming reads" {
+    let full = std.bytes.of_str("000ahello\n0000")
+    let v = full.view_of()
+
+    // Partial header bytes (< 4 bytes)
+    assert read_pkt_from_buf(v[0..0], 0)?.is_none()
+    assert read_pkt_from_buf(v[0..3], 0)?.is_none()
+
+    // Header present (length 10), but payload incomplete
+    assert read_pkt_from_buf(v[0..4], 0)?.is_none()
+    assert read_pkt_from_buf(v[0..9], 0)?.is_none()
+
+    // First packet complete at 10 bytes
+    let first = read_pkt_from_buf(v[0..10], 0)?
+    let .Some((pkt1, pos1)) = first else { assert false; return }
+    assert pos1 == 10
+    assert pkt1 == .Data { bytes: std.bytes.of_str("hello\n") }
+
+    // Second packet partial
+    assert read_pkt_from_buf(v[0..12], pos1)?.is_none()
+
+    // Second packet complete
+    let second = read_pkt_from_buf(v, pos1)?
+    let .Some((pkt2, pos2)) = second else { assert false; return }
+    assert pos2 == 14
+    assert pkt2 == .Flush
+
+    // parse_pkts on truncated buffer must fail
+    let trunc_failed = try {
+        let _ = parse_pkts(v[0..12])?
+        false
+    } catch { _ => true }
+    assert trunc_failed
+}
+
+test "pktline sideband demuxing" {
+    let p1 = std.bytes.Bytes.new()
+    p1.push_byte(1u8)
+    p1.push_str("PACK")
+
+    let p2 = std.bytes.Bytes.new()
+    p2.push_byte(2u8)
+    p2.push_str("Counting objects: 100%\r\n")
+
+    let p3 = std.bytes.Bytes.new()
+    p3.push_byte(1u8)
+    p3.push_bytes([0u8, 0u8, 0u8, 2u8])
+
+    let p4 = std.bytes.Bytes.new()
+    p4.push_byte(2u8)
+    p4.push_str("done.\n")
+
+    let pkts: Vec<Pkt> = [
+        .Data { bytes: std.bytes.Bytes.into_vec(move p1) },
+        .Data { bytes: std.bytes.Bytes.into_vec(move p2) },
+        .Delim,
+        .Data { bytes: std.bytes.Bytes.into_vec(move p3) },
+        .Data { bytes: std.bytes.Bytes.into_vec(move p4) },
+        .Flush,
+    ]
+
+    let res = demux_sideband(pkts.view_of())
+    assert res.pack_bytes.len() == 8
+    assert res.pack_bytes[0] == 80u8 && res.pack_bytes[3] == 75u8 && res.pack_bytes[7] == 2u8
+    assert res.progress == "Counting objects: 100%\r\ndone.\n"
+    assert res.error.is_none()
+
+    // With band 3 error packets
+    let e1 = std.bytes.Bytes.new()
+    e1.push_byte(3u8)
+    e1.push_str("remote: ")
+    let e2 = std.bytes.Bytes.new()
+    e2.push_byte(3u8)
+    e2.push_str("access denied")
+    let err_pkts: Vec<Pkt> = [
+        .Data { bytes: std.bytes.Bytes.into_vec(move e1) },
+        .Data { bytes: std.bytes.Bytes.into_vec(move e2) },
+        .Flush,
+    ]
+    let eres = demux_sideband(err_pkts.view_of())
+    assert eres.pack_bytes.len() == 0
+    assert eres.progress == ""
+    assert eres.error == .Some("remote: access denied")
+}

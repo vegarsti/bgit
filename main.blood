@@ -1,0 +1,1903 @@
+namespace bgit
+
+priv fn usage_text() -> str {
+    "bgit 1.0.0 - Git in Blood (native fast path + transparent git fallback)\n\nUsage: bgit [-C <path>] <command> [args]\n\nNative commands:\n  init        [--bare] [-b|--initial-branch <name>] [dir]\n  clone       [--bare] [-b|--branch <name>] <url> [<dir>]\n  add         [-A|--all] [-u|--update] [-f|--force] [paths...]\n  rm          [--cached] [-f|--force] [-r] <paths...>\n  commit      [-m <msg>] [-a|--all] [--amend] [--no-edit] [--allow-empty] [-n|--no-verify] [--trailer <k:v>]\n  status      [-s|--short|--porcelain] [-b|--branch]\n  diff        [--cached|--staged] [--stat|--name-only|--name-status] [revA [revB]] [-- <paths...>]\n  log         [-n <count>] [--oneline] [--stat] [--no-merges] [rev | A..B]\n  show        [--stat] [--no-patch|-s] [rev | rev:path]\n  switch      [-c|-C <new>] [-d|--detach] [-f|--force] [<target>]\n  checkout    [-b|-B <new>] [--detach] [-f|--force] [<branch|rev> | -- <paths...>]\n  restore     [-S|--staged] [-W|--worktree] [-s|--source <rev>] [--] <paths...>\n  reset       [--soft|--mixed|--hard] [<rev>] [-- <paths...>]\n  branch      [[-f] <name> [<start>] | -d|-D <names...> | -m|-M [<old>] <new>]\n  tag         [[-l] | [-a] [-f] [-m <msg>] <name> [<target>] | -d <names...>]\n  merge       [--no-ff] [--ff-only] [--no-commit] [--abort|--continue] [-m <msg>] [<rev>]\n  cherry-pick [-n|--no-commit] [--abort|--continue] [<commits...>]\n  rebase      [--onto <rev>] [--abort|--continue|--skip] [<upstream>]\n  stash       [push [-m <msg>] [-u] | list | pop [stash@{N}] | apply [stash@{N}] | drop [stash@{N}] | clear]\n  remote      [-v | add <name> <url> | remove <name> | rename <old> <new> | get-url <name> | set-url <name> <url>]\n  ls-remote   [<remote-or-url>]\n  fetch       [-p|--prune] [-t|--tags] [<remote> [<refspecs...>]]\n  pull        [-r|--rebase] [--ff-only] [<remote> [<branch>]]\n  push        [-f|--force] [-u|--set-upstream] [-d|--delete] [--tags] [<remote> [<refspecs...>]]\n  rev-parse   [--short] [--abbrev-ref] [--verify] [-q] [--is-inside-work-tree] [--show-toplevel] [--git-dir] [rev...]\n  cat-file    <-t|-s|-p> <rev>\n\nAny other command or flag transparently delegates to system git (disable with BGIT_NO_FALLBACK=1).\n"
+}
+
+priv enum DispatchResult {
+    Done { code: u8 }
+    Fallback
+}
+
+priv fn write_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(bytes)? } catch { e => fail Error.Io { msg: "stdout: $e" } }
+}
+
+priv fn stdout_is_tty() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(1)
+}
+
+priv fn auto_color() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if std.sys.Env.var("NO_COLOR") is .Some(v) {
+        if !v.is_empty() { return false }
+    }
+    stdout_is_tty()
+}
+
+priv fn count_lines(bytes: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for b in bytes {
+        if b == 10u8 { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn write_paged_stdout(
+    bytes: [u8],
+    no_pager: bool,
+) needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
+    if no_pager || !stdout_is_tty() || count_lines(bytes) <= 25u64 {
+        write_stdout(bytes)?
+        return
+    }
+    let pager = match std.sys.Env.var("GIT_PAGER") {
+        .Some(p) if !p.is_empty() => p
+        _ => match std.sys.Env.var("PAGER") {
+            .Some(p) if !p.is_empty() => p
+            _ => "less -FRX"
+        }
+    }
+    if pager == "cat" {
+        write_stdout(bytes)?
+        return
+    }
+    let cmd = if pager == "less -FRX" {
+        std.sys.Command {
+            program: "less",
+            args: ["-FRX"],
+            cwd: "",
+            env: .None,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            timeout_ns: 0u64,
+            raw_win_args: .None,
+        }
+    } else {
+        std.sys.Command {
+            program: "sh",
+            args: ["-c", pager],
+            cwd: "",
+            env: .None,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            timeout_ns: 0u64,
+            raw_win_args: .None,
+        }
+    }
+    let spawn_res = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    })
+    match move spawn_res {
+        .Ok(child) => {
+            let _ = try child.write_all(bytes)
+            let _ = try std.sys.IoChild.close_exit(move child)
+        }
+        .Err(_) => {
+            write_stdout(bytes)?
+        }
+    }
+}
+
+priv fn write_stdout_str(s: str) needs { std.sys.Stdio } fails { Error } {
+    write_stdout(std.bytes.of_str(s).view_of())?
+}
+
+priv fn write_stderr_str(s: str) needs { std.sys.Stdio } {
+    if !s.is_empty() {
+        let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(s).view_of())
+    }
+}
+
+priv fn is_http_remote(r: bgit.repo.Repo, remote_name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    let url = cfg.get("remote.$remote_name.url") ?? remote_name
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+priv fn experimental_writes_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("BGIT_EXPERIMENTAL_WRITES") is .Some(v) {
+        if v == "1" || v == "true" { return true }
+    }
+    if std.sys.Env.var("BGIT_NO_FALLBACK") is .Some(v) {
+        if v == "1" || v == "true" { return true }
+    }
+    false
+}
+
+/// Detect `.gitattributes` / `info/attributes` clean/smudge filters (e.g. Git LFS)
+/// so write/checkout commands cleanly delegate to system git.
+priv fn repo_has_attr_filters(r: bgit.repo.Repo) -> bool needs { std.sys.Fs } {
+    let paths: Vec<str> = [
+        std.path.join(r.root, ".gitattributes"),
+        std.path.join(r.common_dir, "info/attributes"),
+    ]
+    for p in paths {
+        let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if exists {
+            let text = try { std.sys.Fs.read_text(p)? } catch { _ => "" }
+            if text.contains("filter=") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Detect unsupported repo extensions (SHA-256 object format, reftable) and delegate cleanly.
+priv fn repo_has_unsupported_extensions(r: bgit.repo.Repo) -> bool needs { std.sys.Fs } {
+    let cfg_path = std.path.join(r.common_dir, "config")
+    let text = try { std.sys.Fs.read_text(cfg_path)? } catch { _ => return false }
+    if !text.contains("objectformat") && !text.contains("objectFormat")
+        && !text.contains("refstorage") && !text.contains("refStorage")
+    {
+        return false
+    }
+    let cfg = bgit.config.GitConfig.new()
+    cfg.parse_into(text)
+    if cfg.get("extensions.objectformat") is .Some(fmt) {
+        if fmt != "sha1" { return true }
+    }
+    if cfg.get("extensions.refstorage") is .Some(rs) {
+        if rs != "files" { return true }
+    }
+    false
+}
+
+/// Locate the real `git` binary without ever resolving to `bgit` itself.
+priv fn find_real_git() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("BGIT_REAL_GIT") is .Some(explicit) {
+        if !explicit.is_empty() { return explicit }
+    }
+    let self_resolved = try {
+        let sp = std.sys.Process.self_path()?
+        std.sys.Fs.resolve(sp) ?? sp
+    } catch { _ => "" }
+
+    // Search PATH entries first
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let cand = std.path.join(dir, "git")
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(cand)?) } catch { _ => .None }
+            if st_opt is .Some(st) {
+                if st.kind == .File || st.kind == .Symlink {
+                    let resolved = try { std.sys.Fs.resolve(cand)? } catch { _ => cand.clone() }
+                    if resolved != self_resolved {
+                        return cand
+                    }
+                }
+            }
+        }
+    }
+
+    // Standard fallback locations
+    let defaults: Vec<str> = ["/opt/homebrew/bin/git", "/usr/bin/git", "/usr/local/bin/git"]
+    for cand in defaults {
+        let exists = try { std.sys.Fs.exists(cand)? } catch { _ => false }
+        if exists {
+            let resolved = try { std.sys.Fs.resolve(cand)? } catch { _ => cand.clone() }
+            if resolved != self_resolved {
+                return cand.clone()
+            }
+        }
+    }
+    "git"
+}
+
+priv fn fallback_to_git(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if std.sys.Env.var("BGIT_NO_FALLBACK") is .Some(v) {
+        if v == "1" || v == "true" {
+            std.sys.Stdio.eprintln("bgit: command/flags not natively supported and BGIT_NO_FALLBACK=1 is set")
+            return 2u8
+        }
+    }
+    let git_bin = find_real_git()
+    let argv: Vec<std.bytes.Bytes> = []
+    argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(git_bin)))
+    for a in args {
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a)))
+    }
+    let cmd = std.sys.RawCommand {
+        argv,
+        cwd: "",
+        env: .None,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let exit_res = try {
+        std.sys.run_raw_inherit(cmd, opts)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bgit: failed to run fallback git ('$git_bin'): $e")
+            return 127u8
+        }
+    }
+    match exit_res {
+        .Code { code } => code
+        .Signal { number } => {
+            let s = 128u64 + number.to_u64()
+            if s > 255u64 { 255u8 } else { s.to_u8() }
+        }
+        .Unknown => 1u8
+    }
+}
+
+priv fn dispatch_init(start_dir: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+    let bare = false
+    let initial_branch: Option<str> = .None
+    let target_arg: Option<str> = .None
+    let i: u64 = 0
+    loop () {
+        if i >= rest.len { break }
+        let a = rest[i]
+        if a == "--bare" {
+            bare = true
+            i = i + 1
+        } else if a == "-b" || a == "--initial-branch" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "$a requires a branch name" } }
+            initial_branch = .Some(rest[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("--initial-branch=") {
+            initial_branch = .Some(a[17..a.len()].clone())
+            i = i + 1
+        } else if a == "-q" || a == "--quiet" {
+            // Fall back to git for quiet mode or extra flags
+            return .Fallback
+        } else if a.starts_with("-") {
+            return .Fallback
+        } else if target_arg is .None {
+            target_arg = .Some(a.clone())
+            i = i + 1
+        } else {
+            return .Fallback
+        }
+        continue()
+    }
+    let target_dir = match target_arg {
+        .Some(p) => if p.starts_with("/") { p } else { std.path.join(start_dir, p) }
+        .None => start_dir
+    }
+    let msg = bgit.init_cmd.run(bgit.init_cmd.InitOpts { target_dir, bare, initial_branch })?
+    write_stdout_str(msg)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_add(r: bgit.repo.Repo, cwd: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let all = false
+    let update = false
+    let force = false
+    let paths: Vec<str> = []
+    let after_dashdash = false
+    for a in rest {
+        if !after_dashdash && a == "--" {
+            after_dashdash = true
+            continue
+        }
+        if !after_dashdash {
+            if a == "-A" || a == "--all" || a == "--no-ignore-removal" {
+                all = true
+                continue
+            } else if a == "-u" || a == "--update" {
+                update = true
+                continue
+            } else if a == "-f" || a == "--force" {
+                force = true
+                continue
+            } else if a.starts_with("-") {
+                // Interactive (-p/-i), intent-to-add (-N), dry-run (-n), etc. -> real git
+                return .Fallback
+            }
+        }
+        paths.push(a.clone())
+    }
+    if !all && !update && paths.len() == 0 {
+        fail Error.Usage { msg: "Nothing specified, nothing added." }
+    }
+    bgit.add_cmd.run(r, cwd, bgit.add_cmd.AddOpts { all, update, force, paths })?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_rm(r: bgit.repo.Repo, cwd: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let cached = false
+    let force = false
+    let recursive = false
+    let paths: Vec<str> = []
+    let after_dashdash = false
+    for a in rest {
+        if !after_dashdash && a == "--" {
+            after_dashdash = true
+            continue
+        }
+        if !after_dashdash {
+            if a == "--cached" {
+                cached = true
+                continue
+            } else if a == "-f" || a == "--force" {
+                force = true
+                continue
+            } else if a == "-r" {
+                recursive = true
+                continue
+            } else if a == "-rf" || a == "-fr" {
+                recursive = true
+                force = true
+                continue
+            } else if a.starts_with("-") {
+                return .Fallback
+            }
+        }
+        paths.push(a.clone())
+    }
+    if paths.len() == 0 {
+        return .Fallback
+    }
+    let out = bgit.add_cmd.run_rm(r, cwd, bgit.add_cmd.RmOpts { cached, force, recursive, paths })?
+    write_stdout_str(out)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_commit(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let messages: Vec<str> = []
+    let all = false
+    let amend = false
+    let no_edit = false
+    let allow_empty = false
+    let no_verify = false
+    let trailers: Vec<str> = []
+
+    let i: u64 = 0
+    loop () {
+        if i >= rest.len { break }
+        let a = rest[i]
+        if a == "-m" || a == "--message" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "$a requires a message" } }
+            messages.push(rest[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("-m") && a.len() > 2 {
+            messages.push(a[2..a.len()].clone())
+            i = i + 1
+        } else if a.starts_with("--message=") {
+            messages.push(a[10..a.len()].clone())
+            i = i + 1
+        } else if a == "-a" || a == "--all" {
+            all = true
+            i = i + 1
+        } else if a == "-am" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "-am requires a message" } }
+            all = true
+            messages.push(rest[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("-am") && a.len() > 3 {
+            all = true
+            messages.push(a[3..a.len()].clone())
+            i = i + 1
+        } else if a == "--amend" {
+            amend = true
+            i = i + 1
+        } else if a == "--no-edit" {
+            no_edit = true
+            i = i + 1
+        } else if a == "--allow-empty" {
+            allow_empty = true
+            i = i + 1
+        } else if a == "-n" || a == "--no-verify" {
+            no_verify = true
+            i = i + 1
+        } else if a == "--trailer" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "--trailer requires a value" } }
+            trailers.push(rest[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("--trailer=") {
+            trailers.push(a[10..a.len()].clone())
+            i = i + 1
+        } else {
+            // Any other flag (-F, -S, --author, -p, positional pathspecs, etc.) -> real git
+            return .Fallback
+        }
+        continue()
+    }
+
+    // If no -m was given and not `--amend --no-edit`, delegate to real git so $EDITOR opens cleanly!
+    if messages.len() == 0 && !(amend && no_edit) {
+        return .Fallback
+    }
+
+    let summary = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages,
+        all,
+        amend,
+        allow_empty,
+        no_verify,
+        trailers,
+    })?
+    write_stdout_str(summary)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_branch(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    if rest.len == 0 {
+        let out = bgit.branch_cmd.run(r, .List)?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    let delete_mode = false
+    let rename_mode = false
+    let force = false
+    let pos: Vec<str> = []
+    for a in rest {
+        if a == "-d" || a == "--delete" {
+            delete_mode = true
+        } else if a == "-D" {
+            delete_mode = true
+            force = true
+        } else if a == "-m" || a == "--move" {
+            rename_mode = true
+        } else if a == "-M" {
+            rename_mode = true
+            force = true
+        } else if a == "-f" || a == "--force" {
+            force = true
+        } else if a.starts_with("-") {
+            return .Fallback
+        } else {
+            pos.push(a.clone())
+        }
+    }
+    if delete_mode && rename_mode { return .Fallback }
+    if delete_mode {
+        if pos.len() == 0 { fail Error.Usage { msg: "branch name required" } }
+        let out = bgit.branch_cmd.run(r, .Delete { names: move pos, force })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if rename_mode {
+        if pos.len() == 1 {
+            let out = bgit.branch_cmd.run(r, .Rename { old_name: .None, new_name: pos[0].clone(), force })?
+            write_stdout_str(out)?
+            return .Done { code: 0u8 }
+        }
+        if pos.len() == 2 {
+            let out = bgit.branch_cmd.run(r, .Rename { old_name: .Some(pos[0].clone()), new_name: pos[1].clone(), force })?
+            write_stdout_str(out)?
+            return .Done { code: 0u8 }
+        }
+        return .Fallback
+    }
+    if pos.len() == 1 {
+        let out = bgit.branch_cmd.run(r, .Create { name: pos[0].clone(), start_point: .None, force })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if pos.len() == 2 {
+        let out = bgit.branch_cmd.run(r, .Create { name: pos[0].clone(), start_point: .Some(pos[1].clone()), force })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    .Fallback
+}
+
+priv fn dispatch_tag(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    if rest.len == 0 {
+        let out = bgit.tag_cmd.run(r, .List)?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    let list_mode = false
+    let delete_mode = false
+    let annotated = false
+    let force = false
+    let message: Option<str> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    loop () {
+        if i >= rest.len { break }
+        let a = rest[i]
+        if a == "-l" || a == "--list" {
+            list_mode = true
+            i = i + 1
+        } else if a == "-d" || a == "--delete" {
+            delete_mode = true
+            i = i + 1
+        } else if a == "-a" || a == "--annotate" {
+            annotated = true
+            i = i + 1
+        } else if a == "-f" || a == "--force" {
+            force = true
+            i = i + 1
+        } else if a == "-m" || a == "--message" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "$a requires a message" } }
+            message = .Some(rest[i + 1].clone())
+            annotated = true
+            i = i + 2
+        } else if a.starts_with("-m") && a.len() > 2 {
+            message = .Some(a[2..a.len()].clone())
+            annotated = true
+            i = i + 1
+        } else if a.starts_with("--message=") {
+            message = .Some(a[10..a.len()].clone())
+            annotated = true
+            i = i + 1
+        } else if a.starts_with("-") {
+            return .Fallback
+        } else {
+            pos.push(a.clone())
+            i = i + 1
+        }
+        continue()
+    }
+    if list_mode {
+        if pos.len() > 0 { return .Fallback }
+        let out = bgit.tag_cmd.run(r, .List)?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if delete_mode {
+        if pos.len() == 0 { fail Error.Usage { msg: "tag name required" } }
+        let out = bgit.tag_cmd.run(r, .Delete { names: move pos })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    // Annotated tag without -m delegates to git so $EDITOR opens
+    if annotated && message is .None {
+        return .Fallback
+    }
+    if pos.len() == 1 {
+        let out = bgit.tag_cmd.run(r, .Create { name: pos[0].clone(), target: .None, annotated, message, force })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if pos.len() == 2 {
+        let out = bgit.tag_cmd.run(r, .Create { name: pos[0].clone(), target: .Some(pos[1].clone()), annotated, message, force })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    .Fallback
+}
+
+priv fn dispatch_reset(r: bgit.repo.Repo, cwd: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let mode: bgit.reset_cmd.ResetMode = .Mixed
+    let mode_set = false
+    let rev_args: Vec<str> = []
+    let path_args: Vec<str> = []
+    let after_dashdash = false
+    for a in rest {
+        if !after_dashdash && a == "--" {
+            after_dashdash = true
+            continue
+        }
+        if after_dashdash {
+            path_args.push(a.clone())
+            continue
+        }
+        if a == "--soft" {
+            mode = .Soft
+            mode_set = true
+        } else if a == "--mixed" {
+            mode = .Mixed
+            mode_set = true
+        } else if a == "--hard" {
+            mode = .Hard
+            mode_set = true
+        } else if a.starts_with("-") {
+            return .Fallback
+        } else {
+            rev_args.push(a.clone())
+        }
+    }
+
+    let target = "HEAD"
+    if after_dashdash {
+        if mode_set && path_args.len() > 0 { return .Fallback }
+        if rev_args.len() > 1 { return .Fallback }
+        if rev_args.len() == 1 { target = rev_args[0].clone() }
+    } else if rev_args.len() == 1 {
+        if mode_set {
+            target = rev_args[0].clone()
+        } else {
+            let store = r.object_store()
+            let is_rev = try {
+                let _ = r.resolve_rev(mut store, rev_args[0])?
+                true
+            } catch { _ => false }
+            store.close()
+            if is_rev {
+                target = rev_args[0].clone()
+            } else {
+                path_args.push(rev_args[0].clone())
+            }
+        }
+    } else if rev_args.len() > 1 {
+        if mode_set { return .Fallback }
+        let store = r.object_store()
+        let first_is_rev = try {
+            let _ = r.resolve_rev(mut store, rev_args[0])?
+            true
+        } catch { _ => false }
+        store.close()
+        if first_is_rev {
+            target = rev_args[0].clone()
+            for k in 1..rev_args.len() {
+                path_args.push(rev_args[k].clone())
+            }
+        } else {
+            for a in rev_args {
+                path_args.push(a.clone())
+            }
+        }
+    }
+
+    let out = bgit.reset_cmd.run(r, cwd, bgit.reset_cmd.ResetOpts { mode, target, paths: move path_args })?
+    write_stdout_str(out)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_restore(r: bgit.repo.Repo, cwd: str, rest: [str]) -> DispatchResult needs { std.sys.Fs } fails { Error } {
+    let staged = false
+    let worktree = false
+    let source: Option<str> = .None
+    let paths: Vec<str> = []
+    let after_dashdash = false
+    let i: u64 = 0
+    loop () {
+        if i >= rest.len { break }
+        let a = rest[i]
+        if !after_dashdash && a == "--" {
+            after_dashdash = true
+            i = i + 1
+            continue()
+        }
+        if after_dashdash {
+            paths.push(a.clone())
+            i = i + 1
+            continue()
+        }
+        if a == "-S" || a == "--staged" {
+            staged = true
+            i = i + 1
+        } else if a == "-W" || a == "--worktree" {
+            worktree = true
+            i = i + 1
+        } else if a == "-s" || a == "--source" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "$a requires a revision" } }
+            source = .Some(rest[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("--source=") {
+            source = .Some(a[9..a.len()].clone())
+            i = i + 1
+        } else if a.starts_with("-") {
+            return .Fallback
+        } else {
+            paths.push(a.clone())
+            i = i + 1
+        }
+        continue()
+    }
+    if paths.len() == 0 { return .Fallback }
+    bgit.restore_cmd.run(r, cwd, bgit.restore_cmd.RestoreOpts { staged, worktree, source, paths })?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_switch(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let create_branch: Option<str> = .None
+    let force_create = false
+    let detach = false
+    let force = false
+    let target: Option<str> = .None
+    let i: u64 = 0
+    loop () {
+        if i >= rest.len { break }
+        let a = rest[i]
+        if a == "-c" || a == "--create" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "$a requires a branch name" } }
+            create_branch = .Some(rest[i + 1].clone())
+            i = i + 2
+        } else if a == "-C" || a == "--force-create" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "$a requires a branch name" } }
+            create_branch = .Some(rest[i + 1].clone())
+            force_create = true
+            i = i + 2
+        } else if a == "-d" || a == "--detach" {
+            detach = true
+            i = i + 1
+        } else if a == "-f" || a == "--force" || a == "--discard-changes" {
+            force = true
+            i = i + 1
+        } else if a == "-" || a.starts_with("-") {
+            return .Fallback
+        } else if target is .None {
+            target = .Some(a.clone())
+            i = i + 1
+        } else {
+            return .Fallback
+        }
+        continue()
+    }
+    if create_branch is .None && !detach {
+        let .Some(br) = target else { return .Fallback }
+        if r.resolve_ref("refs/heads/$br")? is .None {
+            if r.resolve_ref("refs/remotes/origin/$br")? is .Some(_) {
+                return .Fallback
+            }
+        }
+    }
+    let out = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts { target, create_branch, force_create, detach, force })?
+    write_stderr_str(out)
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_checkout(r: bgit.repo.Repo, cwd: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let create_branch: Option<str> = .None
+    let force_create = false
+    let detach = false
+    let force = false
+    let pos: Vec<str> = []
+    let path_args: Vec<str> = []
+    let after_dashdash = false
+    let i: u64 = 0
+    loop () {
+        if i >= rest.len { break }
+        let a = rest[i]
+        if !after_dashdash && a == "--" {
+            after_dashdash = true
+            i = i + 1
+            continue()
+        }
+        if after_dashdash {
+            path_args.push(a.clone())
+            i = i + 1
+            continue()
+        }
+        if a == "-b" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "-b requires a branch name" } }
+            create_branch = .Some(rest[i + 1].clone())
+            i = i + 2
+        } else if a == "-B" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "-B requires a branch name" } }
+            create_branch = .Some(rest[i + 1].clone())
+            force_create = true
+            i = i + 2
+        } else if a == "--detach" {
+            detach = true
+            i = i + 1
+        } else if a == "-f" || a == "--force" {
+            force = true
+            i = i + 1
+        } else if a == "-" || a.starts_with("-") {
+            return .Fallback
+        } else {
+            pos.push(a.clone())
+            i = i + 1
+        }
+        continue()
+    }
+
+    if after_dashdash {
+        if create_branch is .Some(_) || detach || pos.len() > 1 || path_args.len() == 0 {
+            return .Fallback
+        }
+        let src: Option<str> = if pos.len() == 1 { .Some(pos[0].clone()) } else { .None }
+        let staged = src is .Some(_)
+        bgit.restore_cmd.run(r, cwd, bgit.restore_cmd.RestoreOpts {
+            staged,
+            worktree: true,
+            source: src,
+            paths: move path_args,
+        })?
+        return .Done { code: 0u8 }
+    }
+
+    if create_branch is .Some(_) {
+        if pos.len() > 1 { return .Fallback }
+        let target: Option<str> = if pos.len() == 1 { .Some(pos[0].clone()) } else { .None }
+        let out = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts { target, create_branch, force_create, detach: false, force })?
+        write_stderr_str(out)
+        return .Done { code: 0u8 }
+    }
+
+    if detach {
+        if pos.len() > 1 { return .Fallback }
+        let target: Option<str> = if pos.len() == 1 { .Some(pos[0].clone()) } else { .None }
+        let out = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts { target, create_branch: .None, force_create: false, detach: true, force })?
+        write_stderr_str(out)
+        return .Done { code: 0u8 }
+    }
+
+    if pos.len() == 1 {
+        let arg = pos[0].clone()
+        if r.resolve_ref("refs/heads/$arg")? is .Some(_) {
+            let out = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts { target: .Some(arg), create_branch: .None, force_create: false, detach: false, force })?
+            write_stderr_str(out)
+            return .Done { code: 0u8 }
+        }
+        if r.resolve_ref("refs/remotes/origin/$arg")? is .Some(_) {
+            return .Fallback
+        }
+        let store = r.object_store()
+        let is_rev = try {
+            let _ = r.resolve_rev(mut store, arg)?
+            true
+        } catch { _ => false }
+        store.close()
+        if is_rev {
+            let out = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts { target: .Some(arg), create_branch: .None, force_create: false, detach: true, force })?
+            write_stderr_str(out)
+            return .Done { code: 0u8 }
+        }
+        let pvec: Vec<str> = [arg]
+        bgit.restore_cmd.run(r, cwd, bgit.restore_cmd.RestoreOpts { staged: false, worktree: true, source: .None, paths: move pvec })?
+        return .Done { code: 0u8 }
+    }
+
+    .Fallback
+}
+
+priv fn parse_stash_index(spec: str) -> Option<u64> {
+    if spec.starts_with("stash@{") && spec.ends_with("}") && spec.len() > 8 {
+        let inner = spec[7..(spec.len() - 1)].clone()
+        return try { .Some(std.num.parse_u64(inner)?) } catch { _ => .None }
+    }
+    try { .Some(std.num.parse_u64(spec)?) } catch { _ => .None }
+}
+
+priv fn dispatch_merge(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let target: Option<str> = .None
+    let no_ff = false
+    let ff_only = false
+    let no_commit = false
+    let abort = false
+    let continue_merge = false
+    let message: Option<str> = .None
+    let i: u64 = 0
+    loop () {
+        if i >= rest.len { break }
+        let a = rest[i]
+        if a == "--no-ff" {
+            no_ff = true
+            i = i + 1
+        } else if a == "--ff-only" {
+            ff_only = true
+            i = i + 1
+        } else if a == "--ff" {
+            no_ff = false
+            i = i + 1
+        } else if a == "--no-commit" {
+            no_commit = true
+            i = i + 1
+        } else if a == "--abort" {
+            abort = true
+            i = i + 1
+        } else if a == "--continue" {
+            continue_merge = true
+            i = i + 1
+        } else if a == "-m" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "-m requires a message" } }
+            message = .Some(rest[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("-m") && a.len() > 2 {
+            message = .Some(a[2..a.len()].clone())
+            i = i + 1
+        } else if a == "--no-edit" {
+            i = i + 1
+        } else if a.starts_with("-") {
+            return .Fallback
+        } else if target is .None {
+            target = .Some(a.clone())
+            i = i + 1
+        } else {
+            // Octopus merge (>1 target) -> fallback to git
+            return .Fallback
+        }
+        continue()
+    }
+    let out = bgit.merge_cmd.run(r, bgit.merge_cmd.MergeOpts {
+        target,
+        no_ff,
+        ff_only,
+        no_commit,
+        abort,
+        continue_merge,
+        message,
+    })?
+    write_stdout_str(out)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_cherry_pick(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let commits: Vec<str> = []
+    let no_commit = false
+    let abort = false
+    let continue_cp = false
+    for a in rest {
+        if a == "-n" || a == "--no-commit" {
+            no_commit = true
+        } else if a == "--abort" {
+            abort = true
+        } else if a == "--continue" {
+            continue_cp = true
+        } else if a.starts_with("-") || a.contains("..") {
+            return .Fallback
+        } else {
+            commits.push(a.clone())
+        }
+    }
+    if !abort && !continue_cp && commits.len() == 0 {
+        return .Fallback
+    }
+    let out = bgit.cherry_pick_cmd.run(r, bgit.cherry_pick_cmd.CherryPickOpts {
+        commits,
+        no_commit,
+        abort,
+        continue_cp,
+    })?
+    write_stdout_str(out)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_rebase(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let upstream: Option<str> = .None
+    let onto: Option<str> = .None
+    let abort = false
+    let continue_rb = false
+    let skip = false
+    let i: u64 = 0
+    loop () {
+        if i >= rest.len { break }
+        let a = rest[i]
+        if a == "--abort" {
+            abort = true
+            i = i + 1
+        } else if a == "--continue" {
+            continue_rb = true
+            i = i + 1
+        } else if a == "--skip" {
+            skip = true
+            i = i + 1
+        } else if a == "--onto" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "--onto requires a revision" } }
+            onto = .Some(rest[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("--onto=") {
+            onto = .Some(a[7..a.len()].clone())
+            i = i + 1
+        } else if a.starts_with("-") {
+            // -i / --interactive / --autosquash / etc. -> real git
+            return .Fallback
+        } else if upstream is .None {
+            upstream = .Some(a.clone())
+            i = i + 1
+        } else {
+            return .Fallback
+        }
+        continue()
+    }
+    if !abort && !continue_rb && !skip && upstream is .None {
+        // Bare `git rebase` -> resolve upstream tracking branch if configured
+        if r.current_branch()? is .Some(b) {
+            let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+            match (cfg.get("branch.$b.remote"), cfg.get("branch.$b.merge")) {
+                (.Some(rem), .Some(mref)) => {
+                    let short_m = if mref.starts_with("refs/heads/") { mref[11..mref.len()].clone() } else { mref }
+                    upstream = .Some("refs/remotes/$rem/$short_m")
+                }
+                _ => return .Fallback
+            }
+        } else {
+            return .Fallback
+        }
+    }
+    let out = bgit.rebase_cmd.run(r, bgit.rebase_cmd.RebaseOpts {
+        upstream,
+        onto,
+        abort,
+        continue_rb,
+        skip,
+    })?
+    write_stdout_str(out)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_stash(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    if rest.len == 0 {
+        let out = bgit.stash_cmd.run(r, .Push { message: .None, include_untracked: false })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    let sub = rest[0]
+    if sub == "list" {
+        if rest.len > 1 { return .Fallback }
+        let out = bgit.stash_cmd.run(r, .List)?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if sub == "clear" {
+        if rest.len > 1 { return .Fallback }
+        let out = bgit.stash_cmd.run(r, .Clear)?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if sub == "pop" || sub == "apply" || sub == "drop" {
+        let idx: u64 = 0
+        if rest.len == 2 {
+            let .Some(parsed) = parse_stash_index(rest[1]) else { return .Fallback }
+            idx = parsed
+        } else if rest.len > 2 {
+            return .Fallback
+        }
+        let act: bgit.stash_cmd.StashAction = if sub == "pop" {
+            .Pop { index: idx }
+        } else if sub == "apply" {
+            .Apply { index: idx }
+        } else {
+            .Drop { index: idx }
+        }
+        let out = bgit.stash_cmd.run(r, act)?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if sub == "push" || sub == "save" || sub.starts_with("-") {
+        let start_i: u64 = if sub == "push" || sub == "save" { 1 } else { 0 }
+        let message: Option<str> = .None
+        let include_untracked = false
+        let i = start_i
+        loop () {
+            if i >= rest.len { break }
+            let a = rest[i]
+            if a == "-u" || a == "--include-untracked" {
+                include_untracked = true
+                i = i + 1
+            } else if a == "-m" || a == "--message" {
+                if i + 1 >= rest.len { fail Error.Usage { msg: "$a requires a message" } }
+                message = .Some(rest[i + 1].clone())
+                i = i + 2
+            } else if a.starts_with("-m") && a.len() > 2 {
+                message = .Some(a[2..a.len()].clone())
+                i = i + 1
+            } else if a.starts_with("-") {
+                return .Fallback
+            } else if sub == "save" && message is .None {
+                message = .Some(a.clone())
+                i = i + 1
+            } else {
+                return .Fallback
+            }
+            continue()
+        }
+        let out = bgit.stash_cmd.run(r, .Push { message, include_untracked })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    .Fallback
+}
+
+priv fn dispatch_remote(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+    if rest.len == 0 {
+        let out = bgit.remote_cmd.run(r, .List { verbose: false })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    let sub = rest[0]
+    if sub == "-v" || sub == "--verbose" {
+        if rest.len > 1 { return .Fallback }
+        let out = bgit.remote_cmd.run(r, .List { verbose: true })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if sub == "add" && rest.len == 3 && !rest[1].starts_with("-") {
+        let out = bgit.remote_cmd.run(r, .Add { name: rest[1].clone(), url: rest[2].clone() })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if (sub == "remove" || sub == "rm") && rest.len == 2 {
+        let out = bgit.remote_cmd.run(r, .Remove { name: rest[1].clone() })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if sub == "rename" && rest.len == 3 {
+        let out = bgit.remote_cmd.run(r, .Rename { old_name: rest[1].clone(), new_name: rest[2].clone() })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if sub == "get-url" && rest.len == 2 && !rest[1].starts_with("-") {
+        let out = bgit.remote_cmd.run(r, .GetUrl { name: rest[1].clone() })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if sub == "set-url" && rest.len == 3 && !rest[1].starts_with("-") {
+        let out = bgit.remote_cmd.run(r, .SetUrl { name: rest[1].clone(), url: rest[2].clone() })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    .Fallback
+}
+
+priv fn dispatch_ls_remote(start_dir: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error } {
+    for a in rest {
+        if a.starts_with("-") { return .Fallback }
+    }
+    if rest.len > 1 { return .Fallback }
+    let target = if rest.len == 1 { rest[0].clone() } else { "origin" }
+    let url = try {
+        let r = bgit.repo.Repo.discover(start_dir)?
+        let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+        cfg.get("remote.$target.url") ?? target.clone()
+    } catch { _ => target.clone() }
+    let adv = bgit.transport.ls_remote(url)?
+    let out = std.bytes.Bytes.new()
+    for rf in adv.refs {
+        out.push_str("${rf.oid.to_hex()}\t${rf.name}\n")
+        if rf.peeled is .Some(poid) {
+            out.push_str("${poid.to_hex()}\t${rf.name}^{}\n")
+        }
+    }
+    write_stdout(out.view_of())?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_fetch(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let prune = false
+    let tags = false
+    let pos: Vec<str> = []
+    for a in rest {
+        if a == "-p" || a == "--prune" {
+            prune = true
+        } else if a == "-t" || a == "--tags" {
+            tags = true
+        } else if a.starts_with("-") {
+            return .Fallback
+        } else {
+            pos.push(a.clone())
+        }
+    }
+    let remote = if pos.len() >= 1 { pos[0].clone() } else { "origin" }
+    let refspecs: Vec<str> = []
+    for k in 1..pos.len() {
+        refspecs.push(pos[k].clone())
+    }
+    let res = try bgit.fetch_push_cmd.run_fetch(r, bgit.fetch_push_cmd.FetchOpts { remote: remote.clone(), refspecs, prune, tags })
+    match res {
+        .Ok(out) => {
+            write_stderr_str(out)
+            .Done { code: 0u8 }
+        }
+        .Err(e) => {
+            // Private HTTPS repos may require git credential helpers -> fall back cleanly
+            if is_http_remote(r, remote) { return .Fallback }
+            fail e
+        }
+    }
+}
+
+priv fn dispatch_pull(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let rebase = false
+    let ff_only = false
+    let pos: Vec<str> = []
+    for a in rest {
+        if a == "-r" || a == "--rebase" {
+            rebase = true
+        } else if a == "--ff-only" {
+            ff_only = true
+        } else if a.starts_with("-") {
+            return .Fallback
+        } else {
+            pos.push(a.clone())
+        }
+    }
+    if pos.len() > 2 { return .Fallback }
+    let remote: Option<str> = if pos.len() >= 1 { .Some(pos[0].clone()) } else { .None }
+    let branch: Option<str> = if pos.len() == 2 { .Some(pos[1].clone()) } else { .None }
+    let rem_check = match remote { .Some(s) => s.clone(), .None => "origin" }
+    let res = try bgit.fetch_push_cmd.run_pull(r, bgit.fetch_push_cmd.PullOpts { remote, branch, rebase, ff_only })
+    match res {
+        .Ok(out) => {
+            write_stdout_str(out)?
+            .Done { code: 0u8 }
+        }
+        .Err(e) => {
+            if is_http_remote(r, rem_check) { return .Fallback }
+            fail e
+        }
+    }
+}
+
+priv fn dispatch_push(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let force = false
+    let set_upstream = false
+    let delete = false
+    let tags = false
+    let pos: Vec<str> = []
+    for a in rest {
+        if a == "-f" || a == "--force" {
+            force = true
+        } else if a == "-u" || a == "--set-upstream" {
+            set_upstream = true
+        } else if a == "-d" || a == "--delete" {
+            delete = true
+        } else if a == "--tags" {
+            tags = true
+        } else if a.starts_with("-") {
+            return .Fallback
+        } else {
+            pos.push(a.clone())
+        }
+    }
+    let remote: Option<str> = if pos.len() >= 1 { .Some(pos[0].clone()) } else { .None }
+    let refspecs: Vec<str> = []
+    for k in 1..pos.len() {
+        refspecs.push(pos[k].clone())
+    }
+    // HTTPS pushes usually require git credential helpers (Keychain / gh) -> delegate cleanly when not forced native
+    let rem_check = match remote { .Some(s) => s.clone(), .None => "origin" }
+    if is_http_remote(r, rem_check) {
+        return .Fallback
+    }
+    let out = bgit.fetch_push_cmd.run_push(r, bgit.fetch_push_cmd.PushOpts { remote, refspecs, force, set_upstream, delete, tags })?
+    write_stderr_str(out)
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_clone(start_dir: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let bare = false
+    let branch: Option<str> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    loop () {
+        if i >= rest.len { break }
+        let a = rest[i]
+        if a == "--bare" {
+            bare = true
+            i = i + 1
+        } else if a == "-b" || a == "--branch" {
+            if i + 1 >= rest.len { fail Error.Usage { msg: "$a requires a branch name" } }
+            branch = .Some(rest[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("--branch=") {
+            branch = .Some(a[9..a.len()].clone())
+            i = i + 1
+        } else if a.starts_with("-") {
+            return .Fallback
+        } else {
+            pos.push(a.clone())
+            i = i + 1
+        }
+        continue()
+    }
+    if pos.len() < 1 || pos.len() > 2 { return .Fallback }
+    let url = pos[0].clone()
+    let target_dir: Option<str> = if pos.len() == 2 { .Some(pos[1].clone()) } else { .None }
+    let res = try bgit.fetch_push_cmd.run_clone(start_dir, bgit.fetch_push_cmd.CloneOpts {
+        url: url.clone(),
+        target_dir,
+        bare,
+        branch,
+    })
+    match res {
+        .Ok(out) => {
+            write_stderr_str(out)
+            .Done { code: 0u8 }
+        }
+        .Err(e) => {
+            if url.starts_with("http://") || url.starts_with("https://") { return .Fallback }
+            fail e
+        }
+    }
+}
+
+priv fn split_alias_args(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_token = false
+    let quote: u8 = 0u8 // 0 = none, 39 = '\'', 34 = '"'
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if quote == 0u8 {
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+                if in_token {
+                    out.push(cur.to_str() ?? "")
+                    cur = std.bytes.Bytes.new()
+                    in_token = false
+                }
+            } else if c == 39u8 || c == 34u8 {
+                quote = c
+                in_token = true
+            } else if c == 92u8 && i + 1u64 < raw.len() {
+                i = i + 1u64
+                cur.push_byte(raw.byte(i))
+                in_token = true
+            } else {
+                cur.push_byte(c)
+                in_token = true
+            }
+        } else if quote == 39u8 {
+            if c == 39u8 {
+                quote = 0u8
+            } else {
+                cur.push_byte(c)
+            }
+        } else {
+            if c == 34u8 {
+                quote = 0u8
+            } else if c == 92u8 && i + 1u64 < raw.len() {
+                i = i + 1u64
+                cur.push_byte(raw.byte(i))
+            } else {
+                cur.push_byte(c)
+            }
+        }
+        i = i + 1u64
+    }
+    if in_token {
+        out.push(cur.to_str() ?? "")
+    }
+    move out
+}
+
+priv fn dispatch(args: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    dispatch_depth(args, 0u64)?
+}
+
+priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    // Parse leading global flags (-C <dir>, --no-pager/-P, -h/--help, -v/--version)
+    let start_dir = try { std.sys.Fs.resolve(".")? } catch { _ => "." }
+    let no_pager = false
+    let idx: u64 = 0
+    loop () {
+        if idx >= args.len { break }
+        let a = args[idx]
+        if a == "-C" {
+            if idx + 1 >= args.len { fail Error.Usage { msg: "-C requires a path" } }
+            let next_dir = args[idx + 1]
+            start_dir = if next_dir.starts_with("/") {
+                next_dir.clone()
+            } else {
+                std.path.normalize(std.path.join(start_dir, next_dir))
+            }
+            idx = idx + 2
+            continue()
+        }
+        if a == "--no-pager" || a == "-P" {
+            no_pager = true
+            idx = idx + 1
+            continue()
+        }
+        if a == "-h" || a == "--help" {
+            write_stdout_str(usage_text())?
+            return .Done { code: 0u8 }
+        }
+        if a == "-v" || a == "--version" {
+            // Git-parseable version string so tools (gh, brew, blood, editors) work when aliased as `git`
+            write_stdout_str("git version 2.49.0 (bgit 1.0.0)\n")?
+            return .Done { code: 0u8 }
+        }
+        if a.starts_with("-") {
+            // Global git flag we don't parse natively (-c, --git-dir, --no-pager, ...) -> real git
+            return .Fallback
+        }
+        break
+    }
+
+    if idx >= args.len {
+        write_stdout_str(usage_text())?
+        return .Done { code: 0u8 }
+    }
+
+    let cmd = args[idx]
+    let rest = args[(idx + 1)..args.len]
+
+    if cmd == "version" && rest.len == 0 {
+        write_stdout_str("git version 2.49.0 (bgit 1.0.0)\n")?
+        return .Done { code: 0u8 }
+    }
+    // Commands that run without an existing repository
+    if cmd == "init" {
+        return dispatch_init(start_dir, rest)?
+    }
+    if cmd == "clone" {
+        if !experimental_writes_enabled() { return .Fallback }
+        return dispatch_clone(start_dir, rest)?
+    }
+    if cmd == "ls-remote" {
+        return dispatch_ls_remote(start_dir, rest)?
+    }
+
+    // Check if command is one we handle natively BEFORE discovering repo
+    let is_experimental = cmd == "merge" || cmd == "cherry-pick" || cmd == "rebase"
+        || cmd == "fetch" || cmd == "pull" || cmd == "push"
+    if is_experimental && !experimental_writes_enabled() {
+        return .Fallback
+    }
+    let is_native = cmd == "status" || cmd == "diff" || cmd == "log" || cmd == "show"
+        || cmd == "rev-parse" || cmd == "cat-file" || cmd == "branch" || cmd == "tag"
+        || cmd == "add" || cmd == "rm" || cmd == "commit"
+        || cmd == "switch" || cmd == "checkout" || cmd == "reset" || cmd == "restore"
+        || cmd == "stash" || cmd == "remote" || is_experimental
+    if !is_native {
+        // Expand simple non-shell `[alias]` entries from `~/.gitconfig` / `.git/config` natively!
+        if depth < 4u64 {
+            let cfg = try {
+                let rr = bgit.repo.Repo.discover(start_dir)?
+                bgit.config.GitConfig.load(rr.git_dir, rr.common_dir)
+            } catch {
+                _ => bgit.config.GitConfig.load("", "")
+            }
+            if cfg.get("alias.$cmd") is .Some(val) {
+                let trimmed = val.trim()
+                if !trimmed.is_empty() && !trimmed.starts_with("!") {
+                    let expanded: Vec<str> = []
+                    for k in 0..idx { expanded.push(args[k].clone()) }
+                    for tok in split_alias_args(trimmed) { expanded.push(tok.clone()) }
+                    for a in rest { expanded.push(a.clone()) }
+                    return dispatch_depth(expanded.view_of(), depth + 1u64)?
+                }
+            }
+        }
+        return .Fallback
+    }
+
+    let r = bgit.repo.Repo.discover(start_dir)?
+
+    // Safety guard: delegate SHA-256 / reftable repos to system git
+    if repo_has_unsupported_extensions(r) {
+        return .Fallback
+    }
+    // Safety guard: delegate worktree/index write commands on LFS / filtered repos to system git
+    let mutates_worktree_or_index = cmd == "add" || cmd == "rm" || cmd == "commit"
+        || cmd == "switch" || cmd == "checkout" || cmd == "reset" || cmd == "restore"
+        || cmd == "stash" || cmd == "merge" || cmd == "cherry-pick" || cmd == "rebase"
+    if mutates_worktree_or_index && repo_has_attr_filters(r) {
+        return .Fallback
+    }
+
+    if cmd == "add" {
+        return dispatch_add(r, start_dir, rest)?
+    }
+
+    if cmd == "rm" {
+        return dispatch_rm(r, start_dir, rest)?
+    }
+
+    if cmd == "commit" {
+        return dispatch_commit(r, rest)?
+    }
+
+    if cmd == "branch" {
+        return dispatch_branch(r, rest)?
+    }
+
+    if cmd == "tag" {
+        return dispatch_tag(r, rest)?
+    }
+
+    if cmd == "reset" {
+        return dispatch_reset(r, start_dir, rest)?
+    }
+
+    if cmd == "restore" {
+        return dispatch_restore(r, start_dir, rest)?
+    }
+
+    if cmd == "switch" {
+        return dispatch_switch(r, rest)?
+    }
+
+    if cmd == "checkout" {
+        return dispatch_checkout(r, start_dir, rest)?
+    }
+
+    if cmd == "merge" {
+        return dispatch_merge(r, rest)?
+    }
+
+    if cmd == "cherry-pick" {
+        return dispatch_cherry_pick(r, rest)?
+    }
+
+    if cmd == "rebase" {
+        return dispatch_rebase(r, rest)?
+    }
+
+    if cmd == "stash" {
+        return dispatch_stash(r, rest)?
+    }
+
+    if cmd == "remote" {
+        return dispatch_remote(r, rest)?
+    }
+
+    if cmd == "fetch" {
+        return dispatch_fetch(r, rest)?
+    }
+
+    if cmd == "pull" {
+        return dispatch_pull(r, rest)?
+    }
+
+    if cmd == "push" {
+        return dispatch_push(r, rest)?
+    }
+
+    if cmd == "status" {
+        let short = false
+        let porcelain = false
+        let porcelain_v2 = false
+        let show_branch = false
+        for a in rest {
+            if a == "-s" || a == "--short" {
+                short = true
+            } else if a == "--porcelain" || a == "--porcelain=v1" {
+                short = true
+                porcelain = true
+            } else if a == "--porcelain=v2" {
+                porcelain = true
+                porcelain_v2 = true
+            } else if a == "-b" || a == "--branch" {
+                show_branch = true
+            } else if a == "-sb" || a == "-bs" {
+                short = true
+                show_branch = true
+            } else if a == "-h" || a == "--help" {
+                write_stdout_str("Usage: bgit status [-s|--short|--porcelain] [-b|--branch]\n")?
+                return .Done { code: 0u8 }
+            } else {
+                return .Fallback
+            }
+        }
+        if porcelain_v2 {
+            let text = bgit.status.run_porcelain_v2(r, show_branch)?
+            write_stdout_str(text)?
+            return .Done { code: 0u8 }
+        }
+        // In subdirectories, non-porcelain `git status` prints cwd-relative paths; delegate cleanly
+        let cwd_resolved = try { std.sys.Fs.resolve(start_dir)? } catch { _ => start_dir.clone() }
+        if !porcelain && cwd_resolved != r.root {
+            return .Fallback
+        }
+        let text = bgit.status.run_with_opts(r, short, show_branch)?
+        write_stdout_str(text)?
+        return .Done { code: 0u8 }
+    }
+
+    if cmd == "diff" {
+        let cached = false
+        let mode: bgit.diff_cmd.DiffMode = .Patch
+        let color = auto_color()
+        let rev_a: Option<str> = .None
+        let rev_b: Option<str> = .None
+        let paths: Vec<str> = []
+        let after_dashdash = false
+        for a in rest {
+            if !after_dashdash && a == "--" {
+                after_dashdash = true
+                continue
+            }
+            if after_dashdash {
+                let norm = bgit.worktree_ops.normalize_pathspec(r.root, start_dir, a)?
+                paths.push(move norm)
+                continue
+            }
+            if a == "--cached" || a == "--staged" {
+                cached = true
+            } else if a == "--stat" {
+                mode = .Stat
+            } else if a == "--name-only" {
+                mode = .NameOnly
+            } else if a == "--name-status" {
+                mode = .NameStatus
+            } else if a == "--color" || a == "--color=always" {
+                color = true
+            } else if a == "--no-color" || a == "--color=never" {
+                color = false
+            } else if a == "--color=auto" {
+                color = auto_color()
+            } else if a.starts_with("-") {
+                return .Fallback
+            } else if rev_a is .None {
+                rev_a = .Some(a.clone())
+            } else if rev_b is .None {
+                rev_b = .Some(a.clone())
+            } else {
+                return .Fallback
+            }
+        }
+        // Handle `git diff <file>` or `git diff --cached <rev-or-file>` safely:
+        // if a positional arg isn't a valid rev (and not `A..B`), treat as pathspec or fallback!
+        if cached && (rev_a is .Some(_) || rev_b is .Some(_)) {
+            return .Fallback
+        }
+        if rev_a is .Some(ra) && !ra.contains("..") {
+            let store = r.object_store()
+            let a_is_rev = try { let _ = r.resolve_rev(mut store, ra)?; true } catch { _ => false }
+            let b_ok = match rev_b {
+                .Some(rb) => try { let _ = r.resolve_rev(mut store, rb)?; true } catch { _ => false }
+                .None => true
+            }
+            store.close()
+            if !a_is_rev {
+                if rev_b is .None && paths.len() == 0 {
+                    let norm = bgit.worktree_ops.normalize_pathspec(r.root, start_dir, ra)?
+                    paths.push(move norm)
+                    rev_a = .None
+                } else {
+                    return .Fallback
+                }
+            } else if !b_ok {
+                return .Fallback
+            }
+        }
+        let out = bgit.diff_cmd.run(r, bgit.diff_cmd.DiffOpts { cached, mode, rev_a, rev_b, paths, color })?
+        write_paged_stdout(out.view_of(), no_pager)?
+        return .Done { code: 0u8 }
+    }
+
+    if cmd == "log" {
+        let rev = "HEAD"
+        let limit: Option<u64> = .None
+        let oneline = false
+        let stat = false
+        let no_merges = false
+        let graph = false
+        let color = auto_color()
+        let decorate = stdout_is_tty()
+        let seen_rev = false
+        let i: u64 = 0
+        loop () {
+            if i >= rest.len { break }
+            let a = rest[i]
+            if a == "--oneline" {
+                oneline = true
+                i = i + 1
+            } else if a == "--stat" {
+                stat = true
+                i = i + 1
+            } else if a == "--no-merges" {
+                no_merges = true
+                i = i + 1
+            } else if a == "--graph" {
+                graph = true
+                i = i + 1
+            } else if a == "--decorate" || a == "--decorate=short" {
+                decorate = true
+                i = i + 1
+            } else if a == "--no-decorate" || a == "--decorate=no" {
+                decorate = false
+                i = i + 1
+            } else if a == "--color" || a == "--color=always" {
+                color = true
+                i = i + 1
+            } else if a == "--no-color" || a == "--color=never" {
+                color = false
+                i = i + 1
+            } else if a == "--color=auto" {
+                color = auto_color()
+                i = i + 1
+            } else if a == "-n" {
+                if i + 1 >= rest.len { fail Error.Usage { msg: "-n requires a number" } }
+                let n = std.num.parse_u64(rest[i + 1]) ?? 10
+                limit = .Some(n)
+                i = i + 2
+            } else if a.starts_with("-n") {
+                let n = std.num.parse_u64(a[2..a.len()].clone()) ?? 10
+                limit = .Some(n)
+                i = i + 1
+            } else if a.starts_with("-") && a.len() >= 2 && a.byte(1) >= 48u8 && a.byte(1) <= 57u8 {
+                let n = std.num.parse_u64(a[1..a.len()].clone()) ?? 10
+                limit = .Some(n)
+                i = i + 1
+            } else if a == "--" || a.starts_with("-") || a.contains("...") {
+                return .Fallback
+            } else if !seen_rev {
+                rev = a.clone()
+                seen_rev = true
+                i = i + 1
+            } else {
+                return .Fallback
+            }
+            continue()
+        }
+        // If `git log <file>` was passed without `--`, fall back cleanly to real git!
+        if seen_rev && !rev.contains("..") {
+            let store = r.object_store()
+            let is_rev = try { let _ = r.resolve_rev(mut store, rev)?; true } catch { _ => false }
+            store.close()
+            if !is_rev {
+                return .Fallback
+            }
+        }
+        // `--graph` native fast path targets `--oneline` without `--stat`
+        if graph && (!oneline || stat) {
+            return .Fallback
+        }
+        let out = bgit.log.run(r, bgit.log.LogOpts { rev, limit, oneline, stat, no_merges, color, decorate, graph })?
+        write_paged_stdout(out.view_of(), no_pager)?
+        return .Done { code: 0u8 }
+    }
+
+    if cmd == "show" {
+        let spec = "HEAD"
+        let stat = false
+        let no_patch = false
+        let color = auto_color()
+        let decorate = stdout_is_tty()
+        let seen_spec = false
+        for a in rest {
+            if a == "--stat" {
+                stat = true
+            } else if a == "--no-patch" || a == "-s" {
+                no_patch = true
+            } else if a == "--color" || a == "--color=always" {
+                color = true
+            } else if a == "--no-color" || a == "--color=never" {
+                color = false
+            } else if a == "--color=auto" {
+                color = auto_color()
+            } else if a == "--decorate" || a == "--decorate=short" {
+                decorate = true
+            } else if a == "--no-decorate" {
+                decorate = false
+            } else if a.starts_with("-") || seen_spec {
+                return .Fallback
+            } else {
+                spec = a.clone()
+                seen_spec = true
+            }
+        }
+        let out = bgit.show.run(r, bgit.show.ShowOpts { spec, stat, no_patch, color, decorate })?
+        write_paged_stdout(out.view_of(), no_pager)?
+        return .Done { code: 0u8 }
+    }
+
+    if cmd == "rev-parse" {
+        // Pre-validate all flags so we cleanly fallback before producing partial output
+        for a in rest {
+            if a.starts_with("-") && a != "--short" && a != "--abbrev-ref"
+                && a != "--show-toplevel" && a != "--git-dir" && a != "--git-common-dir"
+                && a != "--is-inside-work-tree" && a != "--verify" && a != "-q" && a != "--quiet"
+            {
+                return .Fallback
+            }
+        }
+        let short = false
+        let abbrev_ref = false
+        let quiet = false
+        let store = r.object_store()
+        defer store.close()
+        let out = std.bytes.Bytes.new()
+        for a in rest {
+            if a == "--short" {
+                short = true
+            } else if a == "--abbrev-ref" {
+                abbrev_ref = true
+            } else if a == "--verify" {
+                // handled naturally by resolve_rev failing on missing rev
+            } else if a == "-q" || a == "--quiet" {
+                quiet = true
+            } else if a == "--is-inside-work-tree" {
+                let is_wt = r.root != r.git_dir
+                out.push_str(if is_wt { "true\n" } else { "false\n" })
+            } else if a == "--show-toplevel" {
+                out.push_str("${r.root}\n")
+            } else if a == "--git-dir" {
+                let cwd_res = try { std.sys.Fs.resolve(start_dir)? } catch { _ => start_dir.clone() }
+                if r.git_dir == cwd_res {
+                    out.push_str(".\n")
+                } else if r.git_dir == std.path.join(cwd_res, ".git") {
+                    out.push_str(".git\n")
+                } else {
+                    out.push_str("${r.git_dir}\n")
+                }
+            } else if a == "--git-common-dir" {
+                let cwd_res = try { std.sys.Fs.resolve(start_dir)? } catch { _ => start_dir.clone() }
+                if r.common_dir == cwd_res {
+                    out.push_str(".\n")
+                } else if r.common_dir == std.path.join(cwd_res, ".git") {
+                    out.push_str(".git\n")
+                } else {
+                    out.push_str("${r.common_dir}\n")
+                }
+            } else if a == "@{u}" || a == "@{upstream}" {
+                let .Some(b) = r.current_branch()? else {
+                    if quiet { return .Done { code: 1u8 } }
+                    fail Error.BadRev { spec: a.clone() }
+                }
+                let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+                match (cfg.get("branch.$b.remote"), cfg.get("branch.$b.merge")) {
+                    (.Some(rem), .Some(mref)) => {
+                        let short_m = if mref.starts_with("refs/heads/") { mref[11..mref.len()].clone() } else { mref }
+                        let up_ref = "refs/remotes/$rem/$short_m"
+                        if abbrev_ref {
+                            out.push_str("$rem/$short_m\n")
+                        } else {
+                            let .Some(oid) = r.resolve_ref(up_ref)? else {
+                                if quiet { return .Done { code: 1u8 } }
+                                fail Error.BadRev { spec: a.clone() }
+                            }
+                            out.push_str(if short { "${oid.short(7)}\n" } else { "${oid.to_hex()}\n" })
+                        }
+                    }
+                    _ => {
+                        if quiet { return .Done { code: 1u8 } }
+                        fail Error.BadRev { spec: a.clone() }
+                    }
+                }
+            } else if abbrev_ref && (a == "HEAD" || a == "@") {
+                match r.current_branch()? {
+                    .Some(b) => out.push_str("$b\n")
+                    .None => out.push_str("HEAD\n")
+                }
+            } else {
+                let oid_res = try r.resolve_rev(mut store, a)
+                match oid_res {
+                    .Ok(oid) => {
+                        if short {
+                            out.push_str("${oid.short(7)}\n")
+                        } else {
+                            out.push_str("${oid.to_hex()}\n")
+                        }
+                    }
+                    .Err(e) => {
+                        if quiet { return .Done { code: 1u8 } }
+                        fail e
+                    }
+                }
+            }
+        }
+        write_stdout(out.view_of())?
+        return .Done { code: 0u8 }
+    }
+
+    if cmd == "cat-file" {
+        if rest.len != 2 || (rest[0] != "-t" && rest[0] != "-s" && rest[0] != "-p") {
+            return .Fallback
+        }
+        let out = bgit.show.cat_file(r, rest[0], rest[1])?
+        write_stdout(out.view_of())?
+        return .Done { code: 0u8 }
+    }
+
+    .Fallback
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let res = try {
+            dispatch(args.view_of())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln(e.display())
+                let real_git = find_real_git()
+                std.sys.Stdio.eprintln("hint: handled by bgit; for system git use: $real_git")
+                match e {
+                    .HookFailed { hook: _, code } => return code
+                    _ => return 1u8
+                }
+            }
+        }
+        match res {
+            .Done { code } => code
+            .Fallback => fallback_to_git(args.view_of())
+        }
+    }
+}

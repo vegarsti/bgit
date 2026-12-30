@@ -1,0 +1,546 @@
+namespace bgit.config
+
+pub struct GitConfig {
+    pub entries: Map<str, str>
+}
+
+pub fn GitConfig.new() -> GitConfig {
+    GitConfig { entries: Map.new<str, str>() }
+}
+
+priv struct ParsedSection {
+    pub section: str
+    pub subsection: Option<str>
+    pub rest: str
+}
+
+priv fn line_has_continuation(line: str, start_in_quotes: bool) -> (bool, bool) {
+    let in_quotes = start_in_quotes
+    let escaped = false
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+        } else if in_quotes {
+            if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_quotes = false
+            }
+        } else {
+            if b == 35u8 || b == 59u8 {
+                return (false, false)
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_quotes = true
+            }
+        }
+        i = i + 1
+    }
+    (escaped, in_quotes)
+}
+
+priv fn join_continued_lines(text: str) -> Vec<str> {
+    let raw_lines = text.lines()
+    let out: Vec<str> = []
+    let acc = std.bytes.Bytes.new()
+    let continuing = false
+    let in_quotes = false
+    for line in raw_lines {
+        let (cont, next_quotes) = line_has_continuation(line, in_quotes)
+        if cont {
+            let prefix = line[0..(line.len() - 1)].clone()
+            acc.push_str(prefix)
+            continuing = true
+            in_quotes = next_quotes
+        } else if continuing {
+            acc.push_str(line)
+            out.push(acc.to_str() ?? "")
+            acc.clear()
+            continuing = false
+            in_quotes = false
+        } else {
+            out.push(line.clone())
+        }
+    }
+    if continuing {
+        out.push(acc.to_str() ?? "")
+    }
+    move out
+}
+
+priv fn parse_section_header(line: str) -> Option<ParsedSection> {
+    let n = line.len()
+    if n < 2 || line.byte(0) != 91u8 { return .None }
+    let pos: u64 = 1
+    while pos < n && (line.byte(pos) == 32u8 || line.byte(pos) == 9u8) {
+        pos = pos + 1
+    }
+    let sec_start = pos
+    while pos < n {
+        let b = line.byte(pos)
+        if b == 93u8 || b == 34u8 || b == 32u8 || b == 9u8 { break }
+        pos = pos + 1
+    }
+    if pos == sec_start { return .None }
+    let raw_sec = line[sec_start..pos].clone()
+    while pos < n && (line.byte(pos) == 32u8 || line.byte(pos) == 9u8) {
+        pos = pos + 1
+    }
+
+    let section = ""
+    let subsection: Option<str> = .None
+    if pos < n && line.byte(pos) == 34u8 {
+        section = std.text.ascii_lower_str(raw_sec)
+        let sub_buf = std.bytes.Bytes.new()
+        pos = pos + 1
+        let closed = false
+        while pos < n {
+            let b = line.byte(pos)
+            if b == 92u8 && pos + 1 < n {
+                sub_buf.push_byte(line.byte(pos + 1))
+                pos = pos + 2
+            } else if b == 34u8 {
+                pos = pos + 1
+                closed = true
+                break
+            } else {
+                sub_buf.push_byte(b)
+                pos = pos + 1
+            }
+        }
+        if !closed { return .None }
+        subsection = .Some(sub_buf.to_str() ?? "")
+        while pos < n && (line.byte(pos) == 32u8 || line.byte(pos) == 9u8) {
+            pos = pos + 1
+        }
+    } else {
+        let dot_opt: Option<u64> = try { .Some(std.text.find(raw_sec, ".")?) } catch { _ => .None }
+        if dot_opt is .Some(dot) {
+            section = std.text.ascii_lower_str(raw_sec[0..dot].clone())
+            subsection = .Some(std.text.ascii_lower_str(raw_sec[(dot + 1)..raw_sec.len()].clone()))
+        } else {
+            section = std.text.ascii_lower_str(raw_sec)
+        }
+    }
+
+    if pos >= n || line.byte(pos) != 93u8 { return .None }
+    let rest = if pos + 1 < n { line[(pos + 1)..n].trim() } else { "" }
+    .Some(ParsedSection { section, subsection, rest })
+}
+
+priv fn parse_config_value(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_quotes = false
+    let started = false
+    let trimmed_len: u64 = 0
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if in_quotes {
+            if b == 34u8 {
+                in_quotes = false
+                trimmed_len = out.len()
+                i = i + 1
+            } else if b == 92u8 && i + 1 < n {
+                let next = raw.byte(i + 1)
+                if next == 110u8 {
+                    out.push_byte(10u8)
+                } else if next == 116u8 {
+                    out.push_byte(9u8)
+                } else if next == 98u8 {
+                    out.push_byte(8u8)
+                } else {
+                    out.push_byte(next)
+                }
+                trimmed_len = out.len()
+                i = i + 2
+            } else {
+                out.push_byte(b)
+                trimmed_len = out.len()
+                i = i + 1
+            }
+        } else {
+            if b == 35u8 || b == 59u8 {
+                break
+            } else if b == 34u8 {
+                in_quotes = true
+                started = true
+                trimmed_len = out.len()
+                i = i + 1
+            } else if b == 32u8 || b == 9u8 {
+                if started {
+                    out.push_byte(b)
+                }
+                i = i + 1
+            } else if b == 92u8 && i + 1 < n {
+                started = true
+                let next = raw.byte(i + 1)
+                if next == 110u8 {
+                    out.push_byte(10u8)
+                } else if next == 116u8 {
+                    out.push_byte(9u8)
+                } else if next == 98u8 {
+                    out.push_byte(8u8)
+                } else {
+                    out.push_byte(next)
+                }
+                trimmed_len = out.len()
+                i = i + 2
+            } else {
+                started = true
+                out.push_byte(b)
+                trimmed_len = out.len()
+                i = i + 1
+            }
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()[0..trimmed_len]) ?? ""
+}
+
+priv fn parse_entry_into(
+    mut cfg: GitConfig,
+    section: str,
+    subsection: Option<str>,
+    line: str,
+) {
+    let t = line.trim()
+    if t.is_empty() || section.is_empty() { return }
+    let b0 = t.byte(0)
+    if b0 == 35u8 || b0 == 59u8 { return }
+
+    let n = t.len()
+    let eq_pos: Option<u64> = .None
+    let end_pos: u64 = n
+    let i: u64 = 0
+    while i < n {
+        let b = t.byte(i)
+        if b == 61u8 {
+            eq_pos = .Some(i)
+            break
+        }
+        if b == 35u8 || b == 59u8 {
+            end_pos = i
+            break
+        }
+        i = i + 1
+    }
+
+    let raw_key = match eq_pos {
+        .Some(eq) => t[0..eq].trim()
+        .None => t[0..end_pos].trim()
+    }
+    if raw_key.is_empty() { return }
+    let key = std.text.ascii_lower_str(raw_key)
+    let val = match eq_pos {
+        .Some(eq) => parse_config_value(t[(eq + 1)..n].clone())
+        .None => "true"
+    }
+    let full_key = match subsection {
+        .Some(sub) => "${section}.${sub}.${key}"
+        .None => "${section}.${key}"
+    }
+    cfg.entries.insert(move full_key, move val)
+}
+
+pub fn GitConfig.parse_into(mut cfg: GitConfig, text: str) {
+    let cur_section = ""
+    let cur_subsection: Option<str> = .None
+    let lines = join_continued_lines(text)
+    for raw_line in lines {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() { continue }
+        let b0 = trimmed.byte(0)
+        if b0 == 35u8 || b0 == 59u8 { continue }
+        if b0 == 91u8 {
+            match parse_section_header(trimmed) {
+                .Some(parsed) => {
+                    let ParsedSection { section, subsection, rest } = move parsed
+                    cur_section = section
+                    cur_subsection = subsection
+                    if !rest.is_empty() {
+                        parse_entry_into(mut cfg, cur_section, cur_subsection, rest)
+                    }
+                }
+                .None => {}
+            }
+            continue
+        }
+        parse_entry_into(mut cfg, cur_section, cur_subsection, trimmed)
+    }
+}
+
+priv fn load_file_into(mut cfg: GitConfig, path: str) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return }
+    cfg.parse_into(text)
+}
+
+pub fn GitConfig.load(git_dir: str, common_dir: str) -> GitConfig needs { std.sys.Fs, std.sys.Env } {
+    let cfg = GitConfig.new()
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        load_file_into(mut cfg, std.path.join(home, ".gitconfig"))
+    }
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !xdg.is_empty() {
+        load_file_into(mut cfg, std.path.join(xdg, "git/config"))
+    } else if !home.is_empty() {
+        load_file_into(mut cfg, std.path.join(home, ".config/git/config"))
+    }
+    load_file_into(mut cfg, std.path.join(common_dir, "config"))
+    if git_dir != common_dir {
+        load_file_into(mut cfg, std.path.join(git_dir, "config.worktree"))
+    }
+    move cfg
+}
+
+priv fn normalize_key(key: str) -> str {
+    let first_opt: Option<u64> = try { .Some(std.text.find(key, ".")?) } catch { _ => .None }
+    let .Some(first_dot) = first_opt else {
+        return std.text.ascii_lower_str(key)
+    }
+    let last_dot = std.text.rfind(key, ".") ?? first_dot
+    let sec = std.text.ascii_lower_str(key[0..first_dot].clone())
+    let var = std.text.ascii_lower_str(key[(last_dot + 1)..key.len()].clone())
+    if first_dot == last_dot {
+        "${sec}.${var}"
+    } else {
+        let sub = key[(first_dot + 1)..last_dot].clone()
+        "${sec}.${sub}.${var}"
+    }
+}
+
+pub fn GitConfig.get(cfg: GitConfig, key: str) -> Option<str> {
+    cfg.entries.lookup(normalize_key(key))
+}
+
+pub fn GitConfig.get_bool(cfg: GitConfig, key: str) -> Option<bool> {
+    let .Some(val) = cfg.get(key) else { return .None }
+    let low = std.text.ascii_lower_str(val.trim())
+    if low == "true" || low == "yes" || low == "on" || low == "1" {
+        return .Some(true)
+    }
+    if low == "false" || low == "no" || low == "off" || low == "0" {
+        return .Some(false)
+    }
+    .None
+}
+
+pub fn format_tz_offset(secs: i64) -> str {
+    let sign: u8 = if secs < 0 { 45u8 } else { 43u8 }
+    let abs_secs: u64 = if secs < 0 { (-secs).to_u64() } else { secs.to_u64() }
+    let total_mins = abs_secs / 60u64
+    let hours = total_mins / 60u64
+    let mins = total_mins % 60u64
+    let out = std.bytes.Bytes.with_capacity(5)
+    out.push_byte(sign)
+    out.push_byte(48u8 + ((hours / 10u64) % 10u64).to_u8())
+    out.push_byte(48u8 + (hours % 10u64).to_u8())
+    out.push_byte(48u8 + ((mins / 10u64) % 10u64).to_u8())
+    out.push_byte(48u8 + (mins % 10u64).to_u8())
+    out.to_str() ?? "+0000"
+}
+
+priv fn is_valid_tz(s: str) -> bool {
+    if s.len() != 5 { return false }
+    let sign = s.byte(0)
+    if sign != 43u8 && sign != 45u8 { return false }
+    for i in 1..5u64 {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn parse_git_date(raw: str) -> Option<(i64, str)> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let body = if t.starts_with("@") { t[1..t.len()].trim() } else { t }
+    let parts = std.text.split_whitespace(body)
+    if parts.len() != 2 { return .None }
+    let ts_opt: Option<i64> = try { .Some(std.num.parse_i64(parts[0])?) } catch { _ => .None }
+    let .Some(ts) = ts_opt else { return .None }
+    let tz = parts[1].clone()
+    if !is_valid_tz(tz) { return .None }
+    .Some((ts, tz))
+}
+
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+pub fn resolve_identity(
+    cfg: GitConfig,
+    is_committer: bool,
+) -> bgit.object.Identity needs { std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let name_var = if is_committer { "GIT_COMMITTER_NAME" } else { "GIT_AUTHOR_NAME" }
+    let email_var = if is_committer { "GIT_COMMITTER_EMAIL" } else { "GIT_AUTHOR_EMAIL" }
+    let date_var = if is_committer { "GIT_COMMITTER_DATE" } else { "GIT_AUTHOR_DATE" }
+
+    let name = match env_non_empty(name_var) {
+        .Some(v) => v
+        .None => (cfg.get("user.name") ?? "").trim()
+    }
+    let email = match env_non_empty(email_var) {
+        .Some(v) => v
+        .None => (cfg.get("user.email") ?? "").trim()
+    }
+    if name.is_empty() || email.is_empty() {
+        fail bgit.Error.Config {
+            msg: "Author/Committer identity unknown: please set user.name and user.email",
+        }
+    }
+
+    let date_opt: Option<(i64, str)> = match env_non_empty(date_var) {
+        .Some(raw_date) => parse_git_date(raw_date)
+        .None => .None
+    }
+    let (timestamp, tz): (i64, str) = match move date_opt {
+        .Some((ts, tz_str)) => (ts, tz_str)
+        .None => {
+            let now = std.sys.Clock.wall()
+            let ts: i64 = now.ns / 1000000000i64
+            let off: i64 = try { std.sys.Clock.zone_offset(now)? } catch { _ => 0i64 }
+            (ts, format_tz_offset(off))
+        }
+    }
+
+    bgit.object.Identity { name, email, timestamp, tz }
+}
+
+test "parse git config sections, subsections, quotes, comments, and last-wins" {
+    let text = "# top comment\n; another comment\n[USER]\n\tName = Ada Lovelace # inline comment\n\tEMAIL = \"ada@example.org\" ; trailing\n\tspaced = \"  keep spaces  \"   # comment\n\tescaped = \"a\\\"b\\\\c\\nd\\te\"\n\thashval = \"not # a ; comment\"\n\tcont = hello \\\nworld\n[Branch \"MyFeature\"]\n\tRemote = origin\n\tMerge = refs/heads/MyFeature\n[URL \"https://GitHub.com/a\\\"b\\\\c\"]\n\tInsteadOf = gh:\n[core]\n\tbare\n[user]\n\tname = Grace Hopper\n"
+    let cfg = GitConfig.new()
+    cfg.parse_into(text)
+
+    assert (cfg.get("user.name") ?? "") == "Grace Hopper"
+    assert (cfg.get("USER.EMAIL") ?? "") == "ada@example.org"
+    assert (cfg.get("user.spaced") ?? "") == "  keep spaces  "
+    assert (cfg.get("user.escaped") ?? "") == "a\"b\\c\nd\te"
+    assert (cfg.get("user.hashval") ?? "") == "not # a ; comment"
+    assert (cfg.get("user.cont") ?? "") == "hello world"
+
+    assert (cfg.get("branch.MyFeature.remote") ?? "") == "origin"
+    assert (cfg.get("BRANCH.MyFeature.MERGE") ?? "") == "refs/heads/MyFeature"
+    assert cfg.get("branch.myfeature.remote").is_none()
+
+    assert (cfg.get("url.https://GitHub.com/a\"b\\c.insteadof") ?? "") == "gh:"
+    assert (cfg.get("core.bare") ?? "") == "true"
+}
+
+test "config get_bool parsing" {
+    let cfg = GitConfig.new()
+    cfg.parse_into("[flags]\n\ta = true\n\tb = YES\n\tc = On\n\td = 1\n\te = false\n\tf = NO\n\tg = off\n\th = 0\n\ti = maybe\n\tj\n")
+
+    assert (cfg.get_bool("flags.a") ?? false) == true
+    assert (cfg.get_bool("flags.b") ?? false) == true
+    assert (cfg.get_bool("flags.c") ?? false) == true
+    assert (cfg.get_bool("flags.d") ?? false) == true
+    assert (cfg.get_bool("flags.j") ?? false) == true
+
+    assert (cfg.get_bool("flags.e") ?? true) == false
+    assert (cfg.get_bool("flags.f") ?? true) == false
+    assert (cfg.get_bool("flags.g") ?? true) == false
+    assert (cfg.get_bool("flags.h") ?? true) == false
+
+    assert cfg.get_bool("flags.i").is_none()
+    assert cfg.get_bool("flags.missing").is_none()
+}
+
+test "format tz offset" {
+    assert format_tz_offset(0) == "+0000"
+    assert format_tz_offset(3600) == "+0100"
+    assert format_tz_offset(-18000) == "-0500"
+    assert format_tz_offset(19800) == "+0530"
+    assert format_tz_offset(-12600) == "-0330"
+}
+
+test "config load precedence with MemFs and Env.Test" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/home/ada/xdg")
+
+        std.sys.Fs.make_dir_all("/home/ada/xdg/git")?
+        std.sys.Fs.make_dir_all("/repo/.git/worktrees/wt")?
+
+        std.sys.write_text("/home/ada/.gitconfig", "[user]\n\tname = FromHome\n\temail = home@ex.org\n[test]\n\tk1 = home\n\tk2 = home\n\tk3 = home\n")?
+        std.sys.write_text("/home/ada/xdg/git/config", "[test]\n\tk1 = xdg\n\tk2 = xdg\n")?
+        std.sys.write_text("/repo/.git/config", "[test]\n\tk1 = common\n[user]\n\tname = FromCommon\n")?
+        std.sys.write_text("/repo/.git/worktrees/wt/config.worktree", "[test]\n\tk1 = worktree\n")?
+
+        let cfg = GitConfig.load("/repo/.git/worktrees/wt", "/repo/.git")
+        assert (cfg.get("user.name") ?? "") == "FromCommon"
+        assert (cfg.get("user.email") ?? "") == "home@ex.org"
+        assert (cfg.get("test.k1") ?? "") == "worktree"
+        assert (cfg.get("test.k2") ?? "") == "xdg"
+        assert (cfg.get("test.k3") ?? "") == "home"
+
+        // Fallback to $HOME/.config/git/config when XDG_CONFIG_HOME is unset
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Fs.make_dir_all("/home/ada/.config/git")?
+        std.sys.write_text("/home/ada/.config/git/config", "[test]\n\tk2 = default_xdg\n")?
+        let cfg2 = GitConfig.load("/repo/.git", "/repo/.git")
+        assert (cfg2.get("test.k1") ?? "") == "common"
+        assert (cfg2.get("test.k2") ?? "") == "default_xdg"
+        assert (cfg2.get("test.k3") ?? "") == "home"
+    }
+}
+
+test "resolve_identity with Env.Test and Clock.Fixed" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let empty = GitConfig.new()
+        let failed_empty = try {
+            let _ = resolve_identity(empty, false)?
+            false
+        } catch {
+            bgit.Error.Config { .. } => true
+            _ => false
+        }
+        assert failed_empty
+
+        let cfg = GitConfig.new()
+        cfg.parse_into("[user]\n\tname = Ada\n\temail = ada@ex.org\n")
+        let id_cfg = resolve_identity(cfg, false)?
+        assert id_cfg.name == "Ada"
+        assert id_cfg.email == "ada@ex.org"
+        assert id_cfg.timestamp == 0
+        assert id_cfg.tz == "+0000"
+
+        std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Author Override")
+        std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "author@ex.org")
+        std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000000 +0100")
+        let author = resolve_identity(cfg, false)?
+        assert author.name == "Author Override"
+        assert author.email == "author@ex.org"
+        assert author.timestamp == 1700000000
+        assert author.tz == "+0100"
+
+        // Committer unaffected by author env vars
+        let committer_fallback = resolve_identity(cfg, true)?
+        assert committer_fallback.name == "Ada"
+        assert committer_fallback.email == "ada@ex.org"
+        assert committer_fallback.timestamp == 0
+        assert committer_fallback.tz == "+0000"
+
+        std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Committer Override")
+        std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "committer@ex.org")
+        std.sys.Env.Test.set("GIT_COMMITTER_DATE", "@1700000500 -0500")
+        let committer = resolve_identity(cfg, true)?
+        assert committer.name == "Committer Override"
+        assert committer.email == "committer@ex.org"
+        assert committer.timestamp == 1700000500
+        assert committer.tz == "-0500"
+    }
+}

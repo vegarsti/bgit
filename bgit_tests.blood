@@ -1,0 +1,83 @@
+namespace bgit.tests
+
+priv fn write_loose_obj(objects_dir: str, kind: str, body: [u8]) -> bgit.oid.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let oid = bgit.oid.hash_object(kind, body)
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(kind)
+    raw.push_byte(32u8)
+    raw.push_u64(body.len)
+    raw.push_byte(0u8)
+    raw.push_bytes(body)
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+    let hex = oid.to_hex()
+    let dir = std.path.join(objects_dir, hex[0..2].clone())
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(std.path.join(dir, hex[2..40].clone()), compressed)?
+    oid
+}
+
+priv fn build_tree_bytes(mode: str, name: str, oid: bgit.oid.Oid) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(mode)
+    out.push_byte(32u8)
+    out.push_str(name)
+    out.push_byte(0u8)
+    out.push_bytes(oid.bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "in-memory git repo via MemFs: discover, rev-parse, log, show, diff" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let root = "/repo"
+        let git_dir = "/repo/.git"
+        let objs = "/repo/.git/objects"
+        std.sys.Fs.make_dir_all("/repo/.git/refs/heads")?
+        std.sys.Fs.make_dir_all(objs)?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+
+        // Commit 1: a.txt = "hello\nworld\n"
+        let b1 = write_loose_obj(objs, "blob", std.bytes.of_str("hello\nworld\n").view_of())?
+        let t1_bytes = build_tree_bytes("100644", "a.txt", b1)
+        let t1 = write_loose_obj(objs, "tree", t1_bytes.view_of())?
+        let c1_body = "tree ${t1.to_hex()}\nauthor Ada <ada@ex.org> 1700000000 +0000\ncommitter Ada <ada@ex.org> 1700000000 +0000\n\ninitial commit\n"
+        let c1 = write_loose_obj(objs, "commit", std.bytes.of_str(c1_body).view_of())?
+
+        // Commit 2: a.txt = "hello\nblood\nworld\n"
+        let b2 = write_loose_obj(objs, "blob", std.bytes.of_str("hello\nblood\nworld\n").view_of())?
+        let t2_bytes = build_tree_bytes("100644", "a.txt", b2)
+        let t2 = write_loose_obj(objs, "tree", t2_bytes.view_of())?
+        let c2_body = "tree ${t2.to_hex()}\nparent ${c1.to_hex()}\nauthor Ada <ada@ex.org> 1700000100 +0000\ncommitter Ada <ada@ex.org> 1700000100 +0000\n\nadd blood line\n"
+        let c2 = write_loose_obj(objs, "commit", std.bytes.of_str(c2_body).view_of())?
+
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c2.to_hex()}\n")?
+
+        // Discover and resolve revisions
+        let r = bgit.repo.Repo.discover(root)?
+        assert r.git_dir == git_dir
+        let store = r.object_store()
+        defer store.close()
+        assert r.resolve_rev(mut store, "HEAD")? == c2
+        assert r.resolve_rev(mut store, "HEAD~1")? == c1
+        assert r.resolve_rev(mut store, c2.short(7))? == c2
+
+        // Log --oneline
+        let log_bytes = bgit.log.run(r, bgit.log.LogOpts {
+            rev: "HEAD", limit: .None, oneline: true, stat: false, no_merges: false,
+        })?
+        let log_str = log_bytes.to_str()?
+        assert log_str == "${c2.short(7)} add blood line\n${c1.short(7)} initial commit\n"
+
+        // Show HEAD:a.txt
+        let blob_bytes = bgit.show.run(r, bgit.show.ShowOpts {
+            spec: "HEAD:a.txt", stat: false, no_patch: false,
+        })?
+        assert blob_bytes.to_str()? == "hello\nblood\nworld\n"
+
+        // Diff HEAD~1..HEAD
+        let diff_bytes = bgit.diff_cmd.run(r, bgit.diff_cmd.DiffOpts {
+            cached: false, mode: .Patch, rev_a: .Some("HEAD~1..HEAD"), rev_b: .None,
+        })?
+        let diff_str = diff_bytes.to_str()?
+        assert diff_str.contains("+blood")
+    }
+}

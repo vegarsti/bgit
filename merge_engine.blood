@@ -1,0 +1,1137 @@
+namespace bgit.merge_engine
+
+pub struct MergeConflict {
+    pub path: str
+    pub reason: str
+    pub base: Option<bgit.object.FlatEntry>
+    pub ours: Option<bgit.object.FlatEntry>
+    pub theirs: Option<bgit.object.FlatEntry>
+}
+
+pub struct TreeMergeResult {
+    pub merged_files: Map<str, bgit.object.FlatEntry>
+    pub worktree_writes: Map<str, (u32, Vec<u8>)>
+    pub worktree_deletes: Vec<str>
+    pub conflicts: Vec<MergeConflict>
+}
+
+@derive(Copy)
+priv struct BaseCand {
+    pub oid: bgit.oid.Oid
+    pub commit_ts: i64
+}
+
+priv fn peel_commit_light(
+    mut store: bgit.object.ObjectStore,
+    oid: bgit.oid.Oid,
+) -> bgit.object.CommitLight needs { std.sys.Fs } fails { bgit.Error } {
+    loop (cur: bgit.oid.Oid = oid, depth: u64 = 0u64) {
+        if depth > 16u64 {
+            fail bgit.Error.BadObject { msg: "tag peel depth exceeded" }
+        }
+        let raw = store.read(cur)?
+        match raw.kind {
+            .Commit => return bgit.object.parse_commit_light(cur, raw.data.view_of())?
+            .Tag => {
+                let tag = bgit.object.parse_tag(cur, raw.data.view_of())?
+                continue(tag.target, depth + 1u64)
+            }
+            _ => fail bgit.Error.BadObject {
+                msg: "expected commit, got ${raw.kind.name()} for ${cur.to_hex()}",
+            }
+        }
+    }
+}
+
+/// Git's `paint_down_to_common`: O(distance) bidirectional timestamp-ordered LCA finder.
+/// Never scans full history when `a` and `b` share a nearby ancestor!
+priv fn paint_common_ancestors(
+    mut store: bgit.object.ObjectStore,
+    move a_commit: bgit.object.CommitLight,
+    move b_commit: bgit.object.CommitLight,
+) -> Vec<BaseCand> needs { std.sys.Fs } fails { bgit.Error } {
+    if a_commit.oid == b_commit.oid {
+        return [BaseCand { oid: a_commit.oid, commit_ts: a_commit.commit_ts }]
+    }
+
+    // Bitmask per commit:
+    //   1 = reachable from `a`
+    //   2 = reachable from `b`
+    //   4 = STALE (ancestor of an already-found common ancestor)
+    let flags = Map.new<bgit.oid.Oid, u8>()
+    let in_frontier = Set.new<bgit.oid.Oid>()
+    let frontier: Vec<bgit.object.CommitLight> = []
+    let candidates: Vec<BaseCand> = []
+
+    flags.insert(a_commit.oid, 1u8)
+    flags.insert(b_commit.oid, 2u8)
+    let _ = in_frontier.insert(a_commit.oid)
+    let _ = in_frontier.insert(b_commit.oid)
+    frontier.push(move a_commit)
+    frontier.push(move b_commit)
+
+    loop () {
+        if frontier.len() == 0u64 { break }
+        // Check if any non-STALE commit remains in frontier
+        let has_non_stale = false
+        let best_idx: u64 = 0u64
+        let best_ts: i64 = frontier[0].commit_ts
+        for i in 0..frontier.len() {
+            let f = flags.lookup(frontier[i].oid) ?? 0u8
+            if (f & 4u8) == 0u8 {
+                has_non_stale = true
+            }
+            if frontier[i].commit_ts > best_ts {
+                best_ts = frontier[i].commit_ts
+                best_idx = i
+            }
+        }
+        if !has_non_stale { break }
+
+        let last_idx = frontier.len() - 1u64
+        let cur = if best_idx == last_idx {
+            try { frontier.pop()? } catch { _ => break }
+        } else {
+            let last = try { frontier.pop()? } catch { _ => break }
+            let picked = frontier[best_idx].clone()
+            frontier[best_idx] = move last
+            move picked
+        }
+        let _ = in_frontier.remove(cur.oid)
+
+        let f = flags.lookup(cur.oid) ?? 0u8
+        let prop_f = f
+        if (f & 3u8) == 3u8 && (f & 4u8) == 0u8 {
+            candidates.push(BaseCand { oid: cur.oid, commit_ts: cur.commit_ts })
+            prop_f = f | 4u8
+        }
+
+        for p_oid in cur.parents {
+            let old_pf = flags.lookup(p_oid) ?? 0u8
+            let new_pf = old_pf | prop_f
+            if new_pf != old_pf {
+                flags.insert(p_oid, new_pf)
+                if !in_frontier.contains(p_oid) {
+                    let _ = in_frontier.insert(p_oid)
+                    let pc = peel_commit_light(mut store, p_oid)?
+                    frontier.push(move pc)
+                }
+            }
+        }
+        continue()
+    }
+
+    // Filter out any candidate that became STALE after being recorded (e.g. via clock skew)
+    let out: Vec<BaseCand> = []
+    for c in candidates {
+        let cf = flags.lookup(c.oid) ?? 0u8
+        if (cf & 4u8) == 0u8 {
+            out.push(c)
+        }
+    }
+    move out
+}
+
+/// Returns true if `ancestor == descendant` or `ancestor` is reachable by walking parents from `descendant`.
+pub fn is_ancestor(
+    mut store: bgit.object.ObjectStore,
+    ancestor: bgit.oid.Oid,
+    descendant: bgit.oid.Oid,
+) -> bool needs { std.sys.Fs } fails { bgit.Error } {
+    if ancestor == descendant {
+        return true
+    }
+    let anc = peel_commit_light(mut store, ancestor)?
+    let desc = peel_commit_light(mut store, descendant)?
+    let anc_oid = anc.oid
+    if anc_oid == desc.oid {
+        return true
+    }
+    let cands = paint_common_ancestors(mut store, move anc, move desc)?
+    for c in cands {
+        if c.oid == anc_oid {
+            return true
+        }
+    }
+    false
+}
+
+/// Find the lowest common ancestor (newest by `committer.timestamp` if multiple LCAs exist),
+/// or `.None` for unrelated histories.
+pub fn find_merge_base(
+    mut store: bgit.object.ObjectStore,
+    a: bgit.oid.Oid,
+    b: bgit.oid.Oid,
+) -> Option<bgit.oid.Oid> needs { std.sys.Fs } fails { bgit.Error } {
+    let a_commit = peel_commit_light(mut store, a)?
+    let b_commit = peel_commit_light(mut store, b)?
+    let cands = paint_common_ancestors(mut store, move a_commit, move b_commit)?
+    if cands.len() == 0u64 {
+        return .None
+    }
+    let best = cands[0]
+    for i in 1..cands.len() {
+        if cands[i].commit_ts > best.commit_ts {
+            best = cands[i]
+        }
+    }
+    .Some(best.oid)
+}
+
+priv fn is_dir_flat(fe: bgit.object.FlatEntry) -> bool {
+    fe.mode == 0o040000u32
+}
+
+priv fn is_regular_mode(mode: u32) -> bool {
+    mode == 0o100644u32 || mode == 0o100755u32
+}
+
+priv fn resolve_mode(base_mode: u32, ours_mode: u32, theirs_mode: u32) -> Option<u32> {
+    if ours_mode == theirs_mode {
+        return .Some(ours_mode)
+    }
+    if ours_mode == base_mode {
+        return .Some(theirs_mode)
+    }
+    if theirs_mode == base_mode {
+        return .Some(ours_mode)
+    }
+    .None
+}
+
+priv fn read_flat_bytes(
+    mut store: bgit.object.ObjectStore,
+    fe: bgit.object.FlatEntry,
+) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Error } {
+    if fe.mode == 0o160000u32 {
+        return []
+    }
+    store.read(fe.oid)?.data
+}
+
+priv fn read_tree_into_map(
+    mut store: bgit.object.ObjectStore,
+    tree_opt: Option<bgit.oid.Oid>,
+    mut out_map: Map<str, bgit.object.FlatEntry>,
+    mut name_set: Set<str>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let .Some(toid) = tree_opt else { return }
+    let raw = store.read(toid)?
+    if raw.kind != .Tree {
+        fail bgit.Error.BadObject { msg: "expected tree, got ${raw.kind.name()}" }
+    }
+    let entries = bgit.object.parse_tree(raw.data.view_of())?
+    for e in move entries {
+        let bgit.object.TreeEntry { mode, name, oid } = move e
+        let _ = name_set.insert(name.clone())
+        out_map.insert(move name, bgit.object.FlatEntry { mode, oid })
+    }
+}
+
+priv fn apply_subtree_diff(
+    mut store: bgit.object.ObjectStore,
+    old_tree: Option<bgit.oid.Oid>,
+    new_tree: Option<bgit.oid.Oid>,
+    prefix: str,
+    mut merged_files: Map<str, bgit.object.FlatEntry>,
+    mut worktree_writes: Map<str, (u32, Vec<u8>)>,
+    mut worktree_deletes: Vec<str>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let changes = bgit.diff_cmd.diff_tree_oids(mut store, old_tree, new_tree, true)?
+    for c in move changes {
+        let bgit.diff_cmd.FileChange {
+            path,
+            status,
+            old_mode: _,
+            new_mode,
+            old_oid: _,
+            new_oid,
+            old_bytes: _,
+            new_bytes,
+        } = move c
+        let full = if prefix.is_empty() { path } else { "$prefix/$path" }
+        if status == "D" {
+            worktree_deletes.push(move full)
+        } else {
+            merged_files.insert(
+                full.clone(),
+                bgit.object.FlatEntry { mode: new_mode, oid: new_oid },
+            )
+            let data: Vec<u8> = if new_mode == 0o160000u32 {
+                []
+            } else {
+                move new_bytes
+            }
+            worktree_writes.insert(move full, (new_mode, move data))
+        }
+    }
+}
+
+priv fn take_theirs_entry(
+    mut store: bgit.object.ObjectStore,
+    full: str,
+    o_opt: Option<bgit.object.FlatEntry>,
+    t_opt: Option<bgit.object.FlatEntry>,
+    mut merged_files: Map<str, bgit.object.FlatEntry>,
+    mut worktree_writes: Map<str, (u32, Vec<u8>)>,
+    mut worktree_deletes: Vec<str>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    match (o_opt, t_opt) {
+        (.Some(oe), .Some(te)) => {
+            if is_dir_flat(oe) && is_dir_flat(te) {
+                apply_subtree_diff(
+                    mut store,
+                    .Some(oe.oid),
+                    .Some(te.oid),
+                    full,
+                    mut merged_files,
+                    mut worktree_writes,
+                    mut worktree_deletes,
+                )?
+            } else if is_dir_flat(oe) && !is_dir_flat(te) {
+                apply_subtree_diff(
+                    mut store,
+                    .Some(oe.oid),
+                    .None,
+                    full.clone(),
+                    mut merged_files,
+                    mut worktree_writes,
+                    mut worktree_deletes,
+                )?
+                let data = read_flat_bytes(mut store, te)?
+                merged_files.insert(full.clone(), te)
+                worktree_writes.insert(full.clone(), (te.mode, move data))
+            } else if !is_dir_flat(oe) && is_dir_flat(te) {
+                worktree_deletes.push(full.clone())
+                apply_subtree_diff(
+                    mut store,
+                    .None,
+                    .Some(te.oid),
+                    full,
+                    mut merged_files,
+                    mut worktree_writes,
+                    mut worktree_deletes,
+                )?
+            } else {
+                let data = read_flat_bytes(mut store, te)?
+                merged_files.insert(full.clone(), te)
+                worktree_writes.insert(full.clone(), (te.mode, move data))
+            }
+        }
+        (.None, .Some(te)) => {
+            if is_dir_flat(te) {
+                apply_subtree_diff(
+                    mut store,
+                    .None,
+                    .Some(te.oid),
+                    full,
+                    mut merged_files,
+                    mut worktree_writes,
+                    mut worktree_deletes,
+                )?
+            } else {
+                let data = read_flat_bytes(mut store, te)?
+                merged_files.insert(full.clone(), te)
+                worktree_writes.insert(full.clone(), (te.mode, move data))
+            }
+        }
+        (.Some(oe), .None) => {
+            if is_dir_flat(oe) {
+                apply_subtree_diff(
+                    mut store,
+                    .Some(oe.oid),
+                    .None,
+                    full,
+                    mut merged_files,
+                    mut worktree_writes,
+                    mut worktree_deletes,
+                )?
+            } else {
+                worktree_deletes.push(full.clone())
+            }
+        }
+        (.None, .None) => {}
+    }
+}
+
+priv fn make_merge_opts(ours_label: str, theirs_label: str) -> diff.Merge3Options {
+    diff.Merge3Options {
+        marker_size: 7u64,
+        style: .Merge,
+        base_label: "",
+        ours_label: ours_label.clone(),
+        theirs_label: theirs_label.clone(),
+        union_lists: false,
+        eol: "",
+    }
+}
+
+priv fn merge_tree_rec(
+    mut store: bgit.object.ObjectStore,
+    base_tree: Option<bgit.oid.Oid>,
+    ours_tree: Option<bgit.oid.Oid>,
+    theirs_tree: Option<bgit.oid.Oid>,
+    prefix: str,
+    ours_label: str,
+    theirs_label: str,
+    mut merged_files: Map<str, bgit.object.FlatEntry>,
+    mut worktree_writes: Map<str, (u32, Vec<u8>)>,
+    mut worktree_deletes: Vec<str>,
+    mut conflicts: Vec<MergeConflict>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    // Fast O(1) subtree skips
+    if ours_tree == theirs_tree {
+        return
+    }
+    if base_tree == theirs_tree {
+        return
+    }
+    if base_tree == ours_tree {
+        apply_subtree_diff(
+            mut store,
+            ours_tree,
+            theirs_tree,
+            prefix,
+            mut merged_files,
+            mut worktree_writes,
+            mut worktree_deletes,
+        )?
+        return
+    }
+
+    let base_map = Map.new<str, bgit.object.FlatEntry>()
+    let ours_map = Map.new<str, bgit.object.FlatEntry>()
+    let theirs_map = Map.new<str, bgit.object.FlatEntry>()
+    let name_set = Set.new<str>()
+
+    read_tree_into_map(mut store, base_tree, mut base_map, mut name_set)?
+    read_tree_into_map(mut store, ours_tree, mut ours_map, mut name_set)?
+    read_tree_into_map(mut store, theirs_tree, mut theirs_map, mut name_set)?
+
+    let names: Vec<str> = []
+    for n in name_set.items_view() {
+        names.push(n.clone())
+    }
+    names.sort()
+
+    for name in names {
+        let full = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+        let b_opt = base_map.lookup(name)
+        let o_opt = ours_map.lookup(name)
+        let t_opt = theirs_map.lookup(name)
+
+        // Entry-level fast skips
+        if o_opt == t_opt {
+            continue
+        }
+        if b_opt == t_opt {
+            continue
+        }
+        if b_opt == o_opt {
+            take_theirs_entry(
+                mut store,
+                full,
+                o_opt,
+                t_opt,
+                mut merged_files,
+                mut worktree_writes,
+                mut worktree_deletes,
+            )?
+            continue
+        }
+
+        // Now b_opt, o_opt, t_opt are pairwise distinct.
+        let b_is_dir = match b_opt { .Some(e) => is_dir_flat(e), .None => false }
+        let o_is_dir = match o_opt { .Some(e) => is_dir_flat(e), .None => false }
+        let t_is_dir = match t_opt { .Some(e) => is_dir_flat(e), .None => false }
+
+        let b_is_file = match b_opt { .Some(e) => !is_dir_flat(e), .None => false }
+        let o_is_file = match o_opt { .Some(e) => !is_dir_flat(e), .None => false }
+        let t_is_file = match t_opt { .Some(e) => !is_dir_flat(e), .None => false }
+
+        // Case 1: Only directories (and possibly .None) involved -> recurse!
+        if !b_is_file && !o_is_file && !t_is_file {
+            let b_sub: Option<bgit.oid.Oid> = match b_opt { .Some(e) => .Some(e.oid), .None => .None }
+            let o_sub: Option<bgit.oid.Oid> = match o_opt { .Some(e) => .Some(e.oid), .None => .None }
+            let t_sub: Option<bgit.oid.Oid> = match t_opt { .Some(e) => .Some(e.oid), .None => .None }
+            merge_tree_rec(
+                mut store,
+                b_sub,
+                o_sub,
+                t_sub,
+                full,
+                ours_label,
+                theirs_label,
+                mut merged_files,
+                mut worktree_writes,
+                mut worktree_deletes,
+                mut conflicts,
+            )?
+            continue
+        }
+
+        // Case 2: File/directory conflict
+        if b_is_dir || o_is_dir || t_is_dir {
+            let base_file: Option<bgit.object.FlatEntry> = if b_is_file { b_opt } else { .None }
+            let ours_file: Option<bgit.object.FlatEntry> = if o_is_file { o_opt } else { .None }
+            let theirs_file: Option<bgit.object.FlatEntry> = if t_is_file { t_opt } else { .None }
+            // If ours has nothing here and theirs has a file, materialize theirs in worktree
+            if !o_is_dir && !o_is_file && t_is_file {
+                if t_opt is .Some(te) {
+                    let data = read_flat_bytes(mut store, te)?
+                    worktree_writes.insert(full.clone(), (te.mode, move data))
+                }
+            }
+            conflicts.push(MergeConflict {
+                path: move full,
+                reason: "file/directory",
+                base: base_file,
+                ours: ours_file,
+                theirs: theirs_file,
+            })
+            continue
+        }
+
+        // Case 3: All present entries are files/symlinks/gitlinks and pairwise distinct
+        match (b_opt, o_opt, t_opt) {
+            // Modify/delete: ours modified, theirs deleted (keep ours in worktree)
+            (.Some(be), .Some(oe), .None) => {
+                conflicts.push(MergeConflict {
+                    path: move full,
+                    reason: "modify/delete",
+                    base: .Some(be),
+                    ours: .Some(oe),
+                    theirs: .None,
+                })
+            }
+            // Modify/delete: ours deleted, theirs modified (write surviving theirs to worktree)
+            (.Some(be), .None, .Some(te)) => {
+                let t_bytes = read_flat_bytes(mut store, te)?
+                worktree_writes.insert(full.clone(), (te.mode, move t_bytes))
+                conflicts.push(MergeConflict {
+                    path: move full,
+                    reason: "modify/delete",
+                    base: .Some(be),
+                    ours: .None,
+                    theirs: .Some(te),
+                })
+            }
+            // Add/add: both added with different OID or mode
+            (.None, .Some(oe), .Some(te)) => {
+                if oe.oid != te.oid && is_regular_mode(oe.mode) && is_regular_mode(te.mode) {
+                    let ours_bytes = read_flat_bytes(mut store, oe)?
+                    let theirs_bytes = read_flat_bytes(mut store, te)?
+                    if !bgit.diff_cmd.is_binary(ours_bytes.view_of())
+                        && !bgit.diff_cmd.is_binary(theirs_bytes.view_of())
+                    {
+                        let empty: Vec<u8> = []
+                        let mopts = make_merge_opts(ours_label, theirs_label)
+                        let out = if ours_bytes.len() == 0u64 || theirs_bytes.len() == 0u64 {
+                            diff.conflict_block(
+                                empty.view_of(),
+                                ours_bytes.view_of(),
+                                theirs_bytes.view_of(),
+                                mopts,
+                            )
+                        } else {
+                            let res3 = diff.merge_lines_3way(
+                                empty.view_of(),
+                                ours_bytes.view_of(),
+                                theirs_bytes.view_of(),
+                                mopts,
+                            )
+                            if res3.conflicts == 0u64 {
+                                diff.conflict_block(
+                                    empty.view_of(),
+                                    ours_bytes.view_of(),
+                                    theirs_bytes.view_of(),
+                                    make_merge_opts(ours_label, theirs_label),
+                                )
+                            } else {
+                                move res3
+                            }
+                        }
+                        let marked = std.bytes.Bytes.into_vec(move out.bytes)
+                        worktree_writes.insert(full.clone(), (oe.mode, move marked))
+                    }
+                }
+                conflicts.push(MergeConflict {
+                    path: move full,
+                    reason: "add/add",
+                    base: .None,
+                    ours: .Some(oe),
+                    theirs: .Some(te),
+                })
+            }
+            // Modify/modify: all 3 present and pairwise distinct
+            (.Some(be), .Some(oe), .Some(te)) => {
+                let all_reg = is_regular_mode(be.mode)
+                    && is_regular_mode(oe.mode)
+                    && is_regular_mode(te.mode)
+
+                // Handle pure mode + content combinations cleanly when all 3 are regular files
+                if all_reg && (oe.oid == te.oid || be.oid == oe.oid || be.oid == te.oid) {
+                    match resolve_mode(be.mode, oe.mode, te.mode) {
+                        .Some(rmode) => {
+                            let winner_oid = if be.oid == oe.oid { te.oid } else { oe.oid }
+                            if winner_oid != oe.oid || rmode != oe.mode {
+                                let w_fe = bgit.object.FlatEntry { mode: rmode, oid: winner_oid }
+                                let w_bytes = read_flat_bytes(mut store, w_fe)?
+                                merged_files.insert(full.clone(), w_fe)
+                                worktree_writes.insert(move full, (rmode, move w_bytes))
+                            }
+                        }
+                        .None => {
+                            conflicts.push(MergeConflict {
+                                path: move full,
+                                reason: "binary/mode",
+                                base: .Some(be),
+                                ours: .Some(oe),
+                                theirs: .Some(te),
+                            })
+                        }
+                    }
+                } else if all_reg {
+                    let base_bytes = read_flat_bytes(mut store, be)?
+                    let ours_bytes = read_flat_bytes(mut store, oe)?
+                    let theirs_bytes = read_flat_bytes(mut store, te)?
+                    let any_bin = bgit.diff_cmd.is_binary(base_bytes.view_of())
+                        || bgit.diff_cmd.is_binary(ours_bytes.view_of())
+                        || bgit.diff_cmd.is_binary(theirs_bytes.view_of())
+                    let mode_opt = resolve_mode(be.mode, oe.mode, te.mode)
+                    match (any_bin, mode_opt) {
+                        (false, .Some(rmode)) => {
+                            let out = diff.merge_lines_3way(
+                                base_bytes.view_of(),
+                                ours_bytes.view_of(),
+                                theirs_bytes.view_of(),
+                                make_merge_opts(ours_label, theirs_label),
+                            )
+                            let n_conflicts = out.conflicts
+                            let merged_bytes = std.bytes.Bytes.into_vec(move out.bytes)
+                            if n_conflicts == 0u64 {
+                                let merged_oid = store.write(.Blob, merged_bytes.view_of())?
+                                if merged_oid != oe.oid || rmode != oe.mode {
+                                    merged_files.insert(
+                                        full.clone(),
+                                        bgit.object.FlatEntry { mode: rmode, oid: merged_oid },
+                                    )
+                                    worktree_writes.insert(move full, (rmode, move merged_bytes))
+                                }
+                            } else {
+                                worktree_writes.insert(full.clone(), (rmode, move merged_bytes))
+                                conflicts.push(MergeConflict {
+                                    path: move full,
+                                    reason: "content",
+                                    base: .Some(be),
+                                    ours: .Some(oe),
+                                    theirs: .Some(te),
+                                })
+                            }
+                        }
+                        _ => {
+                            conflicts.push(MergeConflict {
+                                path: move full,
+                                reason: "binary/mode",
+                                base: .Some(be),
+                                ours: .Some(oe),
+                                theirs: .Some(te),
+                            })
+                        }
+                    }
+                } else {
+                    conflicts.push(MergeConflict {
+                        path: move full,
+                        reason: "binary/mode",
+                        base: .Some(be),
+                        ours: .Some(oe),
+                        theirs: .Some(te),
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Recursive subtree-skipping 3-way tree merge returning only deltas relative to `ours_tree`.
+pub fn merge_trees_3way(
+    mut store: bgit.object.ObjectStore,
+    base_tree: Option<bgit.oid.Oid>,
+    ours_tree: bgit.oid.Oid,
+    theirs_tree: bgit.oid.Oid,
+    ours_label: str,
+    theirs_label: str,
+) -> TreeMergeResult needs { std.sys.Fs } fails { bgit.Error } {
+    let merged_files = Map.new<str, bgit.object.FlatEntry>()
+    let worktree_writes = Map.new<str, (u32, Vec<u8>)>()
+    let worktree_deletes: Vec<str> = []
+    let conflicts: Vec<MergeConflict> = []
+
+    merge_tree_rec(
+        mut store,
+        base_tree,
+        .Some(ours_tree),
+        .Some(theirs_tree),
+        "",
+        ours_label,
+        theirs_label,
+        mut merged_files,
+        mut worktree_writes,
+        mut worktree_deletes,
+        mut conflicts,
+    )?
+
+    TreeMergeResult {
+        merged_files: move merged_files,
+        worktree_writes: move worktree_writes,
+        worktree_deletes: move worktree_deletes,
+        conflicts: move conflicts,
+    }
+}
+
+priv fn make_conflict_stage_entry(
+    rel_path: str,
+    fe: bgit.object.FlatEntry,
+    stage: u8,
+) -> bgit.index.IndexEntry {
+    let entry = bgit.worktree_ops.zero_stat_index_entry(rel_path, fe.mode, fe.oid)
+    let name_len: u16 = if rel_path.len() < 4095u64 {
+        rel_path.len().to_u16()
+    } else {
+        4095u16
+    }
+    entry.stage = stage
+    entry.flags = ((stage.to_u16() & 3u16) << 12) | name_len
+    move entry
+}
+
+/// Apply a `TreeMergeResult` to the working tree and `.git/index`.
+/// Returns `(.Some(merged_tree_oid), [])` when clean, or `(.None, conflict_paths)` when conflicts remain.
+pub fn apply_merge_result(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    res: TreeMergeResult,
+) -> (Option<bgit.oid.Oid>, Vec<str>) needs { std.sys.Fs } fails { bgit.Error } {
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    let parsed_ct = move parsed.cache_tree
+
+    let stage0 = Map.new<str, bgit.index.IndexEntry>()
+    let unmerged = Map.new<str, Vec<bgit.index.IndexEntry>>()
+    for e in move parsed.entries {
+        let key = e.path.clone()
+        if e.stage == 0u8 {
+            stage0.insert(move key, move e)
+        } else {
+            unmerged.push_entry(move key, move e)
+        }
+    }
+
+    let changed_paths: Vec<str> = []
+
+    // 1. Apply worktree deletes first (frees file->dir slots and prunes empty dirs)
+    for p in res.worktree_deletes {
+        bgit.worktree_ops.remove_worktree_file(r.root, p)
+        let _ = stage0.remove(p)
+        let _ = unmerged.remove(p)
+        changed_paths.push(p.clone())
+    }
+
+    // 2. Apply worktree writes in deterministic sorted order
+    let write_paths: Vec<str> = []
+    for k in res.worktree_writes.keys_view() {
+        write_paths.push(k.clone())
+    }
+    write_paths.sort()
+
+    let written_stats = Map.new<str, (std.sys.Stat, u64)>()
+    for p in write_paths {
+        if res.worktree_writes.get_view(p) is .Some(pair) {
+            let mode = pair.0
+            let data_view = pair.1.view_of()
+            let data_len = data_view.len
+            let st = bgit.worktree_ops.write_worktree_entry(r.root, p, mode, data_view)?
+            written_stats.insert(p.clone(), (st, data_len))
+        }
+    }
+
+    // 3. Update stage-0 entries for cleanly merged files
+    let merged_paths: Vec<str> = []
+    for k in res.merged_files.keys_view() {
+        merged_paths.push(k.clone())
+    }
+    merged_paths.sort()
+
+    for p in merged_paths {
+        let .Some(fe) = res.merged_files.lookup(p) else { continue }
+        let _ = unmerged.remove(p)
+        let entry = match written_stats.get_view(p) {
+            .Some(st_pair) => bgit.worktree_ops.index_entry_from_stat(p, fe.mode, fe.oid, st_pair.0, st_pair.1)
+            .None => bgit.worktree_ops.zero_stat_index_entry(p, fe.mode, fe.oid)
+        }
+        stage0.insert(p.clone(), move entry)
+        changed_paths.push(p.clone())
+    }
+
+    // 4. Record conflict entries at stages 1 (base), 2 (ours), 3 (theirs)
+    let conflict_paths: Vec<str> = []
+    for c in res.conflicts {
+        let _ = stage0.remove(c.path)
+        let _ = unmerged.remove(c.path)
+        if c.base is .Some(be) {
+            unmerged.push_entry(c.path.clone(), make_conflict_stage_entry(c.path, be, 1u8))
+        }
+        if c.ours is .Some(oe) {
+            unmerged.push_entry(c.path.clone(), make_conflict_stage_entry(c.path, oe, 2u8))
+        }
+        if c.theirs is .Some(te) {
+            unmerged.push_entry(c.path.clone(), make_conflict_stage_entry(c.path, te, 3u8))
+        }
+        conflict_paths.push(c.path.clone())
+        changed_paths.push(c.path.clone())
+    }
+
+    // 5. Reassemble and sort index entries
+    let entries = Vec.with_capacity<bgit.index.IndexEntry>(stage0.len() + unmerged.len())
+    let s0_pairs = std.Map.into_entries(move stage0)
+    for pair in move s0_pairs {
+        let (_, e) = move pair
+        entries.push(move e)
+    }
+    let um_pairs = std.Map.into_entries(move unmerged)
+    for pair in move um_pairs {
+        let (_, list) = move pair
+        for e in move list {
+            entries.push(move e)
+        }
+    }
+    bgit.index.sort_index_entries(mut entries)
+
+    if res.conflicts.len() == 0u64 {
+        let invalidated_ct: Option<bgit.index.CacheTree> = match parsed_ct {
+            .Some(ct) => .Some(bgit.index.invalidate_cache_tree(ct, changed_paths.view_of()))
+            .None => .None
+        }
+        let (merged_tree_oid, fresh_ct) = bgit.index.build_tree_from_index(
+            mut store,
+            entries.view_of(),
+            invalidated_ct,
+        )?
+        bgit.index.write_index(r.git_dir, entries.view_of(), .Some(move fresh_ct))?
+        (.Some(merged_tree_oid), [])
+    } else {
+        bgit.index.write_index(r.git_dir, entries.view_of(), .None)?
+        (.None, move conflict_paths)
+    }
+}
+
+// --- Unit tests ---
+
+priv fn make_engine_test_repo(root: str) -> bgit.repo.Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = std.path.join(root, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    bgit.repo.Repo {
+        root: root.clone(),
+        git_dir: git_dir.clone(),
+        common_dir: git_dir,
+    }
+}
+
+priv fn write_commit_at(
+    mut store: bgit.object.ObjectStore,
+    tree_oid: bgit.oid.Oid,
+    parents: [bgit.oid.Oid],
+    ts: i64,
+    msg: str,
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let id = bgit.object.Identity {
+        name: "Ada",
+        email: "ada@ex.org",
+        timestamp: ts,
+        tz: "+0000",
+    }
+    let raw = bgit.object.format_commit_bytes(tree_oid, parents, id, id, msg)
+    store.write(.Commit, raw.view_of())?
+}
+
+priv fn build_tree_from_files(
+    mut store: bgit.object.ObjectStore,
+    files: [(str, str)],
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let entries: Vec<bgit.index.IndexEntry> = []
+    for pair in files {
+        let blob_oid = store.write(.Blob, std.bytes.of_str(pair.1).view_of())?
+        entries.push(bgit.worktree_ops.zero_stat_index_entry(pair.0, 0o100644u32, blob_oid))
+    }
+    bgit.index.sort_index_entries(mut entries)
+    let (tree_oid, _) = bgit.index.build_tree_from_index(mut store, entries.view_of(), .None)?
+    tree_oid
+}
+
+priv fn seed_worktree_and_index(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    tree_oid: bgit.oid.Oid,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let flat = bgit.object.flatten_tree(mut store, tree_oid)?
+    let paths: Vec<str> = []
+    for k in flat.keys_view() { paths.push(k.clone()) }
+    paths.sort()
+    let entries: Vec<bgit.index.IndexEntry> = []
+    for p in paths {
+        let .Some(fe) = flat.lookup(p) else { continue }
+        let data = store.read(fe.oid)?.data
+        let st = bgit.worktree_ops.write_worktree_entry(r.root, p, fe.mode, data.view_of())?
+        entries.push(bgit.worktree_ops.index_entry_from_stat(p, fe.mode, fe.oid, st, data.len()))
+    }
+    bgit.index.sort_index_entries(mut entries)
+    let (_, ct) = bgit.index.build_tree_from_index(mut store, entries.view_of(), .None)?
+    bgit.index.write_index(r.git_dir, entries.view_of(), .Some(move ct))?
+}
+
+test "merge_engine is_ancestor across linear, merge, and unrelated DAG" {
+    provide { std.sys.MemFs } {
+        let r = make_engine_test_repo("/repo_anc")?
+        let store = r.object_store()
+        defer store.close()
+
+        let empty_files: Vec<(str, str)> = []
+        let t = build_tree_from_files(mut store, empty_files.view_of())?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c1 = write_commit_at(mut store, t, no_p.view_of(), 100i64, "c1\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = write_commit_at(mut store, t, p1.view_of(), 200i64, "c2\n")?
+        let c3 = write_commit_at(mut store, t, p1.view_of(), 300i64, "c3\n")?
+        let pm: Vec<bgit.oid.Oid> = [c2, c3]
+        let cm = write_commit_at(mut store, t, pm.view_of(), 400i64, "cm\n")?
+        let unrelated = write_commit_at(mut store, t, no_p.view_of(), 500i64, "u\n")?
+
+        assert is_ancestor(mut store, c1, c1)?
+        assert is_ancestor(mut store, c1, c2)?
+        assert is_ancestor(mut store, c1, cm)?
+        assert is_ancestor(mut store, c2, cm)?
+        assert is_ancestor(mut store, c3, cm)?
+        assert !is_ancestor(mut store, c2, c1)?
+        assert !is_ancestor(mut store, c2, c3)?
+        assert !is_ancestor(mut store, unrelated, cm)?
+        assert !is_ancestor(mut store, c1, unrelated)?
+    }
+}
+
+test "merge_engine find_merge_base fork, ancestor, criss-cross newest LCA, and unrelated" {
+    provide { std.sys.MemFs } {
+        let r = make_engine_test_repo("/repo_lca")?
+        let store = r.object_store()
+        defer store.close()
+
+        let empty_files: Vec<(str, str)> = []
+        let t = build_tree_from_files(mut store, empty_files.view_of())?
+        let no_p: Vec<bgit.oid.Oid> = []
+
+        // Fork: c0 -> c1 -> c2 and c0 -> c3
+        let c0 = write_commit_at(mut store, t, no_p.view_of(), 100i64, "c0\n")?
+        let p0: Vec<bgit.oid.Oid> = [c0]
+        let c1 = write_commit_at(mut store, t, p0.view_of(), 200i64, "c1\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = write_commit_at(mut store, t, p1.view_of(), 300i64, "c2\n")?
+        let c3 = write_commit_at(mut store, t, p0.view_of(), 250i64, "c3\n")?
+
+        assert find_merge_base(mut store, c2, c3)? == .Some(c0)
+        assert find_merge_base(mut store, c0, c2)? == .Some(c0)
+        assert find_merge_base(mut store, c2, c0)? == .Some(c0)
+        assert find_merge_base(mut store, c2, c2)? == .Some(c2)
+
+        // Criss-cross: m1 merges (c1, c3), m2 merges (c3, c1); LCAs are {c1 (200), c3 (250)} -> newest is c3
+        let pm1: Vec<bgit.oid.Oid> = [c1, c3]
+        let pm2: Vec<bgit.oid.Oid> = [c3, c1]
+        let m1 = write_commit_at(mut store, t, pm1.view_of(), 400i64, "m1\n")?
+        let m2 = write_commit_at(mut store, t, pm2.view_of(), 450i64, "m2\n")?
+        assert find_merge_base(mut store, m1, m2)? == .Some(c3)
+
+        // Unrelated root returns .None
+        let other = write_commit_at(mut store, t, no_p.view_of(), 600i64, "other\n")?
+        assert find_merge_base(mut store, c2, other)?.is_none()
+    }
+}
+
+test "merge_engine clean 3-way merge of non-overlapping edits and untouched subtrees" {
+    provide { std.sys.MemFs } {
+        let r = make_engine_test_repo("/repo_clean3")?
+        let store = r.object_store()
+        defer store.close()
+
+        let base_files: Vec<(str, str)> = [
+            ("shared.txt", "line1\nline2\nline3\nline4\nline5\n"),
+            ("untouched/a.txt", "same\n"),
+            ("drop_me.txt", "old\n"),
+        ]
+        let ours_files: Vec<(str, str)> = [
+            ("shared.txt", "LINE1-OURS\nline2\nline3\nline4\nline5\n"),
+            ("untouched/a.txt", "same\n"),
+            ("drop_me.txt", "old\n"),
+            ("ours_only.txt", "ours\n"),
+        ]
+        let theirs_files: Vec<(str, str)> = [
+            ("shared.txt", "line1\nline2\nline3\nline4\nLINE5-THEIRS\n"),
+            ("untouched/a.txt", "same\n"),
+            ("theirs_dir/new.txt", "from theirs\n"),
+        ]
+
+        let base_tree = build_tree_from_files(mut store, base_files.view_of())?
+        let ours_tree = build_tree_from_files(mut store, ours_files.view_of())?
+        let theirs_tree = build_tree_from_files(mut store, theirs_files.view_of())?
+        seed_worktree_and_index(r, mut store, ours_tree)?
+
+        let res = merge_trees_3way(mut store, .Some(base_tree), ours_tree, theirs_tree, "HEAD", "feat")?
+        assert res.conflicts.len() == 0u64
+        // Untouched subtree and ours_only.txt should not be touched in deltas
+        assert !res.merged_files.contains("untouched/a.txt")
+        assert !res.merged_files.contains("ours_only.txt")
+        assert res.merged_files.contains("shared.txt")
+        assert res.merged_files.contains("theirs_dir/new.txt")
+        assert res.worktree_deletes.len() == 1u64 && res.worktree_deletes[0] == "drop_me.txt"
+
+        let (tree_opt, conflict_paths) = apply_merge_result(r, mut store, res)?
+        assert conflict_paths.len() == 0u64
+        assert tree_opt.is_some()
+        assert std.sys.Fs.read_text("/repo_clean3/shared.txt")? == "LINE1-OURS\nline2\nline3\nline4\nLINE5-THEIRS\n"
+        assert std.sys.Fs.read_text("/repo_clean3/theirs_dir/new.txt")? == "from theirs\n"
+        assert std.sys.Fs.read_text("/repo_clean3/ours_only.txt")? == "ours\n"
+        assert !std.sys.Fs.exists("/repo_clean3/drop_me.txt")?
+
+        let parsed = bgit.index.read_index_full(r.git_dir)?
+        assert parsed.entries.len() == 4u64
+        assert parsed.cache_tree.is_some()
+        if parsed.cache_tree is .Some(ct) {
+            assert ct.oid == tree_opt
+        }
+    }
+}
+
+test "merge_engine conflicting 3-way merge writes markers and stages 1 2 3 in index" {
+    provide { std.sys.MemFs } {
+        let r = make_engine_test_repo("/repo_conf")?
+        let store = r.object_store()
+        defer store.close()
+
+        let base_files: Vec<(str, str)> = [("file.txt", "a\nmid\nz\n")]
+        let ours_files: Vec<(str, str)> = [("file.txt", "a\nOURS\nz\n")]
+        let theirs_files: Vec<(str, str)> = [("file.txt", "a\nTHEIRS\nz\n")]
+
+        let base_tree = build_tree_from_files(mut store, base_files.view_of())?
+        let ours_tree = build_tree_from_files(mut store, ours_files.view_of())?
+        let theirs_tree = build_tree_from_files(mut store, theirs_files.view_of())?
+        seed_worktree_and_index(r, mut store, ours_tree)?
+
+        let res = merge_trees_3way(mut store, .Some(base_tree), ours_tree, theirs_tree, "HEAD", "feature")?
+        assert res.conflicts.len() == 1u64
+        assert res.conflicts[0].path == "file.txt"
+        assert res.conflicts[0].reason == "content"
+
+        let (tree_opt, conflict_paths) = apply_merge_result(r, mut store, res)?
+        assert tree_opt.is_none()
+        assert conflict_paths.len() == 1u64 && conflict_paths[0] == "file.txt"
+
+        let wt = std.sys.Fs.read_text("/repo_conf/file.txt")?
+        assert wt.contains("<<<<<<< HEAD\nOURS\n=======\nTHEIRS\n>>>>>>> feature\n")
+
+        let parsed = bgit.index.read_index_full(r.git_dir)?
+        assert parsed.cache_tree.is_none()
+        assert parsed.entries.len() == 3u64
+        assert parsed.entries[0].path == "file.txt" && parsed.entries[0].stage == 1u8
+        assert parsed.entries[1].path == "file.txt" && parsed.entries[1].stage == 2u8
+        assert parsed.entries[2].path == "file.txt" && parsed.entries[2].stage == 3u8
+        assert parsed.entries[0].oid == bgit.oid.hash_object("blob", std.bytes.of_str("a\nmid\nz\n").view_of())
+        assert parsed.entries[1].oid == bgit.oid.hash_object("blob", std.bytes.of_str("a\nOURS\nz\n").view_of())
+        assert parsed.entries[2].oid == bgit.oid.hash_object("blob", std.bytes.of_str("a\nTHEIRS\nz\n").view_of())
+    }
+}
+
+test "merge_engine modify/delete conflicts both directions" {
+    provide { std.sys.MemFs } {
+        let r = make_engine_test_repo("/repo_md")?
+        let store = r.object_store()
+        defer store.close()
+
+        let base_files: Vec<(str, str)> = [
+            ("ours_mod.txt", "base1\n"),
+            ("theirs_mod.txt", "base2\n"),
+        ]
+        let ours_files: Vec<(str, str)> = [
+            ("ours_mod.txt", "ours-edited\n"),
+        ]
+        let theirs_files: Vec<(str, str)> = [
+            ("theirs_mod.txt", "theirs-edited\n"),
+        ]
+
+        let base_tree = build_tree_from_files(mut store, base_files.view_of())?
+        let ours_tree = build_tree_from_files(mut store, ours_files.view_of())?
+        let theirs_tree = build_tree_from_files(mut store, theirs_files.view_of())?
+        seed_worktree_and_index(r, mut store, ours_tree)?
+
+        let res = merge_trees_3way(mut store, .Some(base_tree), ours_tree, theirs_tree, "HEAD", "feat")?
+        assert res.conflicts.len() == 2u64
+        assert res.conflicts[0].path == "ours_mod.txt" && res.conflicts[0].reason == "modify/delete"
+        assert res.conflicts[1].path == "theirs_mod.txt" && res.conflicts[1].reason == "modify/delete"
+
+        let (tree_opt, conflict_paths) = apply_merge_result(r, mut store, res)?
+        assert tree_opt.is_none()
+        assert conflict_paths.len() == 2u64
+
+        // Both surviving sides are present in the worktree
+        assert std.sys.Fs.read_text("/repo_md/ours_mod.txt")? == "ours-edited\n"
+        assert std.sys.Fs.read_text("/repo_md/theirs_mod.txt")? == "theirs-edited\n"
+
+        // Index has stages (1, 2) for ours_mod.txt and stages (1, 3) for theirs_mod.txt
+        let idx = bgit.index.read_index(r.git_dir)?
+        assert idx.len() == 4u64
+        assert idx[0].path == "ours_mod.txt" && idx[0].stage == 1u8
+        assert idx[1].path == "ours_mod.txt" && idx[1].stage == 2u8
+        assert idx[2].path == "theirs_mod.txt" && idx[2].stage == 1u8
+        assert idx[3].path == "theirs_mod.txt" && idx[3].stage == 3u8
+    }
+}
+
+test "merge_engine add/add conflict writes markers and stages 2 and 3" {
+    provide { std.sys.MemFs } {
+        let r = make_engine_test_repo("/repo_aa")?
+        let store = r.object_store()
+        defer store.close()
+
+        let base_files: Vec<(str, str)> = [("common.txt", "same\n")]
+        let ours_files: Vec<(str, str)> = [
+            ("common.txt", "same\n"),
+            ("both.txt", "from ours\n"),
+        ]
+        let theirs_files: Vec<(str, str)> = [
+            ("common.txt", "same\n"),
+            ("both.txt", "from theirs\n"),
+        ]
+
+        let base_tree = build_tree_from_files(mut store, base_files.view_of())?
+        let ours_tree = build_tree_from_files(mut store, ours_files.view_of())?
+        let theirs_tree = build_tree_from_files(mut store, theirs_files.view_of())?
+        seed_worktree_and_index(r, mut store, ours_tree)?
+
+        let res = merge_trees_3way(mut store, .Some(base_tree), ours_tree, theirs_tree, "HEAD", "feat")?
+        assert res.conflicts.len() == 1u64
+        assert res.conflicts[0].path == "both.txt"
+        assert res.conflicts[0].reason == "add/add"
+        assert res.conflicts[0].base.is_none()
+
+        let (tree_opt, conflict_paths) = apply_merge_result(r, mut store, res)?
+        assert tree_opt.is_none()
+        assert conflict_paths.len() == 1u64 && conflict_paths[0] == "both.txt"
+
+        let wt = std.sys.Fs.read_text("/repo_aa/both.txt")?
+        assert wt.contains("<<<<<<< HEAD\nfrom ours\n=======\nfrom theirs\n>>>>>>> feat\n")
+
+        let idx = bgit.index.read_index(r.git_dir)?
+        assert idx.len() == 3u64
+        assert idx[0].path == "both.txt" && idx[0].stage == 2u8
+        assert idx[1].path == "both.txt" && idx[1].stage == 3u8
+        assert idx[2].path == "common.txt" && idx[2].stage == 0u8
+    }
+}

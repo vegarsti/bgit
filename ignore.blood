@@ -1,0 +1,183 @@
+namespace bgit.ignore
+
+pub struct Rule {
+    pub base_dir: str // "" for root, or "a/b"
+    pub pattern: str
+    pub negated: bool
+    pub dir_only: bool
+    pub anchored: bool
+}
+
+pub struct IgnoreMatcher {
+    pub rules: Vec<Rule>
+}
+
+pub fn IgnoreMatcher.new() -> IgnoreMatcher {
+    IgnoreMatcher { rules: [] }
+}
+
+pub fn IgnoreMatcher.add_lines(mut m: IgnoreMatcher, base_dir: str, text: str) {
+    for raw in text.lines() {
+        // Strip trailing CR
+        let line = if raw.ends_with("\r") { raw[0..(raw.len() - 1)].clone() } else { raw.clone() }
+        // Trim trailing unescaped spaces
+        let end = line.len()
+        loop (e: u64 = end) {
+            if e == 0 { break }
+            if line.byte(e - 1) == 32u8 {
+                if e >= 2 && line.byte(e - 2) == 92u8 { break }
+                end = e - 1
+                continue(e - 1)
+            }
+            break
+        }
+        let s = line[0..end].clone()
+        if s.is_empty() || s.starts_with("#") { continue }
+
+        let negated = false
+        let pat = s
+        if pat.starts_with("!") {
+            negated = true
+            pat = pat[1..pat.len()].clone()
+        } else if pat.starts_with("\\#") || pat.starts_with("\\!") {
+            pat = pat[1..pat.len()].clone()
+        }
+        if pat.is_empty() { continue }
+
+        let dir_only = pat.ends_with("/")
+        if dir_only {
+            pat = pat[0..(pat.len() - 1)].clone()
+        }
+        if pat.is_empty() { continue }
+
+        let anchored = false
+        if pat.starts_with("/") {
+            anchored = true
+            pat = pat[1..pat.len()].clone()
+        } else if pat.contains("/") {
+            anchored = true
+        }
+
+        m.rules.push(Rule {
+            base_dir: base_dir.clone(),
+            pattern: move pat,
+            negated,
+            dir_only,
+            anchored,
+        })
+    }
+}
+
+pub fn IgnoreMatcher.load_file(mut m: IgnoreMatcher, base_dir: str, path: str) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return }
+    m.add_lines(base_dir, text)
+}
+
+/// Glob match where `*` does not cross `/`, `?` matches any single non-`/` byte,
+/// and `**` matches across `/`.
+pub fn glob_match(pat: str, text: str) -> bool {
+    glob_rec(pat, 0, text, 0)
+}
+
+priv fn glob_rec(pat: str, pi: u64, text: str, ti: u64) -> bool {
+    let plen = pat.len()
+    let tlen = text.len()
+    if pi == plen { return ti == tlen }
+
+    // Handle `**`
+    if pi + 1 < plen && pat.byte(pi) == 42u8 && pat.byte(pi + 1) == 42u8 {
+        let next_pi = pi + 2
+        // `**/` matches zero or more path segments
+        if next_pi < plen && pat.byte(next_pi) == 47u8 {
+            if glob_rec(pat, next_pi + 1, text, ti) { return true }
+            if ti < tlen {
+                return glob_rec(pat, pi, text, ti + 1)
+            }
+            return false
+        }
+        // Trailing `**` matches anything
+        if next_pi == plen { return true }
+        for k in ti..=tlen {
+            if glob_rec(pat, next_pi, text, k) { return true }
+        }
+        return false
+    }
+
+    let pc = pat.byte(pi)
+    if pc == 42u8 { // '*'
+        // Match 0 or more non-'/' bytes
+        if glob_rec(pat, pi + 1, text, ti) { return true }
+        if ti < tlen && text.byte(ti) != 47u8 {
+            return glob_rec(pat, pi, text, ti + 1)
+        }
+        return false
+    }
+    if pc == 63u8 { // '?'
+        if ti < tlen && text.byte(ti) != 47u8 {
+            return glob_rec(pat, pi + 1, text, ti + 1)
+        }
+        return false
+    }
+    if pc == 92u8 && pi + 1 < plen { // backslash escape
+        if ti < tlen && text.byte(ti) == pat.byte(pi + 1) {
+            return glob_rec(pat, pi + 2, text, ti + 1)
+        }
+        return false
+    }
+    if ti < tlen && text.byte(ti) == pc {
+        return glob_rec(pat, pi + 1, text, ti + 1)
+    }
+    false
+}
+
+priv fn rule_matches(rule: Rule, rel_path: str, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir { return false }
+    // Zero-allocation slice for sub-path relative to rule.base_dir
+    let sub_start: u64 = if rule.base_dir.is_empty() {
+        0
+    } else {
+        let blen = rule.base_dir.len()
+        if rel_path.len() <= blen || rel_path.byte(blen) != 47u8 || !rel_path.starts_with(rule.base_dir) {
+            return false
+        }
+        blen + 1
+    }
+    let sub = rel_path[sub_start..rel_path.len()]
+    if rule.anchored {
+        return glob_rec(rule.pattern, 0, sub, 0)
+    }
+    // Unanchored: match against basename OR full sub-path (zero allocations)
+    let last_slash = sub.len()
+    for i in 0..sub.len() {
+        if sub.byte(i) == 47u8 { last_slash = i }
+    }
+    let base_start = if last_slash < sub.len() { last_slash + 1 } else { 0 }
+    let basename = sub[base_start..sub.len()]
+    glob_rec(rule.pattern, 0, basename, 0) || glob_rec(rule.pattern, 0, sub, 0)
+}
+
+pub fn IgnoreMatcher.is_ignored(m: IgnoreMatcher, rel_path: str, is_dir: bool) -> bool {
+    let ignored = false
+    for rule in m.rules {
+        if rule_matches(rule, rel_path, is_dir) {
+            ignored = !rule.negated
+        }
+    }
+    ignored
+}
+
+test "gitignore basics" {
+    let m = IgnoreMatcher.new()
+    m.add_lines("", "*.o\nbuild/\n!important.o\n/root_only.txt\ndocs/**/*.tmp\n")
+    assert m.is_ignored("foo.o", false)
+    assert m.is_ignored("src/bar.o", false)
+    assert !m.is_ignored("important.o", false)
+    assert m.is_ignored("build", true)
+    assert !m.is_ignored("build", false)
+    assert m.is_ignored("root_only.txt", false)
+    assert !m.is_ignored("sub/root_only.txt", false)
+    assert m.is_ignored("docs/a/b/c.tmp", false)
+    assert m.is_ignored("docs/x.tmp", false)
+}

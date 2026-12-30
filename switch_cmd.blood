@@ -1,0 +1,450 @@
+namespace bgit.switch_cmd
+
+pub struct SwitchOpts {
+    pub target: Option<str>
+    pub create_branch: Option<str>
+    pub force_create: bool
+    pub detach: bool
+    pub force: bool
+}
+
+priv fn resolve_committer_best_effort(
+    r: bgit.repo.Repo,
+) -> bgit.object.Identity needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    try {
+        bgit.config.resolve_identity(cfg, true)?
+    } catch {
+        _ => {
+            let now = std.sys.Clock.wall()
+            let ts: i64 = now.ns / 1_000_000_000i64
+            let off: i64 = try { std.sys.Clock.zone_offset(now)? } catch { _ => 0i64 }
+            let name = (cfg.get("user.name") ?? "").trim()
+            let email = (cfg.get("user.email") ?? "").trim()
+            bgit.object.Identity {
+                name: if name.is_empty() { "bgit" } else { name },
+                email: if email.is_empty() { "bgit@localhost" } else { email },
+                timestamp: ts,
+                tz: bgit.config.format_tz_offset(off),
+            }
+        }
+    }
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    opts: SwitchOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    if opts.create_branch.is_some() && opts.detach {
+        fail bgit.Error.Usage { msg: "options '--create' and '--detach' cannot be used together" }
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    let old_head = r.read_head()?
+    let old_oid_opt = r.resolve_ref("HEAD")?
+    let from_label = match old_head {
+        .Sym { ref_name } => {
+            if ref_name.starts_with("refs/heads/") {
+                ref_name[11..ref_name.len()].clone()
+            } else {
+                ref_name.clone()
+            }
+        }
+        .Detached { oid } => oid.to_hex()
+    }
+    let old_tree_opt: Option<bgit.oid.Oid> = match old_oid_opt {
+        .Some(h) => .Some(bgit.repo.peel_to_commit(mut store, h)?.tree)
+        .None => .None
+    }
+    let committer = resolve_committer_best_effort(r)
+
+    // Case A: switch -c / -C (checkout -b / -B)
+    if opts.create_branch is .Some(new_br) {
+        if !bgit.branch_cmd.validate_ref_name(new_br) {
+            fail bgit.Error.Usage { msg: "'$new_br' is not a valid branch name" }
+        }
+        let new_ref = "refs/heads/$new_br"
+        let already_existed = (r.resolve_ref(new_ref)?).is_some()
+        if !opts.force_create && already_existed {
+            fail bgit.Error.Usage { msg: "a branch named '$new_br' already exists" }
+        }
+        let start_spec = match opts.target {
+            .Some(t) => t.clone()
+            .None => "HEAD"
+        }
+        let target_oid = r.resolve_rev(mut store, start_spec)?
+        let target_commit = bgit.repo.peel_to_commit(mut store, target_oid)?
+
+        bgit.worktree_ops.checkout_tree_transition(
+            r,
+            mut store,
+            old_tree_opt,
+            target_commit.tree,
+            opts.force,
+            opts.force,
+        )?
+
+        let br_log = if already_existed {
+            "branch: Reset to $start_spec"
+        } else {
+            "branch: Created from $start_spec"
+        }
+        bgit.refs.update_ref(r, new_ref, target_commit.oid, .None, committer, br_log)?
+        bgit.refs.update_head_sym(
+            r,
+            new_ref,
+            old_oid_opt ?? bgit.oid.Oid.zero(),
+            target_commit.oid,
+            committer,
+            "checkout: moving from $from_label to $new_br",
+        )?
+
+        if opts.force_create && already_existed {
+            return "Switched to and reset branch '$new_br'\n"
+        }
+        return "Switched to a new branch '$new_br'\n"
+    }
+
+    // Case B: switch --detach / checkout --detach / checkout <non-branch-rev>
+    if opts.detach {
+        let spec = match opts.target {
+            .Some(t) => t.clone()
+            .None => "HEAD"
+        }
+        let target_oid = r.resolve_rev(mut store, spec)?
+        let target_commit = bgit.repo.peel_to_commit(mut store, target_oid)?
+
+        bgit.worktree_ops.checkout_tree_transition(
+            r,
+            mut store,
+            old_tree_opt,
+            target_commit.tree,
+            opts.force,
+            opts.force,
+        )?
+
+        bgit.refs.update_head_detached(
+            r,
+            old_oid_opt ?? bgit.oid.Oid.zero(),
+            target_commit.oid,
+            committer,
+            "checkout: moving from $from_label to $spec",
+        )?
+        return "HEAD is now at ${target_commit.oid.short(7)} ${target_commit.subject()}\n"
+    }
+
+    // Case C: switch to existing local branch
+    let .Some(br) = opts.target else {
+        fail bgit.Error.Usage { msg: "missing branch or commit argument" }
+    }
+    let target_ref = "refs/heads/$br"
+    let .Some(target_oid) = r.resolve_ref(target_ref)? else {
+        fail bgit.Error.NotFound { what: "branch '$br'" }
+    }
+    let target_commit = bgit.repo.peel_to_commit(mut store, target_oid)?
+
+    let already_on = match old_head {
+        .Sym { ref_name } => ref_name == target_ref
+        .Detached { .. } => false
+    }
+
+    bgit.worktree_ops.checkout_tree_transition(
+        r,
+        mut store,
+        old_tree_opt,
+        target_commit.tree,
+        opts.force,
+        opts.force,
+    )?
+
+    if already_on && !opts.force {
+        return "Already on '$br'\n"
+    }
+
+    if !already_on {
+        bgit.refs.update_head_sym(
+            r,
+            target_ref,
+            old_oid_opt ?? bgit.oid.Oid.zero(),
+            target_commit.oid,
+            committer,
+            "checkout: moving from $from_label to $br",
+        )?
+    }
+    "Switched to branch '$br'\n"
+}
+
+priv fn setup_switch_test_repo(
+    root: str,
+) -> (bgit.repo.Repo, bgit.oid.Oid, bgit.oid.Oid) needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { bgit.Error } {
+    let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+        target_dir: root.clone(),
+        bare: false,
+        initial_branch: .Some("main"),
+    })?
+    let r = bgit.repo.Repo.discover(root)?
+    std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada")
+    std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000000 +0000")
+    std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada")
+    std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0000")
+
+    try {
+        std.sys.write_text(std.path.join(root, "shared.txt"), "same\n")?
+        std.sys.write_text(std.path.join(root, "a.txt"), "main-a\n")?
+        std.sys.write_text(std.path.join(root, "only_main.txt"), "main-only\n")?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write main: $e" }
+    }
+    bgit.add_cmd.run(r, root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: ["main commit"],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    let main_oid = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+
+    // Create feature branch with add (nested dir), modify, and delete
+    let created = run(r, SwitchOpts {
+        target: .None,
+        create_branch: .Some("feature"),
+        force_create: false,
+        detach: false,
+        force: false,
+    })?
+    assert created == "Switched to a new branch 'feature'\n"
+
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(root, "nested/sub"))?
+        std.sys.write_text(std.path.join(root, "a.txt"), "feat-a\n")?
+        std.sys.write_text(std.path.join(root, "nested/sub/feat.txt"), "feat-only\n")?
+        std.sys.Fs.remove(std.path.join(root, "only_main.txt"))?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write feature: $e" }
+    }
+    bgit.add_cmd.run(r, root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: ["feature commit"],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    let feat_oid = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+    (r, main_oid, feat_oid)
+}
+
+test "switch -c and switch roundtrip adds, modifies, deletes, prunes empty dirs, and preserves unrelated dirty file" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, main_oid, feat_oid) = setup_switch_test_repo("/repo_sw_rt")?
+
+        // Already on feature -> Already on 'feature'
+        let same_msg = run(r, SwitchOpts {
+            target: .Some("feature"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        assert same_msg == "Already on 'feature'\n"
+
+        // Dirty an UNRELATED file shared.txt (identical across main and feature)
+        std.sys.write_text("/repo_sw_rt/shared.txt", "local-dirty\n")?
+
+        // Switch back to main: deletes nested/sub/feat.txt, prunes nested/sub and nested,
+        // restores only_main.txt and a.txt, and preserves local edit to shared.txt!
+        let to_main = run(r, SwitchOpts {
+            target: .Some("main"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        assert to_main == "Switched to branch 'main'\n"
+        assert (r.resolve_ref("HEAD")?) == .Some(main_oid)
+        assert (r.current_branch()?) == .Some("main")
+        assert std.sys.Fs.read_text("/repo_sw_rt/a.txt")? == "main-a\n"
+        assert std.sys.Fs.read_text("/repo_sw_rt/only_main.txt")? == "main-only\n"
+        assert std.sys.Fs.read_text("/repo_sw_rt/shared.txt")? == "local-dirty\n"
+        assert !std.sys.Fs.exists("/repo_sw_rt/nested/sub/feat.txt")?
+        assert !std.sys.Fs.exists("/repo_sw_rt/nested/sub")?
+        assert !std.sys.Fs.exists("/repo_sw_rt/nested")?
+
+        // Switch back to feature: restores nested/sub/feat.txt, removes only_main.txt, keeps shared.txt dirty
+        let to_feat = run(r, SwitchOpts {
+            target: .Some("feature"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        assert to_feat == "Switched to branch 'feature'\n"
+        assert (r.resolve_ref("HEAD")?) == .Some(feat_oid)
+        assert std.sys.Fs.read_text("/repo_sw_rt/a.txt")? == "feat-a\n"
+        assert std.sys.Fs.read_text("/repo_sw_rt/nested/sub/feat.txt")? == "feat-only\n"
+        assert !std.sys.Fs.exists("/repo_sw_rt/only_main.txt")?
+        assert std.sys.Fs.read_text("/repo_sw_rt/shared.txt")? == "local-dirty\n"
+
+        // HEAD reflog recorded checkout transitions
+        let head_log = std.sys.Fs.read_text("/repo_sw_rt/.git/logs/HEAD")?
+        assert head_log.contains("checkout: moving from feature to main")
+        assert head_log.contains("checkout: moving from main to feature")
+    }
+}
+
+test "switch refuses to clobber conflicting dirty or untracked files unless forced" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, main_oid, feat_oid) = setup_switch_test_repo("/repo_sw_guard")?
+
+        // 1. Conflicting dirty tracked file (a.txt differs between feature and main; same byte length!)
+        std.sys.write_text("/repo_sw_guard/a.txt", "edit-a\n")?
+        let blocked_dirty = try {
+            let _ = run(r, SwitchOpts {
+                target: .Some("main"),
+                create_branch: .None,
+                force_create: false,
+                detach: false,
+                force: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("Your local changes") && msg.contains("a.txt")
+            _ => false
+        }
+        assert blocked_dirty
+        assert (r.resolve_ref("HEAD")?) == .Some(feat_oid)
+        assert std.sys.Fs.read_text("/repo_sw_guard/a.txt")? == "edit-a\n"
+
+        // Restore a.txt cleanly, then create an untracked file colliding with main's only_main.txt
+        std.sys.write_text("/repo_sw_guard/a.txt", "feat-a\n")?
+        std.sys.write_text("/repo_sw_guard/only_main.txt", "untracked clash\n")?
+        let blocked_untracked = try {
+            let _ = run(r, SwitchOpts {
+                target: .Some("main"),
+                create_branch: .None,
+                force_create: false,
+                detach: false,
+                force: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("untracked working tree files") && msg.contains("only_main.txt")
+            _ => false
+        }
+        assert blocked_untracked
+        assert (r.resolve_ref("HEAD")?) == .Some(feat_oid)
+        assert std.sys.Fs.read_text("/repo_sw_guard/only_main.txt")? == "untracked clash\n"
+
+        // Force switch (-f) overwrites colliding file and succeeds
+        let forced = run(r, SwitchOpts {
+            target: .Some("main"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: true,
+        })?
+        assert forced == "Switched to branch 'main'\n"
+        assert (r.resolve_ref("HEAD")?) == .Some(main_oid)
+        assert std.sys.Fs.read_text("/repo_sw_guard/only_main.txt")? == "main-only\n"
+    }
+}
+
+test "switch --detach, -C reset branch, existing branch rejection, and invalid branch name" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, main_oid, feat_oid) = setup_switch_test_repo("/repo_sw_det")?
+
+        // Detach at main commit
+        let det_msg = run(r, SwitchOpts {
+            target: .Some("main"),
+            create_branch: .None,
+            force_create: false,
+            detach: true,
+            force: false,
+        })?
+        assert det_msg == "HEAD is now at ${main_oid.short(7)} main commit\n"
+        assert (r.current_branch()?) is .None
+        assert (r.resolve_ref("HEAD")?) == .Some(main_oid)
+        assert std.sys.Fs.read_text("/repo_sw_det/a.txt")? == "main-a\n"
+        assert std.sys.Fs.read_text("/repo_sw_det/only_main.txt")? == "main-only\n"
+
+        // -c on existing branch without force_create fails
+        let exists_err = try {
+            let _ = run(r, SwitchOpts {
+                target: .None,
+                create_branch: .Some("feature"),
+                force_create: false,
+                detach: false,
+                force: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("already exists")
+            _ => false
+        }
+        assert exists_err
+
+        // -C resets existing branch feature to current detached HEAD (main_oid)
+        let reset_br = run(r, SwitchOpts {
+            target: .None,
+            create_branch: .Some("feature"),
+            force_create: true,
+            detach: false,
+            force: false,
+        })?
+        assert reset_br == "Switched to and reset branch 'feature'\n"
+        assert (r.current_branch()?) == .Some("feature")
+        assert (r.resolve_ref("refs/heads/feature")?) == .Some(main_oid)
+        assert (r.resolve_ref("refs/heads/feature")?) != .Some(feat_oid)
+
+        // Invalid branch name fails validation
+        let bad_name = try {
+            let _ = run(r, SwitchOpts {
+                target: .None,
+                create_branch: .Some("bad..name"),
+                force_create: false,
+                detach: false,
+                force: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("not a valid branch name")
+            _ => false
+        }
+        assert bad_name
+    }
+}

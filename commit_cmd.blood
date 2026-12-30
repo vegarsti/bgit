@@ -1,0 +1,743 @@
+namespace bgit.commit_cmd
+
+pub struct CommitOpts {
+    pub messages: Vec<str>    // one or more -m values (joined with "\n\n")
+    pub all: bool             // -a / --all
+    pub amend: bool           // --amend
+    pub allow_empty: bool     // --allow-empty
+    pub no_verify: bool       // --no-verify / -n
+    pub trailers: Vec<str>    // --trailer "Key: Value"
+}
+
+priv fn is_trailer_token_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+}
+
+priv fn is_trailer_line(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && is_trailer_token_char(line.byte(i)) {
+        i = i + 1
+    }
+    i > 0 && i < n && line.byte(i) == 58u8 // ':'
+}
+
+priv fn is_continuation_line(line: str) -> bool {
+    if line.len() == 0 { return false }
+    let b0 = line.byte(0)
+    b0 == 32u8 || b0 == 9u8
+}
+
+priv fn normalize_trailer(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    let eq_pos: Option<u64> = .None
+    let colon_pos: Option<u64> = .None
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 61u8 && eq_pos.is_none() { // '='
+            eq_pos = .Some(i)
+        } else if b == 58u8 && colon_pos.is_none() { // ':'
+            colon_pos = .Some(i)
+        }
+    }
+    if eq_pos is .Some(eq) {
+        let eq_before_colon = match colon_pos {
+            .Some(c) => eq < c
+            .None => true
+        }
+        if eq_before_colon && eq > 0 {
+            let key = t[0..eq].trim()
+            let val = t[(eq + 1)..t.len()].trim()
+            if !key.is_empty() {
+                if val.is_empty() {
+                    return "${key}:"
+                }
+                return "${key}: ${val}"
+            }
+        }
+    }
+    t
+}
+
+pub fn apply_trailers(message: str, trailers: [str]) -> str {
+    let base = if message.is_empty() {
+        ""
+    } else if message.ends_with("\n") {
+        message.clone()
+    } else {
+        "${message}\n"
+    }
+    if trailers.len() == 0 {
+        return base
+    }
+
+    let normalized: Vec<str> = []
+    for raw in trailers {
+        let norm = normalize_trailer(raw)
+        if !norm.is_empty() {
+            normalized.push(move norm)
+        }
+    }
+    if normalized.len() == 0 {
+        return base
+    }
+
+    let lines = base.lines()
+    let last_non_empty: Option<u64> = .None
+    for i in 0..lines.len() {
+        if !lines[i].trim().is_empty() {
+            last_non_empty = .Some(i)
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(base.len() + normalized.len() * 32 + 8)
+    let .Some(end_idx) = last_non_empty else {
+        for t in normalized {
+            out.push_str(t)
+            out.push_byte(10u8)
+        }
+        return out.to_str() ?? base
+    }
+
+    let para_start: u64 = end_idx
+    while para_start > 0 && !lines[para_start - 1].trim().is_empty() {
+        para_start = para_start - 1
+    }
+
+    let has_earlier_para = false
+    for i in 0..para_start {
+        if !lines[i].trim().is_empty() {
+            has_earlier_para = true
+            break
+        }
+    }
+
+    let is_trailer_block = has_earlier_para && is_trailer_line(lines[para_start])
+    if is_trailer_block {
+        for i in (para_start + 1)..(end_idx + 1) {
+            let ln = lines[i]
+            if !is_trailer_line(ln) && !is_continuation_line(ln) {
+                is_trailer_block = false
+                break
+            }
+        }
+    }
+
+    for i in 0..(end_idx + 1) {
+        out.push_str(lines[i])
+        out.push_byte(10u8)
+    }
+    if !is_trailer_block {
+        out.push_byte(10u8)
+    }
+    for t in normalized {
+        out.push_str(t)
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? base
+}
+
+priv fn first_line_subject(msg: str) -> str {
+    let nl = try { msg.find("\n")? } catch { _ => return msg.trim() }
+    msg[0..nl].trim()
+}
+
+priv fn run_hook(
+    r: bgit.repo.Repo,
+    cfg: bgit.config.GitConfig,
+    hook_name: str,
+    hook_args: [str],
+) -> Option<u8> needs { std.sys.Fs, std.sys.Process } {
+    let hooks_dir = match cfg.get("core.hookspath") {
+        .Some(p) => {
+            let trimmed = p.trim()
+            if trimmed.is_empty() {
+                std.path.join(r.common_dir, "hooks")
+            } else if trimmed.starts_with("/") {
+                trimmed
+            } else {
+                std.path.join(r.root, trimmed)
+            }
+        }
+        .None => std.path.join(r.common_dir, "hooks")
+    }
+    let hook_path = std.path.join(hooks_dir, hook_name)
+    let st = try { std.sys.Fs.stat(hook_path)? } catch { _ => return .None }
+    if st.kind != .File || (st.mode & 0o111u16) == 0u16 {
+        return .None
+    }
+
+    let argv: Vec<std.bytes.Bytes> = []
+    argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(hook_path)))
+    for a in hook_args {
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a)))
+    }
+    let cmd = std.sys.RawCommand {
+        argv: move argv,
+        cwd: r.root.clone(),
+        env: .None,
+        raw_win_args: .None,
+    }
+    let exit = try {
+        std.sys.run_raw_inherit(cmd, std.sys.SpawnOptions {
+            stdin: .Inherit,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+    } catch {
+        _ => return .Some(1u8)
+    }
+    match exit {
+        .Code { code } => .Some(code)
+        .Signal { number } => {
+            let code: u8 = if number <= 127u8 { 128u8 + number } else { 255u8 }
+            .Some(code)
+        }
+        .Unknown => .Some(1u8)
+    }
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    opts: CommitOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { bgit.Error } {
+    // 1. Load git configuration
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+
+    // 2. If -a / --all, stage modified/deleted tracked files
+    if opts.all {
+        bgit.add_cmd.run(r, r.root, bgit.add_cmd.AddOpts {
+            all: false,
+            update: true,
+            force: false,
+            paths: [],
+        })?
+    }
+
+    // 3. Run pre-commit hook unless --no-verify
+    if !opts.no_verify {
+        let no_args: Vec<str> = []
+        if run_hook(r, cfg, "pre-commit", no_args.view_of()) is .Some(code) && code != 0u8 {
+            fail bgit.Error.HookFailed { hook: "pre-commit", code }
+        }
+    }
+
+    // 4. Read index (entries + cache tree)
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+
+    // 5. Open object store
+    let store = r.object_store()
+    defer store.close()
+
+    // 6. Build tree from index
+    let (tree_oid, new_ct) = bgit.index.build_tree_from_index(
+        mut store,
+        parsed.entries.view_of(),
+        parsed.cache_tree,
+    )?
+
+    // 7. Resolve current HEAD, parents, amend state, and MERGE_HEAD
+    let head_oid_opt = r.resolve_ref("HEAD")?
+    let parents: Vec<bgit.oid.Oid> = []
+    let prev_tree: Option<bgit.oid.Oid> = .None
+    let amend_author: Option<bgit.object.Identity> = .None
+    let amend_msg: Option<str> = .None
+    let is_root = false
+
+    if opts.amend {
+        let .Some(h) = head_oid_opt else {
+            fail bgit.Error.Usage { msg: "You have nothing to amend." }
+        }
+        let prev = bgit.repo.peel_to_commit(mut store, h)?
+        is_root = prev.parents.len() == 0
+        if prev.parents.len() > 0 {
+            prev_tree = .Some(bgit.repo.peel_to_commit(mut store, prev.parents[0])?.tree)
+        }
+        parents = move prev.parents
+        amend_author = .Some(move prev.author)
+        amend_msg = .Some(move prev.message)
+    } else {
+        if head_oid_opt is .Some(h) {
+            parents.push(h)
+            prev_tree = .Some(bgit.repo.peel_to_commit(mut store, h)?.tree)
+        } else {
+            is_root = true
+        }
+        let merge_head_path = std.path.join(r.git_dir, "MERGE_HEAD")
+        let has_merge_head = try { std.sys.Fs.exists(merge_head_path)? } catch { _ => false }
+        if has_merge_head {
+            let mh_text = try {
+                std.sys.Fs.read_text(merge_head_path)?
+            } catch {
+                _ => fail bgit.Error.Io { msg: "read $merge_head_path" }
+            }
+            for line in mh_text.lines() {
+                let t = line.trim()
+                if !t.is_empty() {
+                    parents.push(bgit.oid.Oid.from_hex(t)?)
+                }
+            }
+        }
+    }
+
+    // Empty-commit guard (merge commits with >1 parents are never considered empty)
+    if !opts.allow_empty && !opts.amend && parents.len() <= 1 {
+        if prev_tree == .Some(tree_oid) {
+            fail bgit.Error.NothingToCommit { msg: "nothing to commit, working tree clean" }
+        }
+        if is_root && parsed.entries.len() == 0 {
+            fail bgit.Error.NothingToCommit {
+                msg: "nothing to commit (create/copy files and use \"git add\" to track)",
+            }
+        }
+    }
+
+    // 8. Build commit message and apply trailers
+    let msg = if opts.messages.len() > 0 {
+        std.text.join(opts.messages, "\n\n")
+    } else if opts.amend {
+        match move amend_msg {
+            .Some(m) => m
+            .None => fail bgit.Error.Usage { msg: "commit message required (-m)" }
+        }
+    } else {
+        fail bgit.Error.Usage { msg: "commit message required (-m)" }
+    }
+    if msg.trim().is_empty() {
+        fail bgit.Error.Usage { msg: "Aborting commit due to empty commit message." }
+    }
+    msg = apply_trailers(msg, opts.trailers.view_of())
+
+    // 9. Write COMMIT_EDITMSG, run commit-msg hook, and re-read in case hook edited it
+    let editmsg_path = std.path.join(r.git_dir, "COMMIT_EDITMSG")
+    try {
+        std.sys.Fs.write_atomic(editmsg_path, std.bytes.of_str(msg).view_of())?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write $editmsg_path: $e" }
+    }
+    if !opts.no_verify {
+        let hook_args: Vec<str> = [editmsg_path.clone()]
+        if run_hook(r, cfg, "commit-msg", hook_args.view_of()) is .Some(code) && code != 0u8 {
+            fail bgit.Error.HookFailed { hook: "commit-msg", code }
+        }
+    }
+    msg = try {
+        std.sys.Fs.read_text(editmsg_path)?
+    } catch {
+        _ => fail bgit.Error.Io { msg: "read $editmsg_path" }
+    }
+    if msg.trim().is_empty() {
+        fail bgit.Error.Usage { msg: "Aborting commit due to empty commit message." }
+    }
+    if !msg.ends_with("\n") {
+        msg = "${msg}\n"
+    }
+
+    // 10. Resolve identities
+    let committer = bgit.config.resolve_identity(cfg, true)?
+    let author = if opts.amend {
+        match move amend_author {
+            .Some(a) => a
+            .None => bgit.config.resolve_identity(cfg, false)?
+        }
+    } else {
+        bgit.config.resolve_identity(cfg, false)?
+    }
+
+    // 11. Format & write commit object
+    let commit_bytes = bgit.object.format_commit_bytes(
+        tree_oid,
+        parents.view_of(),
+        author,
+        committer,
+        msg,
+    )
+    let new_oid = store.write(.Commit, commit_bytes.view_of())?
+
+    // 12. Compute subject and update HEAD / branch ref + reflogs
+    let subject = first_line_subject(msg)
+    let reflog_msg = if opts.amend {
+        "commit (amend): $subject"
+    } else if is_root {
+        "commit (initial): $subject"
+    } else {
+        "commit: $subject"
+    }
+    let expected_old = head_oid_opt ?? bgit.oid.Oid.zero()
+    bgit.refs.update_head_commit(r, new_oid, .Some(expected_old), committer, reflog_msg)?
+
+    // 13. Write back updated index with fresh TREE cache
+    bgit.index.write_index(r.git_dir, parsed.entries.view_of(), .Some(move new_ct))?
+
+    // 14. Best-effort cleanup of MERGE_HEAD / MERGE_MSG
+    let _ = try std.sys.Fs.remove(std.path.join(r.git_dir, "MERGE_HEAD"))
+    let _ = try std.sys.Fs.remove(std.path.join(r.git_dir, "MERGE_MSG"))
+
+    // 15. Best-effort post-commit hook
+    let post_args: Vec<str> = []
+    let _ = run_hook(r, cfg, "post-commit", post_args.view_of())
+
+    // 16. Format summary line matching Git
+    let branch = match r.current_branch()? {
+        .Some(b) => b
+        .None => "detached HEAD"
+    }
+    let root_tag = if is_root { " (root-commit)" } else { "" }
+    "[${branch}${root_tag} ${new_oid.short(7)}] ${subject}\n"
+}
+
+priv fn make_test_index_entry(path: str, oid: bgit.oid.Oid, mode: u32) -> bgit.index.IndexEntry {
+    bgit.index.IndexEntry {
+        ctime_s: 0u32,
+        ctime_ns: 0u32,
+        mtime_s: 0u32,
+        mtime_ns: 0u32,
+        dev: 0u32,
+        ino: 0u32,
+        mode,
+        uid: 0u32,
+        gid: 0u32,
+        file_size: 0u32,
+        oid,
+        flags: 0u16,
+        stage: 0u8,
+        path: path.clone(),
+    }
+}
+
+priv fn read_commit_for_test(
+    r: bgit.repo.Repo,
+    oid: bgit.oid.Oid,
+) -> bgit.object.Commit needs { std.sys.Fs } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+    bgit.repo.peel_to_commit(mut store, oid)?
+}
+
+test "apply_trailers fresh block, append to existing block, and Key=Value normalization" {
+    let empty: Vec<str> = []
+    assert apply_trailers("", empty.view_of()) == ""
+    assert apply_trailers("initial commit", empty.view_of()) == "initial commit\n"
+    assert apply_trailers("initial commit\n", empty.view_of()) == "initial commit\n"
+
+    // Fresh trailer block after plain subject
+    let t1: Vec<str> = ["Pi-Session: sess-1"]
+    assert apply_trailers("initial commit", t1.view_of()) == "initial commit\n\nPi-Session: sess-1\n"
+
+    // Conventional commit subject with ':' is NOT mistaken for a trailer block
+    assert apply_trailers("feat: add commit", t1.view_of()) == "feat: add commit\n\nPi-Session: sess-1\n"
+
+    // Body paragraph before trailers gets separated by blank line
+    assert apply_trailers("feat: add commit\n\nExplain why.\n", t1.view_of())
+        == "feat: add commit\n\nExplain why.\n\nPi-Session: sess-1\n"
+
+    // Append directly to existing trailer block (no duplicate blank line)
+    let existing = "feat: add commit\n\nCo-authored-by: Ada <ada@ex.org>\n"
+    assert apply_trailers(existing, t1.view_of())
+        == "feat: add commit\n\nCo-authored-by: Ada <ada@ex.org>\nPi-Session: sess-1\n"
+
+    // Trailing blank line after existing trailer block does not produce duplicate blank line
+    let existing_trailing_nl = "feat: add commit\n\nPi-Session: sess-0\n\n"
+    assert apply_trailers(existing_trailing_nl, t1.view_of())
+        == "feat: add commit\n\nPi-Session: sess-0\nPi-Session: sess-1\n"
+
+    // Existing trailer block with continuation line
+    let with_cont = "feat: add commit\n\nSigned-off-by: Ada\n  <ada@ex.org>\n"
+    assert apply_trailers(with_cont, t1.view_of())
+        == "feat: add commit\n\nSigned-off-by: Ada\n  <ada@ex.org>\nPi-Session: sess-1\n"
+
+    // Normalize Key=Value only when '=' precedes any ':'
+    let eq_trailers: Vec<str> = [
+        "Signed-off-by=Ada <ada@ex.org>",
+        "Ref=foo:bar",
+        "Link: https://example.org?a=1",
+    ]
+    assert apply_trailers("feat: normalize", eq_trailers.view_of())
+        == "feat: normalize\n\nSigned-off-by: Ada <ada@ex.org>\nRef: foo:bar\nLink: https://example.org?a=1\n"
+}
+
+test "commit initial, nothing-to-commit, second commit, amend, and fresh CacheTree" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        std.sys.Fs.make_dir_all("/repo/.git/refs/heads")?
+        std.sys.Fs.make_dir_all("/repo/.git/objects")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.git/config", "[user]\n\tname = Config User\n\temail = cfg@ex.org\n")?
+
+        std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada Lovelace")
+        std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+        std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000000 +0100")
+        std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada Lovelace")
+        std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+        std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0100")
+
+        let r = bgit.repo.Repo {
+            root: "/repo",
+            git_dir: "/repo/.git",
+            common_dir: "/repo/.git",
+        }
+
+        // Empty unborn repo fails with NothingToCommit
+        let empty_root_err = try {
+            let _ = run(r, CommitOpts {
+                messages: ["feat: initial"],
+                all: false,
+                amend: false,
+                allow_empty: false,
+                no_verify: false,
+                trailers: [],
+            })?
+            false
+        } catch {
+            bgit.Error.NothingToCommit { msg } => msg.contains("nothing to commit")
+            _ => false
+        }
+        assert empty_root_err
+
+        // Amending on unborn repo fails with Usage
+        let amend_unborn_err = try {
+            let _ = run(r, CommitOpts {
+                messages: ["amend nothing"],
+                all: false,
+                amend: true,
+                allow_empty: false,
+                no_verify: false,
+                trailers: [],
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("nothing to amend")
+            _ => false
+        }
+        assert amend_unborn_err
+
+        // Stage one file without a CacheTree, then create initial commit
+        let b1 = bgit.object.write_loose_object(
+            r.objects_dir(),
+            .Blob,
+            std.bytes.of_str("hello\n").view_of(),
+        )?
+        let entries1: Vec<bgit.index.IndexEntry> = [
+            make_test_index_entry("src/a.txt", b1, 0o100644u32),
+        ]
+        bgit.index.write_index(r.git_dir, entries1.view_of(), .None)?
+
+        let out1 = run(r, CommitOpts {
+            messages: ["feat: initial"],
+            all: false,
+            amend: false,
+            allow_empty: false,
+            no_verify: false,
+            trailers: ["Pi-Session=sess-1"],
+        })?
+        let head1 = r.resolve_ref("HEAD")?
+        assert head1.is_some()
+        let c1_oid = head1 ?? bgit.oid.Oid.zero()
+        assert out1 == "[main (root-commit) ${c1_oid.short(7)}] feat: initial\n"
+
+        let c1 = read_commit_for_test(r, c1_oid)?
+        assert c1.parents.len() == 0
+        assert c1.author.name == "Ada Lovelace"
+        assert c1.author.email == "ada@ex.org"
+        assert c1.author.timestamp == 1700000000
+        assert c1.author.tz == "+0100"
+        assert c1.message == "feat: initial\n\nPi-Session: sess-1\n"
+        assert std.sys.Fs.read_text("/repo/.git/COMMIT_EDITMSG")? == "feat: initial\n\nPi-Session: sess-1\n"
+        assert std.sys.Fs.read_text("/repo/.git/logs/HEAD")?.contains("commit (initial): feat: initial")
+
+        // Verify fresh CacheTree written back to .git/index
+        let idx1 = bgit.index.read_index_full(r.git_dir)?
+        assert idx1.cache_tree.is_some()
+        if idx1.cache_tree is .Some(ct1) {
+            assert ct1.name == ""
+            assert ct1.entry_count == 1
+            assert ct1.oid == .Some(c1.tree)
+            assert ct1.children.len() == 1
+            assert ct1.children[0].name == "src"
+        }
+
+        // Committing again with unchanged tree fails with NothingToCommit
+        let clean_err = try {
+            let _ = run(r, CommitOpts {
+                messages: ["chore: nothing"],
+                all: false,
+                amend: false,
+                allow_empty: false,
+                no_verify: false,
+                trailers: [],
+            })?
+            false
+        } catch {
+            bgit.Error.NothingToCommit { msg } => msg == "nothing to commit, working tree clean"
+            _ => false
+        }
+        assert clean_err
+
+        // Stage a second file and make a second commit with two -m paragraphs + trailer
+        let b2 = bgit.object.write_loose_object(
+            r.objects_dir(),
+            .Blob,
+            std.bytes.of_str("# bgit\n").view_of(),
+        )?
+        let entries2: Vec<bgit.index.IndexEntry> = [
+            make_test_index_entry("README.md", b2, 0o100644u32),
+            make_test_index_entry("src/a.txt", b1, 0o100644u32),
+        ]
+        bgit.index.write_index(r.git_dir, entries2.view_of(), .None)?
+
+        let out2 = run(r, CommitOpts {
+            messages: ["docs: add readme", "Explain usage."],
+            all: false,
+            amend: false,
+            allow_empty: false,
+            no_verify: false,
+            trailers: ["Pi-Session: sess-1"],
+        })?
+        let head2 = r.resolve_ref("HEAD")?
+        assert head2.is_some()
+        let c2_oid = head2 ?? bgit.oid.Oid.zero()
+        assert c2_oid != c1_oid
+        assert out2 == "[main ${c2_oid.short(7)}] docs: add readme\n"
+
+        let c2 = read_commit_for_test(r, c2_oid)?
+        assert c2.parents.len() == 1 && c2.parents[0] == c1_oid
+        assert c2.message == "docs: add readme\n\nExplain usage.\n\nPi-Session: sess-1\n"
+
+        let idx2 = bgit.index.read_index_full(r.git_dir)?
+        assert idx2.cache_tree.is_some()
+        if idx2.cache_tree is .Some(ct2) {
+            assert ct2.name == "" && ct2.entry_count == 2 && ct2.oid == .Some(c2.tree)
+        }
+
+        // Amend second commit under a different committer/author env, keeping original author and appending trailer
+        std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Grace Hopper")
+        std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "grace@ex.org")
+        std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000500 -0500")
+        std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Grace Hopper")
+        std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "grace@ex.org")
+        std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000500 -0500")
+
+        let out3 = run(r, CommitOpts {
+            messages: [],
+            all: false,
+            amend: true,
+            allow_empty: false,
+            no_verify: false,
+            trailers: ["Pi-Session: sess-2"],
+        })?
+        let head3 = r.resolve_ref("HEAD")?
+        assert head3.is_some()
+        let c3_oid = head3 ?? bgit.oid.Oid.zero()
+        assert c3_oid != c2_oid
+        assert out3 == "[main ${c3_oid.short(7)}] docs: add readme\n"
+
+        let c3 = read_commit_for_test(r, c3_oid)?
+        assert c3.parents.len() == 1 && c3.parents[0] == c1_oid
+        assert c3.author.name == "Ada Lovelace"
+        assert c3.author.email == "ada@ex.org"
+        assert c3.author.timestamp == 1700000000
+        assert c3.author.tz == "+0100"
+        assert c3.committer.name == "Grace Hopper"
+        assert c3.committer.email == "grace@ex.org"
+        assert c3.committer.timestamp == 1700000500
+        assert c3.committer.tz == "-0500"
+        assert c3.message == "docs: add readme\n\nExplain usage.\n\nPi-Session: sess-1\nPi-Session: sess-2\n"
+        assert std.sys.Fs.read_text("/repo/.git/logs/HEAD")?.contains("commit (amend): docs: add readme")
+
+        let idx3 = bgit.index.read_index_full(r.git_dir)?
+        assert idx3.cache_tree.is_some()
+        if idx3.cache_tree is .Some(ct3) {
+            assert ct3.name == "" && ct3.entry_count == 2 && ct3.oid == .Some(c3.tree)
+        }
+    }
+}
+
+test "commit allow-empty, detached HEAD, and MERGE_HEAD cleanup" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        std.sys.Fs.make_dir_all("/repo/.git/refs/heads")?
+        std.sys.Fs.make_dir_all("/repo/.git/objects")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.git/config", "[user]\n\tname = Ada\n\temail = ada@ex.org\n")?
+
+        let r = bgit.repo.Repo {
+            root: "/repo",
+            git_dir: "/repo/.git",
+            common_dir: "/repo/.git",
+        }
+
+        // Initial commit with --allow-empty on empty index
+        let out1 = run(r, CommitOpts {
+            messages: ["root empty"],
+            all: false,
+            amend: false,
+            allow_empty: true,
+            no_verify: false,
+            trailers: [],
+        })?
+        let head1 = r.resolve_ref("HEAD")?
+        assert head1.is_some()
+        let c1_oid = head1 ?? bgit.oid.Oid.zero()
+        assert out1 == "[main (root-commit) ${c1_oid.short(7)}] root empty\n"
+
+        // Missing -m message on normal commit fails with Usage
+        let missing_msg_err = try {
+            let _ = run(r, CommitOpts {
+                messages: [],
+                all: false,
+                amend: false,
+                allow_empty: true,
+                no_verify: false,
+                trailers: [],
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("commit message required")
+            _ => false
+        }
+        assert missing_msg_err
+
+        // Detach HEAD to c1_oid and test detached summary + MERGE_HEAD multi-parent + cleanup
+        std.sys.write_text("/repo/.git/HEAD", "${c1_oid.to_hex()}\n")?
+        let merge_parent = bgit.oid.Oid.from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+        std.sys.write_text("/repo/.git/MERGE_HEAD", "${merge_parent.to_hex()}\n")?
+        std.sys.write_text("/repo/.git/MERGE_MSG", "Merge branch 'feature'\n")?
+
+        let out2 = run(r, CommitOpts {
+            messages: ["merge feature"],
+            all: false,
+            amend: false,
+            allow_empty: false,
+            no_verify: false,
+            trailers: [],
+        })?
+        let head2 = r.resolve_ref("HEAD")?
+        assert head2.is_some()
+        let c2_oid = head2 ?? bgit.oid.Oid.zero()
+        assert out2 == "[detached HEAD ${c2_oid.short(7)}] merge feature\n"
+
+        let c2 = read_commit_for_test(r, c2_oid)?
+        assert c2.parents.len() == 2
+        assert c2.parents[0] == c1_oid
+        assert c2.parents[1] == merge_parent
+        assert !std.sys.Fs.exists("/repo/.git/MERGE_HEAD")?
+        assert !std.sys.Fs.exists("/repo/.git/MERGE_MSG")?
+    }
+}

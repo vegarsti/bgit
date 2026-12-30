@@ -1,0 +1,1346 @@
+namespace bgit.pack_write
+
+priv struct CommitInfo {
+    oid: bgit.oid.Oid
+    tree: bgit.oid.Oid
+    parents: Vec<bgit.oid.Oid>
+    commit_ts: i64
+}
+
+priv struct FrontierItem {
+    info: CommitInfo
+    seq: u64
+}
+
+priv fn hex_nibble_byte(c: u8) -> u8 fails { bgit.Error } {
+    if c >= 48u8 && c <= 57u8 { return c - 48u8 }
+    if c >= 97u8 && c <= 102u8 { return c - 97u8 + 10u8 }
+    if c >= 65u8 && c <= 70u8 { return c - 65u8 + 10u8 }
+    fail bgit.Error.BadOid { text: "non-hex character in commit header" }
+}
+
+priv fn oid_from_hex_bytes(data: [u8], off: u64) -> bgit.oid.Oid fails { bgit.Error } {
+    if off + 40 > data.len {
+        fail bgit.Error.BadOid { text: "truncated 40-byte hex oid" }
+    }
+    let b: [u8; 20] = [0u8; 20]
+    for i in 0..20u64 {
+        let hi = hex_nibble_byte(data[off + i * 2])?
+        let lo = hex_nibble_byte(data[off + i * 2 + 1])?
+        b[i] = (hi << 4) | lo
+    }
+    bgit.oid.Oid { bytes: b }
+}
+
+priv fn parse_ascii_i64(data: [u8], start: u64, end: u64) -> i64 {
+    let neg = false
+    let pos = start
+    if pos < end && data[pos] == 45u8 {
+        neg = true
+        pos = pos + 1
+    }
+    let acc: i64 = 0
+    for i in pos..end {
+        let b = data[i]
+        if b < 48u8 || b > 57u8 { break }
+        acc = acc * 10 + (b - 48u8).to_i64()
+    }
+    if neg { -acc } else { acc }
+}
+
+priv fn parse_commit_info(oid: bgit.oid.Oid, data: [u8]) -> CommitInfo fails { bgit.Error } {
+    let tree = bgit.oid.Oid.zero()
+    let parents: Vec<bgit.oid.Oid> = []
+    let commit_ts: i64 = 0
+    let pos: u64 = 0
+
+    loop () {
+        if pos >= data.len { break }
+        if data[pos] == 10u8 { break }
+        let nl = pos
+        loop (k: u64 = pos) {
+            if k >= data.len { nl = data.len; break }
+            if data[k] == 10u8 { nl = k; break }
+            continue(k + 1)
+        }
+        let line_len = nl - pos
+        // "tree " (5 bytes + 40 hex = 45)
+        if line_len >= 45
+            && data[pos] == 116u8 && data[pos + 1] == 114u8 && data[pos + 2] == 101u8
+            && data[pos + 3] == 101u8 && data[pos + 4] == 32u8
+        {
+            tree = oid_from_hex_bytes(data, pos + 5)?
+        } else if line_len >= 47
+            && data[pos] == 112u8 && data[pos + 1] == 97u8 && data[pos + 2] == 114u8
+            && data[pos + 3] == 101u8 && data[pos + 4] == 110u8 && data[pos + 5] == 116u8
+            && data[pos + 6] == 32u8
+        {
+            // "parent " (7 bytes + 40 hex = 47)
+            parents.push(oid_from_hex_bytes(data, pos + 7)?)
+        } else if line_len >= 10
+            && data[pos] == 99u8 && data[pos + 1] == 111u8 && data[pos + 2] == 109u8
+            && data[pos + 3] == 109u8 && data[pos + 4] == 105u8 && data[pos + 5] == 116u8
+            && data[pos + 6] == 116u8 && data[pos + 7] == 101u8 && data[pos + 8] == 114u8
+            && data[pos + 9] == 32u8
+        {
+            // "committer " -> find '>' then parse unix timestamp
+            let gt = pos + 10
+            loop (k: u64 = pos + 10) {
+                if k >= nl { gt = nl; break }
+                if data[k] == 62u8 { gt = k; break }
+                continue(k + 1)
+            }
+            let ts_start = gt + 1
+            loop () {
+                if ts_start < nl && data[ts_start] == 32u8 {
+                    ts_start = ts_start + 1
+                    continue()
+                }
+                break
+            }
+            commit_ts = parse_ascii_i64(data, ts_start, nl)
+        }
+        pos = if nl < data.len { nl + 1 } else { data.len }
+        continue()
+    }
+
+    CommitInfo { oid, tree, parents, commit_ts }
+}
+
+priv fn read_commit_info(
+    mut store: bgit.object.ObjectStore,
+    oid: bgit.oid.Oid,
+) -> CommitInfo needs { std.sys.Fs } fails { bgit.Error } {
+    let raw = store.read(oid)?
+    if raw.kind != .Commit {
+        fail bgit.Error.BadObject { msg: "expected commit ${oid.to_hex()}, got ${raw.kind.name()}" }
+    }
+    parse_commit_info(oid, raw.data.view_of())?
+}
+
+/// Recursively collect trees and blobs reachable from `new_tree_oid` that differ from `old_tree_opt`
+/// and are not already in `have_objs` or `to_send_set`. Never reads submodule gitlinks (`0o160000`).
+priv fn collect_tree_diff(
+    mut store: bgit.object.ObjectStore,
+    old_tree_opt: Option<bgit.oid.Oid>,
+    new_tree_oid: bgit.oid.Oid,
+    have_objs: Set<bgit.oid.Oid>,
+    mut to_send_set: Set<bgit.oid.Oid>,
+    mut to_send: Vec<bgit.oid.Oid>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    if have_objs.contains(new_tree_oid) || to_send_set.contains(new_tree_oid) {
+        return
+    }
+    if old_tree_opt is .Some(old_oid) {
+        if old_oid == new_tree_oid {
+            return
+        }
+    }
+
+    let _ = to_send_set.insert(new_tree_oid)
+    to_send.push(new_tree_oid)
+
+    let new_raw = store.read(new_tree_oid)?
+    if new_raw.kind != .Tree {
+        fail bgit.Error.BadObject { msg: "expected tree ${new_tree_oid.to_hex()}, got ${new_raw.kind.name()}" }
+    }
+    let new_entries = bgit.object.parse_tree(new_raw.data.view_of())?
+
+    let old_map = Map.new<str, bgit.object.TreeEntry>()
+    if old_tree_opt is .Some(old_oid) {
+        let old_raw = store.read(old_oid)?
+        if old_raw.kind == .Tree {
+            let old_entries = bgit.object.parse_tree(old_raw.data.view_of())?
+            for oe in move old_entries {
+                old_map.insert(oe.name.clone(), move oe)
+            }
+        }
+    }
+
+    for ne in new_entries {
+        // NEVER try to read submodule gitlink (0o160000) entries from ObjectStore!
+        if ne.mode == 0o160000u32 { continue }
+        let old_entry_opt = old_map.lookup(ne.name)
+        if ne.is_dir() {
+            let old_sub: Option<bgit.oid.Oid> = match old_entry_opt {
+                .Some(oe) => if oe.is_dir() { .Some(oe.oid) } else { .None }
+                .None => .None
+            }
+            collect_tree_diff(mut store, old_sub, ne.oid, have_objs, mut to_send_set, mut to_send)?
+        } else {
+            let same_in_old = match old_entry_opt {
+                .Some(oe) => !oe.is_dir() && oe.mode != 0o160000u32 && oe.oid == ne.oid
+                .None => false
+            }
+            if !same_in_old && !have_objs.contains(ne.oid) && !to_send_set.contains(ne.oid) {
+                let _ = to_send_set.insert(ne.oid)
+                to_send.push(ne.oid)
+            }
+        }
+    }
+}
+
+/// Propagate `have` marking across any already-popped want commits reachable from `start_oid`.
+priv fn mark_have_cascade(
+    start_oid: bgit.oid.Oid,
+    popped_wants: Map<bgit.oid.Oid, CommitInfo>,
+    mut have_commits: Set<bgit.oid.Oid>,
+    mut have_objs: Set<bgit.oid.Oid>,
+    mut in_frontier_as_want: Set<bgit.oid.Oid>,
+) {
+    let stack: Vec<bgit.oid.Oid> = [start_oid]
+    loop () {
+        if stack.len() == 0 { break }
+        let cur = try { stack.pop()? } catch { _ => break }
+        if have_commits.contains(cur) { continue() }
+        let _ = have_commits.insert(cur)
+        let _ = have_objs.insert(cur)
+        let _ = in_frontier_as_want.remove(cur)
+        if popped_wants.get_view(cur) is .Some(info) {
+            let _ = have_objs.insert(info.tree)
+            for gp in info.parents {
+                if !have_commits.contains(gp) {
+                    stack.push(gp)
+                }
+            }
+        }
+        continue()
+    }
+}
+
+/// Collect all object OIDs reachable from `want_oids` (commits, trees, blobs, tags)
+/// that are NOT reachable from `have_oids`.
+pub fn collect_objects_to_send(
+    mut store: bgit.object.ObjectStore,
+    want_oids: [bgit.oid.Oid],
+    have_oids: [bgit.oid.Oid],
+) -> Vec<bgit.oid.Oid> needs { std.sys.Fs } fails { bgit.Error } {
+    let have_objs = Set.new<bgit.oid.Oid>()
+    let have_commit_roots: Vec<bgit.oid.Oid> = []
+    let commit_trees = Map.new<bgit.oid.Oid, bgit.oid.Oid>()
+
+    // 1. Classify `have_oids` (ignoring OIDs not present locally in `store`).
+    for h in have_oids {
+        if h.is_zero() || have_objs.contains(h) { continue }
+        loop (cur: bgit.oid.Oid = h, depth: u64 = 0) {
+            if depth > 16 || cur.is_zero() || have_objs.contains(cur) { break }
+            let raw_opt: Option<bgit.object.RawObject> = try {
+                .Some(store.read(cur)?)
+            } catch { _ => .None }
+            let .Some(raw) = raw_opt else { break }
+            let _ = have_objs.insert(cur)
+            match raw.kind {
+                .Commit => {
+                    let info = parse_commit_info(cur, raw.data.view_of())?
+                    commit_trees.insert(cur, info.tree)
+                    let _ = have_objs.insert(info.tree)
+                    have_commit_roots.push(cur)
+                    break
+                }
+                .Tag => {
+                    let t = bgit.object.parse_tag(cur, raw.data.view_of())?
+                    continue(t.target, depth + 1)
+                }
+                .Tree => break
+                .Blob => break
+            }
+        }
+    }
+
+    // 2. Classify `want_oids` (peeling annotated tags while collecting the tag objects themselves).
+    let want_tags: Vec<bgit.oid.Oid> = []
+    let want_commit_roots: Vec<bgit.oid.Oid> = []
+    let want_trees: Vec<bgit.oid.Oid> = []
+    let want_blobs: Vec<bgit.oid.Oid> = []
+
+    for w in want_oids {
+        if w.is_zero() || have_objs.contains(w) { continue }
+        loop (cur: bgit.oid.Oid = w, depth: u64 = 0) {
+            if depth > 16 {
+                fail bgit.Error.BadObject { msg: "tag chain too deep at ${cur.to_hex()}" }
+            }
+            if cur.is_zero() || have_objs.contains(cur) { break }
+            let raw = store.read(cur)?
+            match raw.kind {
+                .Commit => {
+                    want_commit_roots.push(cur)
+                    break
+                }
+                .Tag => {
+                    want_tags.push(cur)
+                    let t = bgit.object.parse_tag(cur, raw.data.view_of())?
+                    continue(t.target, depth + 1)
+                }
+                .Tree => {
+                    want_trees.push(cur)
+                    break
+                }
+                .Blob => {
+                    want_blobs.push(cur)
+                    break
+                }
+            }
+        }
+    }
+
+    // 3. Walk commit DAG to find commits reachable from `want_commit_roots` \ `have_commit_roots`.
+    let have_commits = Set.new<bgit.oid.Oid>()
+    let popped_wants = Map.new<bgit.oid.Oid, CommitInfo>()
+    let want_order: Vec<bgit.oid.Oid> = []
+
+    if have_commit_roots.len() == 0 {
+        // Fast path: no `have` commits, plain BFS over `want_commit_roots`.
+        let seen = Set.new<bgit.oid.Oid>()
+        let queue: Vec<bgit.oid.Oid> = []
+        for w in want_commit_roots {
+            if !seen.contains(w) {
+                let _ = seen.insert(w)
+                queue.push(w)
+            }
+        }
+        let qidx: u64 = 0
+        loop () {
+            if qidx >= queue.len() { break }
+            let cid = queue[qidx]
+            qidx = qidx + 1
+            let info = read_commit_info(mut store, cid)?
+            commit_trees.insert(cid, info.tree)
+            for p in info.parents {
+                if !seen.contains(p) {
+                    let _ = seen.insert(p)
+                    queue.push(p)
+                }
+            }
+            want_order.push(cid)
+            popped_wants.insert(cid, move info)
+            continue()
+        }
+    } else {
+        // Reverse-chronological joint walk stopping once all want paths terminate at `have`.
+        let want_seen = Set.new<bgit.oid.Oid>()
+        let in_frontier_as_want = Set.new<bgit.oid.Oid>()
+        let frontier: Vec<FrontierItem> = []
+        let seq: u64 = 0
+
+        for h in have_commit_roots {
+            if !have_commits.contains(h) {
+                let info_opt: Option<CommitInfo> = try {
+                    .Some(read_commit_info(mut store, h)?)
+                } catch { _ => .None }
+                if info_opt is .Some(info) {
+                    let _ = have_commits.insert(h)
+                    let _ = have_objs.insert(h)
+                    let _ = have_objs.insert(info.tree)
+                    commit_trees.insert(h, info.tree)
+                    frontier.push(FrontierItem { info: move info, seq })
+                    seq = seq + 1
+                }
+            }
+        }
+
+        for w in want_commit_roots {
+            if !have_commits.contains(w) && !want_seen.contains(w) {
+                let info = read_commit_info(mut store, w)?
+                commit_trees.insert(w, info.tree)
+                let _ = want_seen.insert(w)
+                let _ = in_frontier_as_want.insert(w)
+                frontier.push(FrontierItem { info: move info, seq })
+                seq = seq + 1
+            }
+        }
+
+        let slop: u64 = 32
+        loop () {
+            if frontier.len() == 0 { break }
+            if in_frontier_as_want.len() == 0 && want_order.len() == 0 { break }
+
+            // Pick highest commit_ts; tie-break by earliest seq (FIFO fairness).
+            let best_idx: u64 = 0
+            let best_ts: i64 = frontier[0].info.commit_ts
+            let best_seq: u64 = frontier[0].seq
+            for i in 1..frontier.len() {
+                let ts = frontier[i].info.commit_ts
+                let sq = frontier[i].seq
+                if ts > best_ts || (ts == best_ts && sq < best_seq) {
+                    best_ts = ts
+                    best_seq = sq
+                    best_idx = i
+                }
+            }
+
+            // Swap-remove best_idx
+            let last_idx = frontier.len() - 1
+            let cur = if best_idx == last_idx {
+                try { frontier.pop()? } catch { _ => break }
+            } else {
+                let last = try { frontier.pop()? } catch { _ => break }
+                let picked = frontier[best_idx].clone()
+                frontier[best_idx] = move last
+                move picked
+            }
+
+            let cur_oid = cur.info.oid
+            let _ = in_frontier_as_want.remove(cur_oid)
+
+            if have_commits.contains(cur_oid) {
+                let _ = have_objs.insert(cur_oid)
+                let _ = have_objs.insert(cur.info.tree)
+                if in_frontier_as_want.len() == 0 {
+                    if slop == 0 { break }
+                    slop = slop - 1
+                }
+                for p_oid in cur.info.parents {
+                    if have_commits.contains(p_oid) { continue }
+                    if popped_wants.contains(p_oid) {
+                        mark_have_cascade(
+                            p_oid,
+                            popped_wants,
+                            mut have_commits,
+                            mut have_objs,
+                            mut in_frontier_as_want,
+                        )
+                        slop = 32
+                    } else if in_frontier_as_want.contains(p_oid) {
+                        let _ = have_commits.insert(p_oid)
+                        let _ = have_objs.insert(p_oid)
+                        let _ = in_frontier_as_want.remove(p_oid)
+                        if commit_trees.lookup(p_oid) is .Some(ptree) {
+                            let _ = have_objs.insert(ptree)
+                        }
+                        slop = 32
+                    } else {
+                        let p_opt: Option<CommitInfo> = try {
+                            .Some(read_commit_info(mut store, p_oid)?)
+                        } catch { _ => .None }
+                        if p_opt is .Some(p_info) {
+                            let _ = have_commits.insert(p_oid)
+                            let _ = have_objs.insert(p_oid)
+                            let _ = have_objs.insert(p_info.tree)
+                            commit_trees.insert(p_oid, p_info.tree)
+                            frontier.push(FrontierItem { info: move p_info, seq })
+                            seq = seq + 1
+                        }
+                    }
+                }
+            } else {
+                slop = 32
+                for p_oid in cur.info.parents {
+                    if have_commits.contains(p_oid) || want_seen.contains(p_oid) { continue }
+                    let p_info = read_commit_info(mut store, p_oid)?
+                    commit_trees.insert(p_oid, p_info.tree)
+                    let _ = want_seen.insert(p_oid)
+                    let _ = in_frontier_as_want.insert(p_oid)
+                    frontier.push(FrontierItem { info: move p_info, seq })
+                    seq = seq + 1
+                }
+                want_order.push(cur_oid)
+                popped_wants.insert(cur_oid, move cur.info)
+            }
+            continue()
+        }
+    }
+
+    // 4. Collect final OIDs to send (tags, commits + tree diffs, direct trees, direct blobs).
+    let to_send_set = Set.new<bgit.oid.Oid>()
+    let to_send: Vec<bgit.oid.Oid> = []
+
+    for tid in want_tags {
+        if !have_objs.contains(tid) && !to_send_set.contains(tid) {
+            let _ = to_send_set.insert(tid)
+            to_send.push(tid)
+        }
+    }
+
+    // Walk want commits oldest-first (reverse of `want_order`) so parent trees enter `to_send_set` first.
+    let n_wants = want_order.len()
+    for rev_i in 0..n_wants {
+        let cid = want_order[n_wants - 1 - rev_i]
+        if have_commits.contains(cid) { continue }
+        let .Some(info) = popped_wants.lookup(cid) else { continue }
+        if !to_send_set.contains(cid) {
+            let _ = to_send_set.insert(cid)
+            to_send.push(cid)
+        }
+
+        // Prefer diffing against a parent in `have_commits` if one exists, else `parents[0]`.
+        let old_tree_opt: Option<bgit.oid.Oid> = .None
+        if info.parents.len() > 0 {
+            let base_parent = info.parents[0]
+            for p_oid in info.parents {
+                if have_commits.contains(p_oid) {
+                    base_parent = p_oid
+                    break
+                }
+            }
+            if commit_trees.lookup(base_parent) is .Some(ptree) {
+                old_tree_opt = .Some(ptree)
+            } else {
+                let p_info = read_commit_info(mut store, base_parent)?
+                commit_trees.insert(base_parent, p_info.tree)
+                old_tree_opt = .Some(p_info.tree)
+            }
+        }
+
+        collect_tree_diff(mut store, old_tree_opt, info.tree, have_objs, mut to_send_set, mut to_send)?
+    }
+
+    for tr_oid in want_trees {
+        collect_tree_diff(mut store, .None, tr_oid, have_objs, mut to_send_set, mut to_send)?
+    }
+
+    for bl_oid in want_blobs {
+        if !have_objs.contains(bl_oid) && !to_send_set.contains(bl_oid) {
+            let _ = to_send_set.insert(bl_oid)
+            to_send.push(bl_oid)
+        }
+    }
+
+    move to_send
+}
+
+/// Encode a Git packfile object header varint (type code 1..7 + uncompressed size).
+priv fn push_pack_obj_header(mut out: std.bytes.Bytes, type_code: u8, size: u64) {
+    let low4 = (size & 0x0fu64).to_u8()
+    let rem = size >> 4
+    let first = ((type_code & 7u8) << 4) | low4 | (if rem > 0 { 0x80u8 } else { 0u8 })
+    out.push_byte(first)
+    loop (r: u64 = rem) {
+        if r == 0 { break }
+        let next = r >> 7
+        let b = (r & 0x7fu64).to_u8() | (if next > 0 { 0x80u8 } else { 0u8 })
+        out.push_byte(b)
+        continue(next)
+    }
+}
+
+/// Build a Git packfile v2 containing `oids` (each stored as a zlib-compressed raw object).
+pub fn build_pack_v2(
+    mut store: bgit.object.ObjectStore,
+    oids: [bgit.oid.Oid],
+) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Error } {
+    let out = std.bytes.Bytes.with_capacity(32 + oids.len * 128)
+    out.push_str("PACK")
+    bgit.oid.push_u32_be(mut out, 2u32)
+    bgit.oid.push_u32_be(mut out, oids.len.to_u32())
+
+    for oid in oids {
+        let raw = store.read(oid)?
+        let type_code = raw.kind.to_pack_code()
+        push_pack_obj_header(mut out, type_code, raw.data.len())
+        let compressed = std.compress.deflate.deflate_zlib(raw.data.view_of())
+        out.push_bytes(compressed.view_of())
+    }
+
+    let h = std.crypto.Sha1.new()
+    h.update(out.view_of())
+    let checksum = h.finish()
+    out.push_bytes(checksum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub struct IndexedPack {
+    pub pack_path: str
+    pub idx_path: str
+    pub object_count: u64
+    pub pack_oid: bgit.oid.Oid
+}
+
+priv struct DecodedObj {
+    kind: bgit.object.ObjKind
+    data: Vec<u8>
+}
+
+priv struct IdxEntry {
+    oid: bgit.oid.Oid
+    crc32: u32
+    offset: u64
+}
+
+priv struct PendingDelta {
+    offset: u64
+    crc32: u32
+    delta: Vec<u8>
+    base_oid: Option<bgit.oid.Oid>
+    base_offset: Option<u64>
+}
+
+priv fn oid_ord(a: bgit.oid.Oid, b: bgit.oid.Oid) -> Ordering {
+    for i in 0..20u64 {
+        if a.bytes[i] < b.bytes[i] { return .Less }
+        if a.bytes[i] > b.bytes[i] { return .Greater }
+    }
+    .Equal
+}
+
+priv fn push_u64_be(mut out: std.bytes.Bytes, v: u64) {
+    bgit.oid.push_u32_be(mut out, ((v >> 32) & 0xffffffffu64).to_u32())
+    bgit.oid.push_u32_be(mut out, (v & 0xffffffffu64).to_u32())
+}
+
+/// Validate, index (resolving OFS_DELTA, REF_DELTA, and thin-pack external bases),
+/// and atomically install `<objects_dir>/pack/pack-<oid>.{pack,idx}` (idx v2).
+pub fn index_and_install_pack(
+    objects_dir: str,
+    mut store: bgit.object.ObjectStore,
+    pack_bytes: [u8],
+) -> IndexedPack needs { std.sys.Fs } fails { bgit.Error } {
+    if pack_bytes.len < 32 {
+        fail bgit.Error.BadPack { msg: "pack too short (${pack_bytes.len} bytes)" }
+    }
+    if pack_bytes[0] != 80u8 || pack_bytes[1] != 65u8 || pack_bytes[2] != 67u8 || pack_bytes[3] != 75u8 {
+        fail bgit.Error.BadPack { msg: "invalid pack magic (expected PACK)" }
+    }
+    let ver = bgit.oid.read_u32_be(pack_bytes, 4)
+    if ver != 2u32 {
+        fail bgit.Error.BadPack { msg: "unsupported pack version $ver" }
+    }
+
+    let body_end = pack_bytes.len - 20
+    let expected_oid = bgit.oid.Oid.from_slice(pack_bytes, body_end)?
+    let h_pack = std.crypto.Sha1.new()
+    h_pack.update(pack_bytes[0..body_end])
+    let orig_pack_oid = bgit.oid.Oid { bytes: h_pack.finish() }
+    if orig_pack_oid != expected_oid {
+        fail bgit.Error.BadPack { msg: "pack checksum mismatch: expected ${expected_oid.to_hex()}, got ${orig_pack_oid.to_hex()}" }
+    }
+
+    let orig_count = bgit.oid.read_u32_be(pack_bytes, 8).to_u64()
+    let opts = std.compress.deflate.Options.default()
+
+    let decoded = Vec.with_capacity<DecodedObj>(orig_count)
+    let by_offset = Map.new<u64, u64>()
+    let by_oid = Map.new<bgit.oid.Oid, u64>()
+    let entries = Vec.with_capacity<IdxEntry>(orig_count)
+    let pending: Vec<PendingDelta> = []
+
+    let pos: u64 = 12
+    for _ in 0..orig_count {
+        if pos >= body_end {
+            fail bgit.Error.BadPack { msg: "truncated pack before reaching $orig_count objects" }
+        }
+        let obj_offset = pos
+
+        // Parse pack object header varint
+        let first = pack_bytes[pos]
+        let obj_type = (first >> 4) & 7u8
+        let size: u64 = (first & 0x0fu8).to_u64()
+        pos = pos + 1
+        if (first & 0x80u8) != 0u8 {
+            loop (cur: u64 = pos, sz: u64 = size, sh: u64 = 4) {
+                if cur >= body_end {
+                    fail bgit.Error.BadPack { msg: "truncated pack object header at $obj_offset" }
+                }
+                let b = pack_bytes[cur]
+                let nsz = sz | ((b & 0x7fu8).to_u64() << sh)
+                if (b & 0x80u8) == 0u8 {
+                    pos = cur + 1
+                    size = nsz
+                    break
+                }
+                continue(cur + 1, nsz, sh + 7)
+            }
+        }
+
+        if obj_type >= 1u8 && obj_type <= 4u8 {
+            let kind = bgit.object.ObjKind.from_pack_code(obj_type)?
+            let buf = Vec.with_capacity<u8>(size)
+            let res = try {
+                std.compress.deflate.inflate_zlib_consumed_into(pack_bytes[pos..body_end], opts, mut buf)?
+            } catch { e => fail bgit.Error.BadPack { msg: "inflate object at $obj_offset: $e" } }
+            if buf.len() != size {
+                fail bgit.Error.BadPack { msg: "object size mismatch at $obj_offset: expected $size, got ${buf.len()}" }
+            }
+            pos = pos + res.consumed
+            let crc = std.hash.crc32(pack_bytes[obj_offset..pos])
+            let oid = bgit.oid.hash_object(kind.name(), buf.view_of())
+            let idx = decoded.len()
+            decoded.push(DecodedObj { kind, data: move buf })
+            by_offset.insert(obj_offset, idx)
+            by_oid.insert(oid, idx)
+            entries.push(IdxEntry { oid, crc32: crc, offset: obj_offset })
+        } else if obj_type == 6u8 {
+            // OFS_DELTA
+            if pos >= body_end {
+                fail bgit.Error.BadPack { msg: "truncated ofs_delta offset at $obj_offset" }
+            }
+            let b0 = pack_bytes[pos]
+            let neg_off: u64 = (b0 & 0x7fu8).to_u64()
+            pos = pos + 1
+            if (b0 & 0x80u8) != 0u8 {
+                loop (cur: u64 = pos, acc: u64 = neg_off) {
+                    if cur >= body_end {
+                        fail bgit.Error.BadPack { msg: "truncated ofs_delta varint at $obj_offset" }
+                    }
+                    let b = pack_bytes[cur]
+                    let next_acc = ((acc + 1) << 7) | (b & 0x7fu8).to_u64()
+                    if (b & 0x80u8) == 0u8 {
+                        pos = cur + 1
+                        neg_off = next_acc
+                        break
+                    }
+                    continue(cur + 1, next_acc)
+                }
+            }
+            if neg_off == 0 || neg_off > obj_offset {
+                fail bgit.Error.BadPack { msg: "invalid ofs_delta negative offset $neg_off at $obj_offset" }
+            }
+            let base_off = obj_offset - neg_off
+
+            let delta = Vec.with_capacity<u8>(size)
+            let res = try {
+                std.compress.deflate.inflate_zlib_consumed_into(pack_bytes[pos..body_end], opts, mut delta)?
+            } catch { e => fail bgit.Error.BadPack { msg: "inflate ofs_delta at $obj_offset: $e" } }
+            if delta.len() != size {
+                fail bgit.Error.BadPack { msg: "ofs_delta size mismatch at $obj_offset" }
+            }
+            pos = pos + res.consumed
+            let crc = std.hash.crc32(pack_bytes[obj_offset..pos])
+
+            if by_offset.lookup(base_off) is .Some(base_idx) {
+                let base_kind = decoded[base_idx].kind
+                let applied = bgit.pack.apply_delta(decoded[base_idx].data.view_of(), delta.view_of())?
+                let oid = bgit.oid.hash_object(base_kind.name(), applied.view_of())
+                let idx = decoded.len()
+                decoded.push(DecodedObj { kind: base_kind, data: move applied })
+                by_offset.insert(obj_offset, idx)
+                by_oid.insert(oid, idx)
+                entries.push(IdxEntry { oid, crc32: crc, offset: obj_offset })
+            } else {
+                pending.push(PendingDelta {
+                    offset: obj_offset,
+                    crc32: crc,
+                    delta: move delta,
+                    base_oid: .None,
+                    base_offset: .Some(base_off),
+                })
+            }
+        } else if obj_type == 7u8 {
+            // REF_DELTA
+            if pos + 20 > body_end {
+                fail bgit.Error.BadPack { msg: "truncated ref_delta base oid at $obj_offset" }
+            }
+            let base_oid = bgit.oid.Oid.from_slice(pack_bytes, pos)?
+            pos = pos + 20
+
+            let delta = Vec.with_capacity<u8>(size)
+            let res = try {
+                std.compress.deflate.inflate_zlib_consumed_into(pack_bytes[pos..body_end], opts, mut delta)?
+            } catch { e => fail bgit.Error.BadPack { msg: "inflate ref_delta at $obj_offset: $e" } }
+            if delta.len() != size {
+                fail bgit.Error.BadPack { msg: "ref_delta size mismatch at $obj_offset" }
+            }
+            pos = pos + res.consumed
+            let crc = std.hash.crc32(pack_bytes[obj_offset..pos])
+
+            if by_oid.lookup(base_oid) is .Some(base_idx) {
+                let base_kind = decoded[base_idx].kind
+                let applied = bgit.pack.apply_delta(decoded[base_idx].data.view_of(), delta.view_of())?
+                let oid = bgit.oid.hash_object(base_kind.name(), applied.view_of())
+                let idx = decoded.len()
+                decoded.push(DecodedObj { kind: base_kind, data: move applied })
+                by_offset.insert(obj_offset, idx)
+                by_oid.insert(oid, idx)
+                entries.push(IdxEntry { oid, crc32: crc, offset: obj_offset })
+            } else {
+                pending.push(PendingDelta {
+                    offset: obj_offset,
+                    crc32: crc,
+                    delta: move delta,
+                    base_oid: .Some(base_oid),
+                    base_offset: .None,
+                })
+            }
+        } else {
+            fail bgit.Error.BadPack { msg: "unknown pack object type $obj_type at $obj_offset" }
+        }
+    }
+
+    if pos != body_end {
+        fail bgit.Error.BadPack { msg: "pack trailing bytes: ended at $pos, expected $body_end" }
+    }
+
+    // Resolve deferred forward deltas and complete thin packs by appending external base objects.
+    let appended_bases = std.bytes.Bytes.new()
+    let extra_count: u64 = 0
+
+    loop () {
+        if pending.len() == 0 { break }
+        let still_pending: Vec<PendingDelta> = []
+        let progress = false
+
+        for p in move pending {
+            let base_idx_opt: Option<u64> = if p.base_offset is .Some(bo) {
+                by_offset.lookup(bo)
+            } else if p.base_oid is .Some(boid) {
+                by_oid.lookup(boid)
+            } else {
+                .None
+            }
+
+            if base_idx_opt is .Some(base_idx) {
+                let base_kind = decoded[base_idx].kind
+                let applied = bgit.pack.apply_delta(decoded[base_idx].data.view_of(), p.delta.view_of())?
+                let oid = bgit.oid.hash_object(base_kind.name(), applied.view_of())
+                let idx = decoded.len()
+                decoded.push(DecodedObj { kind: base_kind, data: move applied })
+                by_offset.insert(p.offset, idx)
+                by_oid.insert(oid, idx)
+                entries.push(IdxEntry { oid, crc32: p.crc32, offset: p.offset })
+                progress = true
+            } else {
+                still_pending.push(move p)
+            }
+        }
+
+        pending = move still_pending
+        if pending.len() == 0 { break }
+
+        if !progress {
+            // Probe local `store` for missing external thin-pack REF_DELTA base objects.
+            let loaded_any = false
+            for i in 0..pending.len() {
+                if pending[i].base_oid is .Some(ext_oid) {
+                    if by_oid.contains(ext_oid) { continue }
+                    let raw_opt: Option<bgit.object.RawObject> = try {
+                        .Some(store.read(ext_oid)?)
+                    } catch { _ => .None }
+                    if raw_opt is .Some(raw) {
+                        let start_in_appended = appended_bases.len()
+                        let base_off = body_end + start_in_appended
+                        push_pack_obj_header(mut appended_bases, raw.kind.to_pack_code(), raw.data.len())
+                        let compressed = std.compress.deflate.deflate_zlib(raw.data.view_of())
+                        appended_bases.push_bytes(compressed.view_of())
+                        let crc = std.hash.crc32(appended_bases.view_of()[start_in_appended..appended_bases.len()])
+                        let idx = decoded.len()
+                        decoded.push(DecodedObj { kind: raw.kind, data: move raw.data })
+                        by_offset.insert(base_off, idx)
+                        by_oid.insert(ext_oid, idx)
+                        entries.push(IdxEntry { oid: ext_oid, crc32: crc, offset: base_off })
+                        extra_count = extra_count + 1
+                        loaded_any = true
+                    }
+                }
+            }
+            if !loaded_any {
+                fail bgit.Error.BadPack { msg: "unresolvable delta base in pack (${pending.len()} pending)" }
+            }
+        }
+        continue()
+    }
+
+    let total_count = orig_count + extra_count
+
+    // Prepare final pack bytes (rebuilding header + trailer SHA-1 if thin-pack bases were appended).
+    let completed_pack_vec: Vec<u8> = if extra_count > 0 {
+        let out = std.bytes.Bytes.with_capacity(body_end + appended_bases.len() + 20)
+        out.push_str("PACK")
+        bgit.oid.push_u32_be(mut out, 2u32)
+        bgit.oid.push_u32_be(mut out, total_count.to_u32())
+        out.push_bytes(pack_bytes[12..body_end])
+        out.push_bytes(appended_bases.view_of())
+        let h_final = std.crypto.Sha1.new()
+        h_final.update(out.view_of())
+        out.push_bytes(h_final.finish())
+        std.bytes.Bytes.into_vec(move out)
+    } else {
+        []
+    }
+
+    let final_pack_oid = if extra_count > 0 {
+        bgit.oid.Oid.from_slice(completed_pack_vec.view_of(), completed_pack_vec.len() - 20)?
+    } else {
+        orig_pack_oid
+    }
+
+    // Sort index entries by OID ascending and build `.idx` v2.
+    entries.sort_by { a, b => oid_ord(a.oid, b.oid) }
+
+    let idx_out = std.bytes.Bytes.with_capacity(8 + 256 * 4 + total_count * 28 + 40)
+    // v2 magic: \377tOc + version 2
+    idx_out.push_byte(255u8)
+    idx_out.push_byte(116u8)
+    idx_out.push_byte(79u8)
+    idx_out.push_byte(99u8)
+    bgit.oid.push_u32_be(mut idx_out, 2u32)
+
+    // 256-entry fanout table
+    let fanout_counts = Vec.filled<u32>(256, 0u32)
+    for e in entries {
+        let b0 = e.oid.bytes[0].to_u64()
+        fanout_counts[b0] = fanout_counts[b0] + 1u32
+    }
+    let running: u32 = 0u32
+    for i in 0..256u64 {
+        running = running + fanout_counts[i]
+        bgit.oid.push_u32_be(mut idx_out, running)
+    }
+
+    // Sorted 20-byte OIDs
+    for e in entries {
+        idx_out.push_bytes(e.oid.bytes)
+    }
+
+    // 4-byte BE CRC32s
+    for e in entries {
+        bgit.oid.push_u32_be(mut idx_out, e.crc32)
+    }
+
+    // 4-byte BE offsets (with MSB set -> index into 64-bit offset table when >= 0x80000000)
+    let big_offsets: Vec<u64> = []
+    for e in entries {
+        if e.offset < 0x80000000u64 {
+            bgit.oid.push_u32_be(mut idx_out, e.offset.to_u32())
+        } else {
+            let big_idx = big_offsets.len().to_u32()
+            big_offsets.push(e.offset)
+            bgit.oid.push_u32_be(mut idx_out, 0x80000000u32 | big_idx)
+        }
+    }
+
+    // 64-bit offset table
+    for big_off in big_offsets {
+        push_u64_be(mut idx_out, big_off)
+    }
+
+    // Pack checksum + idx checksum
+    idx_out.push_bytes(final_pack_oid.bytes)
+    let h_idx = std.crypto.Sha1.new()
+    h_idx.update(idx_out.view_of())
+    idx_out.push_bytes(h_idx.finish())
+
+    // Install atomically under `<objects_dir>/pack` (`.pack` first, then `.idx`)
+    let pack_dir = std.path.join(objects_dir, "pack")
+    try {
+        std.sys.Fs.make_dir_all(pack_dir)?
+    } catch { e => fail bgit.Error.Io { msg: "mkdir $pack_dir: $e" } }
+
+    let hex = final_pack_oid.to_hex()
+    let pack_path = std.path.join(pack_dir, "pack-$hex.pack")
+    let idx_path = std.path.join(pack_dir, "pack-$hex.idx")
+
+    let final_pack_view = if extra_count > 0 {
+        completed_pack_vec.view_of()
+    } else {
+        pack_bytes
+    }
+    try {
+        std.sys.Fs.write_atomic(pack_path, final_pack_view)?
+    } catch { e => fail bgit.Error.Io { msg: "write $pack_path: $e" } }
+    try {
+        std.sys.Fs.write_atomic(idx_path, idx_out.view_of())?
+    } catch { e => fail bgit.Error.Io { msg: "write $idx_path: $e" } }
+
+    if store.packs_loaded {
+        let already = false
+        for p in store.packs {
+            if p.idx_path == idx_path {
+                already = true
+                break
+            }
+        }
+        if !already {
+            let pf = bgit.pack.PackFile.open(idx_path.clone(), pack_path.clone())?
+            store.packs.push(move pf)
+        }
+    }
+
+    IndexedPack {
+        pack_path,
+        idx_path,
+        object_count: total_count,
+        pack_oid: final_pack_oid,
+    }
+}
+
+/// Encode an OFS_DELTA negative offset varint (inverse of `pack.blood`'s decoder).
+priv fn push_ofs_delta_varint(mut out: std.bytes.Bytes, neg_off: u64) {
+    let bytes: Vec<u8> = []
+    let n = neg_off
+    bytes.push((n & 0x7fu64).to_u8())
+    loop () {
+        n = n >> 7
+        if n == 0 { break }
+        n = n - 1
+        bytes.push(((n & 0x7fu64).to_u8()) | 0x80u8)
+        continue()
+    }
+    let len = bytes.len()
+    for i in 0..len {
+        out.push_byte(bytes[len - 1 - i])
+    }
+}
+
+test "pack_write collect_objects_to_send, build_pack_v2, and index_and_install_pack roundtrip" {
+    provide { std.sys.MemFs } {
+        let src_dir = "/src/.git/objects"
+        let dst_dir = "/dst/.git/objects"
+        let src = bgit.object.ObjectStore.new(src_dir)
+        defer src.close()
+        let dst = bgit.object.ObjectStore.new(dst_dir)
+        defer dst.close()
+
+        let id1 = bgit.object.Identity { name: "Ada", email: "ada@ex.org", timestamp: 1700000001, tz: "+0000" }
+        let id2 = bgit.object.Identity { name: "Ada", email: "ada@ex.org", timestamp: 1700000002, tz: "+0000" }
+        let id3 = bgit.object.Identity { name: "Ada", email: "ada@ex.org", timestamp: 1700000003, tz: "+0000" }
+
+        // Commit 1: a.txt, sub/b.txt, plus a submodule gitlink (0o160000) that does NOT exist in src!
+        let b_a1 = src.write(.Blob, std.bytes.of_str("alpha v1\n").view_of())?
+        let b_b1 = src.write(.Blob, std.bytes.of_str("beta v1\n").view_of())?
+        let fake_sub = bgit.oid.Oid.from_hex("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")?
+        let sub1_entries: Vec<bgit.object.TreeEntry> = [
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "b.txt", oid: b_b1 },
+        ]
+        let t_sub1 = src.write(.Tree, bgit.object.format_tree_bytes(sub1_entries.view_of()).view_of())?
+        let root1_entries: Vec<bgit.object.TreeEntry> = [
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "a.txt", oid: b_a1 },
+            bgit.object.TreeEntry { mode: 0o040000u32, name: "sub", oid: t_sub1 },
+            bgit.object.TreeEntry { mode: 0o160000u32, name: "ext_mod", oid: fake_sub },
+        ]
+        let t_root1 = src.write(.Tree, bgit.object.format_tree_bytes(root1_entries.view_of()).view_of())?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c1 = src.write(.Commit, bgit.object.format_commit_bytes(t_root1, no_p.view_of(), id1, id1, "c1\n").view_of())?
+
+        // Commit 2: modifies sub/b.txt, adds c.txt, keeps a.txt unchanged
+        let b_b2 = src.write(.Blob, std.bytes.of_str("beta v2\n").view_of())?
+        let b_c2 = src.write(.Blob, std.bytes.of_str("gamma v2\n").view_of())?
+        let sub2_entries: Vec<bgit.object.TreeEntry> = [
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "b.txt", oid: b_b2 },
+        ]
+        let t_sub2 = src.write(.Tree, bgit.object.format_tree_bytes(sub2_entries.view_of()).view_of())?
+        let root2_entries: Vec<bgit.object.TreeEntry> = [
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "a.txt", oid: b_a1 },
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "c.txt", oid: b_c2 },
+            bgit.object.TreeEntry { mode: 0o040000u32, name: "sub", oid: t_sub2 },
+            bgit.object.TreeEntry { mode: 0o160000u32, name: "ext_mod", oid: fake_sub },
+        ]
+        let t_root2 = src.write(.Tree, bgit.object.format_tree_bytes(root2_entries.view_of()).view_of())?
+        let p_c1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = src.write(.Commit, bgit.object.format_commit_bytes(t_root2, p_c1.view_of(), id2, id2, "c2\n").view_of())?
+
+        // Commit 3: modifies a.txt, keeps sub/ and c.txt unchanged, plus annotated tag v3
+        let b_a3 = src.write(.Blob, std.bytes.of_str("alpha v3\n").view_of())?
+        let root3_entries: Vec<bgit.object.TreeEntry> = [
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "a.txt", oid: b_a3 },
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "c.txt", oid: b_c2 },
+            bgit.object.TreeEntry { mode: 0o040000u32, name: "sub", oid: t_sub2 },
+            bgit.object.TreeEntry { mode: 0o160000u32, name: "ext_mod", oid: fake_sub },
+        ]
+        let t_root3 = src.write(.Tree, bgit.object.format_tree_bytes(root3_entries.view_of()).view_of())?
+        let p_c2: Vec<bgit.oid.Oid> = [c2]
+        let c3 = src.write(.Commit, bgit.object.format_commit_bytes(t_root3, p_c2.view_of(), id3, id3, "c3\n").view_of())?
+        let tag3 = src.write(.Tag, bgit.object.format_tag_bytes(c3, .Commit, "v3", id3, "release v3\n").view_of())?
+
+        // 1. Initial transfer of c1 (have = empty)
+        let w1: Vec<bgit.oid.Oid> = [c1]
+        let h1: Vec<bgit.oid.Oid> = []
+        let oids1 = collect_objects_to_send(mut src, w1.view_of(), h1.view_of())?
+        assert oids1.len() == 5
+        assert oids1.contains(c1) && oids1.contains(t_root1) && oids1.contains(t_sub1)
+        assert oids1.contains(b_a1) && oids1.contains(b_b1)
+        assert !oids1.contains(fake_sub)
+
+        let pack1 = build_pack_v2(mut src, oids1.view_of())?
+        let installed1 = index_and_install_pack(dst_dir, mut dst, pack1.view_of())?
+        assert installed1.object_count == 5
+        assert std.sys.Fs.exists(installed1.pack_path)?
+        assert std.sys.Fs.exists(installed1.idx_path)?
+
+        // Verify all objects readable from dst via ObjectStore
+        let dst_c1 = dst.read(c1)?
+        assert dst_c1.kind == .Commit
+        assert bgit.object.parse_commit(c1, dst_c1.data.view_of())?.subject() == "c1"
+        assert std.text.from_utf8_slice(dst.read(b_a1)?.data.view_of())? == "alpha v1\n"
+        assert std.text.from_utf8_slice(dst.read(b_b1)?.data.view_of())? == "beta v1\n"
+
+        // 2. Incremental transfer of c2 (have = [c1, missing_remote_oid])
+        let missing_oid = bgit.oid.Oid.from_hex("9999999999999999999999999999999999999999")?
+        let w2: Vec<bgit.oid.Oid> = [c2]
+        let h2: Vec<bgit.oid.Oid> = [c1, missing_oid]
+        let oids2 = collect_objects_to_send(mut src, w2.view_of(), h2.view_of())?
+        assert oids2.len() == 5
+        assert oids2.contains(c2) && oids2.contains(t_root2) && oids2.contains(t_sub2)
+        assert oids2.contains(b_b2) && oids2.contains(b_c2)
+        assert !oids2.contains(c1) && !oids2.contains(b_a1) && !oids2.contains(t_sub1)
+
+        let pack2 = build_pack_v2(mut src, oids2.view_of())?
+        let installed2 = index_and_install_pack(dst_dir, mut dst, pack2.view_of())?
+        assert installed2.object_count == 5
+        assert std.text.from_utf8_slice(dst.read(b_b2)?.data.view_of())? == "beta v2\n"
+        assert std.text.from_utf8_slice(dst.read(b_c2)?.data.view_of())? == "gamma v2\n"
+
+        // 3. Annotated tag transfer (want = [tag3], have = [c2]) -> skips unchanged sub/ and c.txt!
+        let w3: Vec<bgit.oid.Oid> = [tag3]
+        let h3: Vec<bgit.oid.Oid> = [c2]
+        let oids3 = collect_objects_to_send(mut src, w3.view_of(), h3.view_of())?
+        assert oids3.len() == 4
+        assert oids3.contains(tag3) && oids3.contains(c3) && oids3.contains(t_root3) && oids3.contains(b_a3)
+        assert !oids3.contains(t_sub2) && !oids3.contains(b_c2) && !oids3.contains(c2)
+
+        let pack3 = build_pack_v2(mut src, oids3.view_of())?
+        let installed3 = index_and_install_pack(dst_dir, mut dst, pack3.view_of())?
+        assert installed3.object_count == 4
+        let dst_tag = dst.read(tag3)?
+        assert dst_tag.kind == .Tag
+        assert bgit.object.parse_tag(tag3, dst_tag.data.view_of())?.target == c3
+        assert std.text.from_utf8_slice(dst.read(b_a3)?.data.view_of())? == "alpha v3\n"
+
+        // 4. Pushing tag when target commit is already in `have` sends ONLY the tag object
+        let h4: Vec<bgit.oid.Oid> = [c3]
+        let oids4 = collect_objects_to_send(mut src, w3.view_of(), h4.view_of())?
+        assert oids4.len() == 1 && oids4[0] == tag3
+    }
+}
+
+test "pack_write synthetic OFS_DELTA and REF_DELTA pack indexing" {
+    provide { std.sys.MemFs } {
+        let objects_dir = "/delta_repo/.git/objects"
+        let store = bgit.object.ObjectStore.new(objects_dir)
+        defer store.close()
+
+        // Base blob: "hello world" (11 bytes)
+        let base_bytes = std.bytes.of_str("hello world")
+        let base_oid = bgit.oid.hash_object("blob", base_bytes.view_of())
+
+        // Delta 1 (OFS_DELTA onto base): "hello world" -> "hello blood" (11 bytes)
+        // copy 6 bytes from offset 0 ("hello "), insert 5 bytes ("blood")
+        let delta1: Vec<u8> = [
+            11u8, 11u8,
+            0x90u8, 6u8,
+            5u8, 98u8, 108u8, 111u8, 111u8, 100u8,
+        ]
+        let derived1_oid = bgit.oid.hash_object("blob", std.bytes.of_str("hello blood").view_of())
+
+        // Delta 2 (REF_DELTA onto derived1): "hello blood" -> "hello blood!" (12 bytes)
+        // copy 11 bytes from offset 0, insert 1 byte ('!')
+        let delta2: Vec<u8> = [
+            11u8, 12u8,
+            0x90u8, 11u8,
+            1u8, 33u8,
+        ]
+        let derived2_oid = bgit.oid.hash_object("blob", std.bytes.of_str("hello blood!").view_of())
+
+        // Build synthetic pack with 3 objects:
+        //   obj 0: REF_DELTA (forward ref to derived1_oid!) -> tests deferred forward resolution!
+        //   obj 1: raw blob (base)
+        //   obj 2: OFS_DELTA referencing obj 1 -> produces derived1_oid
+        let pack = std.bytes.Bytes.new()
+        pack.push_str("PACK")
+        bgit.oid.push_u32_be(mut pack, 2u32)
+        bgit.oid.push_u32_be(mut pack, 3u32)
+
+        // obj 0: REF_DELTA (type 7) referencing derived1_oid
+        push_pack_obj_header(mut pack, 7u8, delta2.len())
+        pack.push_bytes(derived1_oid.bytes)
+        let z_d2 = std.compress.deflate.deflate_zlib(delta2.view_of())
+        pack.push_bytes(z_d2.view_of())
+
+        // obj 1: raw blob (type 3)
+        let base_off = pack.len()
+        push_pack_obj_header(mut pack, 3u8, base_bytes.len())
+        let z_base = std.compress.deflate.deflate_zlib(base_bytes.view_of())
+        pack.push_bytes(z_base.view_of())
+
+        // obj 2: OFS_DELTA (type 6) referencing obj 1
+        let ofs_delta_off = pack.len()
+        let neg_off = ofs_delta_off - base_off
+        push_pack_obj_header(mut pack, 6u8, delta1.len())
+        push_ofs_delta_varint(mut pack, neg_off)
+        let z_d1 = std.compress.deflate.deflate_zlib(delta1.view_of())
+        pack.push_bytes(z_d1.view_of())
+
+        // Trailing 20-byte SHA-1
+        let h = std.crypto.Sha1.new()
+        h.update(pack.view_of())
+        pack.push_bytes(h.finish())
+
+        let installed = index_and_install_pack(objects_dir, mut store, pack.view_of())?
+        assert installed.object_count == 3
+
+        // Verify via PackFile.open + PackFile.find_offset + PackFile.read_at
+        let pf = bgit.pack.PackFile.open(installed.idx_path, installed.pack_path)?
+        defer pf.close()
+        assert pf.count == 3
+
+        let off_base = pf.find_offset(base_oid)?
+        assert off_base == .Some(base_off)
+        let off_d1 = pf.find_offset(derived1_oid)?
+        assert off_d1 == .Some(ofs_delta_off)
+        let off_d2 = pf.find_offset(derived2_oid)?
+        assert off_d2 == .Some(12)
+
+        match pf.read_at(ofs_delta_off)? {
+            .Raw { type_code, data } => {
+                assert type_code == 3u8
+                assert std.text.from_utf8_slice(data.view_of())? == "hello blood"
+            }
+            _ => assert false
+        }
+
+        // Verify all 3 objects resolve cleanly via ObjectStore.read
+        assert std.text.from_utf8_slice(store.read(base_oid)?.data.view_of())? == "hello world"
+        assert std.text.from_utf8_slice(store.read(derived1_oid)?.data.view_of())? == "hello blood"
+        assert std.text.from_utf8_slice(store.read(derived2_oid)?.data.view_of())? == "hello blood!"
+
+        // Also test multi-byte OFS_DELTA offset (>= 128) + multi-byte object header (>= 16)
+        let big_buf = std.bytes.Bytes.with_capacity(400)
+        for k in 0..400u64 {
+            big_buf.push_byte(((k * 73 + 19) ^ (k * 31)).to_u8())
+        }
+        let big_oid = bgit.oid.hash_object("blob", big_buf.view_of())
+        // Delta onto big_buf (400 -> 401 bytes): copy 400 bytes, insert '*' (42u8)
+        let big_delta: Vec<u8> = [
+            0x90u8, 0x03u8,
+            0x91u8, 0x03u8,
+            0xb0u8, 0x90u8, 0x01u8,
+            1u8, 42u8,
+        ]
+        let big_derived_buf = std.bytes.Bytes.with_capacity(401)
+        big_derived_buf.push_bytes(big_buf.view_of())
+        big_derived_buf.push_byte(42u8)
+        let big_derived_oid = bgit.oid.hash_object("blob", big_derived_buf.view_of())
+
+        let pack2 = std.bytes.Bytes.new()
+        pack2.push_str("PACK")
+        bgit.oid.push_u32_be(mut pack2, 2u32)
+        bgit.oid.push_u32_be(mut pack2, 2u32)
+
+        let b_off = pack2.len()
+        push_pack_obj_header(mut pack2, 3u8, big_buf.len())
+        pack2.push_bytes(std.compress.deflate.deflate_zlib(big_buf.view_of()).view_of())
+
+        let d_off = pack2.len()
+        let big_neg = d_off - b_off
+        assert big_neg >= 128
+        push_pack_obj_header(mut pack2, 6u8, big_delta.len())
+        push_ofs_delta_varint(mut pack2, big_neg)
+        pack2.push_bytes(std.compress.deflate.deflate_zlib(big_delta.view_of()).view_of())
+
+        let h2 = std.crypto.Sha1.new()
+        h2.update(pack2.view_of())
+        pack2.push_bytes(h2.finish())
+
+        let inst2 = index_and_install_pack(objects_dir, mut store, pack2.view_of())?
+        assert inst2.object_count == 2
+        assert store.read(big_oid)?.data.len() == 400
+        let big_der = store.read(big_derived_oid)?
+        assert big_der.data.len() == 401 && big_der.data[400] == 42u8
+    }
+}
+
+test "pack_write thin-pack completion and corrupt pack rejection" {
+    provide { std.sys.MemFs } {
+        let objects_dir = "/thin_repo/.git/objects"
+        let store = bgit.object.ObjectStore.new(objects_dir)
+        defer store.close()
+
+        // Base object exists ONLY as a loose object in local store (not inside the received pack)
+        let base_bytes = std.bytes.of_str("hello world")
+        let base_oid = store.write(.Blob, base_bytes.view_of())?
+
+        // Thin pack with 1 REF_DELTA referencing external `base_oid`
+        let delta: Vec<u8> = [
+            11u8, 11u8,
+            0x90u8, 6u8,
+            5u8, 98u8, 108u8, 111u8, 111u8, 100u8,
+        ]
+        let derived_oid = bgit.oid.hash_object("blob", std.bytes.of_str("hello blood").view_of())
+
+        let thin = std.bytes.Bytes.new()
+        thin.push_str("PACK")
+        bgit.oid.push_u32_be(mut thin, 2u32)
+        bgit.oid.push_u32_be(mut thin, 1u32)
+        push_pack_obj_header(mut thin, 7u8, delta.len())
+        thin.push_bytes(base_oid.bytes)
+        let z_d = std.compress.deflate.deflate_zlib(delta.view_of())
+        thin.push_bytes(z_d.view_of())
+        let h = std.crypto.Sha1.new()
+        h.update(thin.view_of())
+        thin.push_bytes(h.finish())
+
+        let installed = index_and_install_pack(objects_dir, mut store, thin.view_of())?
+        // Base object was appended so the installed pack is self-contained with 2 objects!
+        assert installed.object_count == 2
+        assert std.text.from_utf8_slice(store.read(derived_oid)?.data.view_of())? == "hello blood"
+
+        let pf = bgit.pack.PackFile.open(installed.idx_path, installed.pack_path)?
+        defer pf.close()
+        assert pf.count == 2
+        assert pf.find_offset(base_oid)?.is_some()
+        assert pf.find_offset(derived_oid)?.is_some()
+
+        // Corrupt checksum must fail
+        let bad_vec = std.bytes.Bytes.into_vec(move thin)
+        let last = bad_vec.len() - 1
+        bad_vec[last] = bad_vec[last] ^ 0xffu8
+        let failed = try {
+            let _ = index_and_install_pack(objects_dir, mut store, bad_vec.view_of())?
+            false
+        } catch { _ => true }
+        assert failed
+    }
+}
+
+test "pack_write diverged branches and merge commit collection" {
+    provide { std.sys.MemFs } {
+        let dir = "/merge_repo/.git/objects"
+        let store = bgit.object.ObjectStore.new(dir)
+        defer store.close()
+
+        let id1 = bgit.object.Identity { name: "Ada", email: "ada@ex.org", timestamp: 1700000001, tz: "+0000" }
+        let id2 = bgit.object.Identity { name: "Ada", email: "ada@ex.org", timestamp: 1700000002, tz: "+0000" }
+        let id3 = bgit.object.Identity { name: "Ada", email: "ada@ex.org", timestamp: 1700000003, tz: "+0000" }
+        let id4 = bgit.object.Identity { name: "Ada", email: "ada@ex.org", timestamp: 1700000004, tz: "+0000" }
+
+        let b_a1 = store.write(.Blob, std.bytes.of_str("a1\n").view_of())?
+        let b_b1 = store.write(.Blob, std.bytes.of_str("b1\n").view_of())?
+        let e1: Vec<bgit.object.TreeEntry> = [
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "a.txt", oid: b_a1 },
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "b.txt", oid: b_b1 },
+        ]
+        let t1 = store.write(.Tree, bgit.object.format_tree_bytes(e1.view_of()).view_of())?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c1 = store.write(.Commit, bgit.object.format_commit_bytes(t1, no_p.view_of(), id1, id1, "base\n").view_of())?
+
+        // Branch A (remote has this): modifies a.txt
+        let b_a2 = store.write(.Blob, std.bytes.of_str("a2\n").view_of())?
+        let e2: Vec<bgit.object.TreeEntry> = [
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "a.txt", oid: b_a2 },
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "b.txt", oid: b_b1 },
+        ]
+        let t2 = store.write(.Tree, bgit.object.format_tree_bytes(e2.view_of()).view_of())?
+        let p_c1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = store.write(.Commit, bgit.object.format_commit_bytes(t2, p_c1.view_of(), id2, id2, "branch A\n").view_of())?
+
+        // Branch B: modifies b.txt
+        let b_b3 = store.write(.Blob, std.bytes.of_str("b3\n").view_of())?
+        let e3: Vec<bgit.object.TreeEntry> = [
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "a.txt", oid: b_a1 },
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "b.txt", oid: b_b3 },
+        ]
+        let t3 = store.write(.Tree, bgit.object.format_tree_bytes(e3.view_of()).view_of())?
+        let c3 = store.write(.Commit, bgit.object.format_commit_bytes(t3, p_c1.view_of(), id3, id3, "branch B\n").view_of())?
+
+        // Merge commit M combining c2 and c3
+        let em: Vec<bgit.object.TreeEntry> = [
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "a.txt", oid: b_a2 },
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "b.txt", oid: b_b3 },
+        ]
+        let tm = store.write(.Tree, bgit.object.format_tree_bytes(em.view_of()).view_of())?
+        let p_m: Vec<bgit.oid.Oid> = [c2, c3]
+        let cm = store.write(.Commit, bgit.object.format_commit_bytes(tm, p_m.view_of(), id4, id4, "merge\n").view_of())?
+
+        // Peer already has c2 (hence also c1, t1, b_a1, b_b1, t2, b_a2).
+        let w: Vec<bgit.oid.Oid> = [cm]
+        let h: Vec<bgit.oid.Oid> = [c2]
+        let oids = collect_objects_to_send(mut store, w.view_of(), h.view_of())?
+        assert oids.len() == 5
+        assert oids.contains(c3) && oids.contains(t3) && oids.contains(b_b3)
+        assert oids.contains(cm) && oids.contains(tm)
+        assert !oids.contains(c1) && !oids.contains(c2) && !oids.contains(b_a1) && !oids.contains(b_a2)
+
+        // When want is an ancestor of have, nothing is sent
+        let w_old: Vec<bgit.oid.Oid> = [c1]
+        let oids_empty = collect_objects_to_send(mut store, w_old.view_of(), h.view_of())?
+        assert oids_empty.len() == 0
+    }
+}

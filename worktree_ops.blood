@@ -1,0 +1,769 @@
+namespace bgit.worktree_ops
+
+priv fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn split_timestamp(ts: std.time.Timestamp) -> (u32, u32) {
+    if ts.ns <= 0i64 {
+        return (0u32, 0u32)
+    }
+    let s = (ts.ns / 1_000_000_000i64).to_u32()
+    let ns = (ts.ns % 1_000_000_000i64).to_u32()
+    (s, ns)
+}
+
+priv fn strip_rel_slashes(s: str) -> str {
+    let cur = s.clone()
+    while cur.starts_with("./") || cur.starts_with("/") {
+        if cur.starts_with("./") {
+            cur = cur[2..cur.len()].clone()
+        } else {
+            cur = cur[1..cur.len()].clone()
+        }
+    }
+    while cur.ends_with("/") {
+        cur = cur[0..(cur.len() - 1)].clone()
+    }
+    if cur == "." { return "" }
+    cur
+}
+
+priv fn strip_root_prefix(abs: str, root: str) -> Option<str> {
+    if abs == root {
+        return .Some("")
+    }
+    if root == "/" {
+        if abs.starts_with("/") {
+            return .Some(strip_rel_slashes(abs[1..abs.len()].clone()))
+        }
+        return .None
+    }
+    let prefix = "$root/"
+    if abs.starts_with(prefix) {
+        return .Some(strip_rel_slashes(abs[prefix.len()..abs.len()].clone()))
+    }
+    .None
+}
+
+priv fn resolve_existing_ancestor(path: str) -> Option<str> needs { std.sys.Fs } {
+    let suffix: Vec<str> = []
+    loop (cur: str = path.clone()) {
+        let parent = try { std.path.parent(cur)? } catch { _ => return .None }
+        let name = try { std.path.file_name(cur)? } catch { _ => return .None }
+        if parent == cur { return .None }
+        suffix.push(move name)
+        let resolved_opt: Option<str> = try {
+            .Some(std.sys.Fs.resolve(parent)?)
+        } catch {
+            _ => .None
+        }
+        if resolved_opt is .Some(rp) {
+            let out = rp.clone()
+            let i = suffix.len()
+            while i > 0 {
+                i = i - 1
+                out = std.path.join(out, suffix[i])
+            }
+            return .Some(std.path.normalize(out))
+        }
+        continue(parent)
+    }
+}
+
+priv fn open_sibling_temp(
+    dir: str,
+    leaf: str,
+    perm: u32,
+) -> (str, std.os.Fd) needs { std.sys.Fs } fails { bgit.Error } {
+    let (seed_a, seed_b) = std.sys.Fs.temp_seed(leaf)
+    loop (attempt: u64 = 0) {
+        if attempt >= 256 {
+            fail bgit.Error.Io { msg: "could not create temporary file for '$leaf' in '$dir'" }
+        }
+        let tmp_name = ".${leaf}.bgit-${seed_a}-${seed_b}-${attempt}.tmp"
+        let tmp_path = std.path.join(dir, tmp_name)
+        let fd_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open_mode_os(
+                std.path.OsPath.from_str(tmp_path),
+                .CreateNew,
+                perm,
+            )?)
+        } catch {
+            e => {
+                if e.kind == .Exists {
+                    .None
+                } else {
+                    fail bgit.Error.Io { msg: "open $tmp_path: $e" }
+                }
+            }
+        }
+        match move fd_opt {
+            .Some(fd) => break (move tmp_path, move fd)
+            .None => continue(attempt + 1)
+        }
+    }
+}
+
+/// Write a single worktree entry (regular file, executable file, symlink, or submodule gitlink dir)
+/// atomically with exact POSIX mode bits and return its `lstat` metadata.
+pub fn write_worktree_entry(
+    root: str,
+    rel_path: str,
+    mode: u32,
+    data: [u8],
+) -> std.sys.Stat needs { std.sys.Fs } fails { bgit.Error } {
+    let full = std.path.join(root, rel_path)
+    let parent = std.path.parent(full) ?? ""
+    if !parent.is_empty() && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "mkdir $parent: $e" }
+        }
+    }
+
+    if mode == 0o160000u32 {
+        if lstat_opt(full) is .Some(existing_st) && existing_st.kind != .Dir {
+            try {
+                std.sys.Fs.remove(full)?
+            } catch {
+                e => fail bgit.Error.Io { msg: "remove $full: $e" }
+            }
+        }
+        try {
+            std.sys.Fs.make_dir_all(full)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "mkdir $full: $e" }
+        }
+        return try {
+            std.sys.Fs.lstat(full)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "lstat $full: $e" }
+        }
+    }
+
+    if mode == 0o120000u32 {
+        if lstat_opt(full) is .Some(existing_st) {
+            if existing_st.kind == .Dir {
+                try {
+                    std.sys.Fs.remove_tree(full)?
+                } catch {
+                    e => fail bgit.Error.Io { msg: "remove_tree $full: $e" }
+                }
+            } else {
+                try {
+                    std.sys.Fs.remove(full)?
+                } catch {
+                    e => fail bgit.Error.Io { msg: "remove $full: $e" }
+                }
+            }
+        }
+        let target = try {
+            std.text.from_utf8_slice(data)?
+        } catch {
+            _ => fail bgit.Error.BadObject { msg: "non-utf8 symlink target for '$rel_path'" }
+        }
+        try {
+            std.sys.Fs.symlink(target, full)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "symlink $full -> $target: $e" }
+        }
+        return try {
+            std.sys.Fs.lstat(full)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "lstat $full: $e" }
+        }
+    }
+
+    // Regular or executable file (0o100644 or 0o100755)
+    if lstat_opt(full) is .Some(existing_st) && existing_st.kind == .Dir {
+        try {
+            std.sys.Fs.remove_tree(full)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "remove_tree $full: $e" }
+        }
+    }
+
+    let perm: u32 = if mode == 0o100755u32 { 0o755u32 } else { 0o644u32 }
+    let dir = if parent.is_empty() { root.clone() } else { parent.clone() }
+    let leaf = try { std.path.file_name(full)? } catch { _ => "file" }
+    let (tmp_path, fd) = open_sibling_temp(dir, leaf, perm)?
+
+    let write_res = try std.sys.Fs.write_all(fd, data)
+    match move write_res {
+        .Ok(_) => {
+            try {
+                std.sys.Fs.close(move fd)?
+            } catch {
+                e => {
+                    let _ = try std.sys.Fs.remove(tmp_path)
+                    fail bgit.Error.Io { msg: "close $tmp_path: $e" }
+                }
+            }
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail bgit.Error.Io { msg: "write $tmp_path: $e" }
+        }
+    }
+
+    try {
+        std.sys.Fs.rename(tmp_path, full)?
+    } catch {
+        e => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail bgit.Error.Io { msg: "rename $tmp_path -> $full: $e" }
+        }
+    }
+
+    try {
+        std.sys.Fs.lstat(full)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "lstat $full: $e" }
+    }
+}
+
+/// Best-effort remove a worktree file and prune empty parent directories up to `root`.
+pub fn remove_worktree_file(root: str, rel_path: str) needs { std.sys.Fs } {
+    let clean_rel = strip_rel_slashes(std.path.normalize(rel_path))
+    if clean_rel.is_empty() || clean_rel == ".." || clean_rel.starts_with("../") {
+        return
+    }
+    let full = std.path.join(root, clean_rel)
+    let _ = try std.sys.Fs.remove(full)
+
+    loop (cur_rel: str = clean_rel) {
+        let slash_opt: Option<u64> = try { .Some(std.text.rfind(cur_rel, "/")?) } catch { _ => .None }
+        let .Some(slash) = slash_opt else { break }
+        if slash == 0 { break }
+        let parent_rel = cur_rel[0..slash].clone()
+        let dir = std.path.join(root, parent_rel)
+        let entries = try { std.sys.Fs.list(dir)? } catch { _ => break }
+        if entries.len() > 0 {
+            break
+        }
+        let rm_res = try std.sys.Fs.remove(dir)
+        match move rm_res {
+            .Ok(_) => continue(parent_rel)
+            .Err(_) => break
+        }
+    }
+}
+
+/// Construct a stage-0 `IndexEntry` from a worktree `Stat`, clamping negative timestamps to 0.
+pub fn index_entry_from_stat(
+    rel_path: str,
+    mode: u32,
+    oid: bgit.oid.Oid,
+    st: std.sys.Stat,
+    content_len: u64,
+) -> bgit.index.IndexEntry {
+    let (ctime_s, ctime_ns) = split_timestamp(st.changed)
+    let (mtime_s, mtime_ns) = split_timestamp(st.modified)
+    let file_size: u32 = if mode == 0o120000u32 || st.kind == .Symlink {
+        (content_len & 0xffffffffu64).to_u32()
+    } else if mode == 0o160000u32 {
+        0u32
+    } else {
+        (st.len & 0xffffffffu64).to_u32()
+    }
+    let dev: u32 = (st.dev & 0xffffffffu64).to_u32()
+    let ino: u32 = (st.inode & 0xffffffffu64).to_u32()
+    let flags: u16 = if rel_path.len() < 4095 {
+        rel_path.len().to_u16()
+    } else {
+        4095u16
+    }
+    bgit.index.IndexEntry {
+        ctime_s,
+        ctime_ns,
+        mtime_s,
+        mtime_ns,
+        dev,
+        ino,
+        mode,
+        uid: 0u32,
+        gid: 0u32,
+        file_size,
+        oid,
+        flags,
+        stage: 0u8,
+        path: rel_path.clone(),
+    }
+}
+
+/// Construct a stage-0 `IndexEntry` with zeroed stat metadata (e.g. for `reset --mixed` / `restore --staged`).
+pub fn zero_stat_index_entry(
+    rel_path: str,
+    mode: u32,
+    oid: bgit.oid.Oid,
+) -> bgit.index.IndexEntry {
+    let flags: u16 = if rel_path.len() < 4095 {
+        rel_path.len().to_u16()
+    } else {
+        4095u16
+    }
+    bgit.index.IndexEntry {
+        ctime_s: 0u32,
+        ctime_ns: 0u32,
+        mtime_s: 0u32,
+        mtime_ns: 0u32,
+        dev: 0u32,
+        ino: 0u32,
+        mode,
+        uid: 0u32,
+        gid: 0u32,
+        file_size: 0u32,
+        oid,
+        flags,
+        stage: 0u8,
+        path: rel_path.clone(),
+    }
+}
+
+/// Check if the working tree file at `root/e.path` differs from index entry `e`
+/// (missing, wrong type, wrong mode, or different content SHA-1).
+pub fn is_worktree_dirty(root: str, e: bgit.index.IndexEntry) -> bool needs { std.sys.Fs } {
+    if e.mode == 0o160000u32 {
+        return false
+    }
+    let full = std.path.join(root, e.path)
+    let st_opt = lstat_opt(full)
+    let .Some(st) = st_opt else {
+        return true
+    }
+    let idx_is_link = e.mode == 0o120000u32
+    if idx_is_link {
+        if st.kind != .Symlink { return true }
+        let target = try { std.sys.Fs.read_link(full)? } catch { _ => return true }
+        let oid = bgit.oid.hash_object("blob", std.bytes.of_str(target).view_of())
+        return oid != e.oid
+    }
+    if st.kind != .File {
+        return true
+    }
+    let is_exec = (st.mode & 0o111u16) != 0u16
+    let wt_mode: u32 = if is_exec { 0o100755u32 } else { 0o100644u32 }
+    if wt_mode != e.mode {
+        return true
+    }
+    let (_, mtime_ns) = split_timestamp(st.modified)
+    let ino: u32 = (st.inode & 0xffffffffu64).to_u32()
+    if st.modified.ns > 0i64
+        && e.mtime_s > 0u32
+        && bgit.status.stat_matches_index(e, st)
+        && mtime_ns == e.mtime_ns
+        && (e.ino == 0u32 || ino == e.ino)
+    {
+        return false
+    }
+    let bytes = try { std.sys.Fs.read(full)? } catch { _ => return true }
+    let oid = bgit.oid.hash_object("blob", bytes.view_of())
+    oid != e.oid
+}
+
+/// Normalize a pathspec relative to `cwd` into a repo-relative path (`""` for root,
+/// no leading `./`, no trailing `/`), handling symlinked ancestor prefixes like `/var` -> `/private/var`.
+pub fn normalize_pathspec(
+    root: str,
+    cwd: str,
+    raw: str,
+) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let raw_root = std.path.normalize(root)
+    let resolved_root = std.path.normalize(
+        try { std.sys.Fs.resolve(root)? } catch { _ => raw_root.clone() }
+    )
+    let raw_cwd = std.path.normalize(cwd)
+    let resolved_cwd = std.path.normalize(
+        try { std.sys.Fs.resolve(cwd)? } catch { _ => raw_cwd.clone() }
+    )
+
+    if raw == "." && (resolved_cwd == resolved_root || raw_cwd == raw_root) {
+        return ""
+    }
+
+    let joined = if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        std.path.join(resolved_cwd, raw)
+    }
+    let norm_abs = std.path.normalize(joined)
+
+    if strip_root_prefix(norm_abs, resolved_root) is .Some(rel) {
+        return rel.clone()
+    }
+    if resolved_root != raw_root {
+        if strip_root_prefix(norm_abs, raw_root) is .Some(rel) {
+            return rel.clone()
+        }
+    }
+
+    if resolve_existing_ancestor(norm_abs) is .Some(res_abs) {
+        if strip_root_prefix(res_abs, resolved_root) is .Some(rel) {
+            return rel.clone()
+        }
+        if resolved_root != raw_root {
+            if strip_root_prefix(res_abs, raw_root) is .Some(rel) {
+                return rel.clone()
+            }
+        }
+    }
+
+    fail bgit.Error.Usage { msg: "'$raw' is outside repository at '$root'" }
+}
+
+/// Check whether a repo-relative path matches a normalized repo-relative pathspec.
+pub fn path_matches_spec(path: str, rel_spec: str) -> bool {
+    if rel_spec.is_empty() { return true }
+    if path == rel_spec { return true }
+    path.len() > rel_spec.len()
+        && path.starts_with(rel_spec)
+        && path.byte(rel_spec.len()) == 47u8
+}
+
+priv fn dir_has_non_deleted_files(
+    root: str,
+    rel_dir: str,
+    deleted_set: Set<str>,
+) -> bool needs { std.sys.Fs } {
+    let abs_dir = std.path.join(root, rel_dir)
+    let entries = try { std.sys.Fs.list(abs_dir)? } catch { _ => return false }
+    for e in entries {
+        let child_rel = "$rel_dir/${e.name}"
+        if e.kind == .Dir {
+            if dir_has_non_deleted_files(root, child_rel, deleted_set) {
+                return true
+            }
+        } else {
+            if !deleted_set.contains(child_rel) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn clear_blocking_ancestors(root: str, rel_path: str) needs { std.sys.Fs } fails { bgit.Error } {
+    for i in 0..rel_path.len() {
+        if rel_path.byte(i) == 47u8 && i > 0 {
+            let anc = rel_path[0..i].clone()
+            let full_anc = std.path.join(root, anc)
+            if lstat_opt(full_anc) is .Some(st) && st.kind != .Dir {
+                try {
+                    std.sys.Fs.remove(full_anc)?
+                } catch {
+                    e => fail bgit.Error.Io { msg: "remove $full_anc: $e" }
+                }
+            }
+        }
+    }
+}
+
+/// Transition the working tree and index from `old_tree` to `new_tree`.
+/// Uses O(changed subtrees) `diff_tree_oids`, validates local/untracked overwrites when `!force`,
+/// and optionally resets all dirty/staged tracked entries to `new_tree` when `reset_dirty_tracked`.
+pub fn checkout_tree_transition(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    old_tree: Option<bgit.oid.Oid>,
+    new_tree: bgit.oid.Oid,
+    force: bool,
+    reset_dirty_tracked: bool,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let changes = bgit.diff_cmd.diff_tree_oids(mut store, old_tree, .Some(new_tree), true)?
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    let parsed_ct = move parsed.cache_tree
+
+    let idx_map = Map.new<str, bgit.index.IndexEntry>()
+    let has_unmerged = false
+    for e in move parsed.entries {
+        if e.stage == 0u8 {
+            idx_map.insert(e.path.clone(), move e)
+        } else {
+            has_unmerged = true
+        }
+    }
+
+    if !force {
+        if has_unmerged {
+            fail bgit.Error.Usage {
+                msg: "error: you need to resolve your current index first",
+            }
+        }
+
+        let deleted_set = Set.new<str>()
+        for c in changes {
+            if c.status == "D" {
+                let _ = deleted_set.insert(c.path.clone())
+            }
+        }
+
+        for c in changes {
+            if c.status == "M" || c.status == "D" {
+                match idx_map.lookup(c.path) {
+                    .None => {
+                        fail bgit.Error.Usage {
+                            msg: "error: Your local changes to the following files would be overwritten by checkout: ${c.path}",
+                        }
+                    }
+                    .Some(ie) => {
+                        let matches_old = ie.oid == c.old_oid && ie.mode == c.old_mode
+                        let matches_new = c.status == "M" && ie.oid == c.new_oid && ie.mode == c.new_mode
+                        if !matches_old && !matches_new {
+                            fail bgit.Error.Usage {
+                                msg: "error: Your local changes to the following files would be overwritten by checkout: ${c.path}",
+                            }
+                        }
+                        if is_worktree_dirty(r.root, ie) {
+                            fail bgit.Error.Usage {
+                                msg: "error: Your local changes to the following files would be overwritten by checkout: ${c.path}",
+                            }
+                        }
+                    }
+                }
+            } else if c.status == "A" {
+                let full = std.path.join(r.root, c.path)
+                if lstat_opt(full) is .Some(st) {
+                    if st.kind == .Dir {
+                        if c.new_mode != 0o160000u32 && dir_has_non_deleted_files(r.root, c.path, deleted_set) {
+                            fail bgit.Error.Usage {
+                                msg: "error: The following untracked working tree files would be overwritten by checkout: ${c.path}",
+                            }
+                        }
+                    } else {
+                        match idx_map.lookup(c.path) {
+                            .Some(ie) => {
+                                if ie.oid != c.new_oid || ie.mode != c.new_mode || is_worktree_dirty(r.root, ie) {
+                                    fail bgit.Error.Usage {
+                                        msg: "error: Your local changes to the following files would be overwritten by checkout: ${c.path}",
+                                    }
+                                }
+                            }
+                            .None => {
+                                fail bgit.Error.Usage {
+                                    msg: "error: The following untracked working tree files would be overwritten by checkout: ${c.path}",
+                                }
+                            }
+                        }
+                    }
+                } else if idx_map.lookup(c.path) is .Some(ie) {
+                    if ie.oid != c.new_oid || ie.mode != c.new_mode {
+                        fail bgit.Error.Usage {
+                            msg: "error: Your local changes to the following files would be overwritten by checkout: ${c.path}",
+                        }
+                    }
+                }
+
+                // Check whether any ancestor component is an existing non-directory not scheduled for deletion
+                for i in 0..c.path.len() {
+                    if c.path.byte(i) == 47u8 && i > 0 {
+                        let anc = c.path[0..i].clone()
+                        if deleted_set.contains(anc) { continue }
+                        let full_anc = std.path.join(r.root, anc)
+                        if lstat_opt(full_anc) is .Some(anc_st) && anc_st.kind != .Dir {
+                            if idx_map.contains(anc) {
+                                fail bgit.Error.Usage {
+                                    msg: "error: Your local changes to the following files would be overwritten by checkout: $anc",
+                                }
+                            }
+                            fail bgit.Error.Usage {
+                                msg: "error: The following untracked working tree files would be overwritten by checkout: $anc",
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let changed_paths: Vec<str> = []
+    let index_modified = has_unmerged
+    let written_paths = Set.new<str>()
+
+    // Pass 1: remove all deleted paths first (frees file->dir slots & prunes empty dirs)
+    for c in changes {
+        if c.status == "D" {
+            remove_worktree_file(r.root, c.path)
+            let _ = idx_map.remove(c.path)
+            changed_paths.push(c.path.clone())
+            index_modified = true
+        }
+    }
+
+    // Pass 2: materialize all added and modified paths
+    for c in changes {
+        if c.status == "A" || c.status == "M" {
+            if force {
+                clear_blocking_ancestors(r.root, c.path)?
+            }
+            let st = write_worktree_entry(r.root, c.path, c.new_mode, c.new_bytes.view_of())?
+            let ie = index_entry_from_stat(c.path, c.new_mode, c.new_oid, st, c.new_bytes.len())
+            idx_map.insert(c.path.clone(), move ie)
+            let _ = written_paths.insert(c.path.clone())
+            changed_paths.push(c.path.clone())
+            index_modified = true
+        }
+    }
+
+    // Pass 3: when resetting dirty tracked files (reset --hard / switch -f),
+    // reconcile any remaining staged/unstaged drift against new_tree.
+    if reset_dirty_tracked {
+        let target_flat = bgit.object.flatten_tree(mut store, new_tree)?
+
+        // Remove staged entries absent from new_tree (e.g. newly `git add`ed files) from index and worktree
+        let extra_staged: Vec<str> = []
+        for k in idx_map.keys_view() {
+            if !target_flat.contains(k) {
+                extra_staged.push(k.clone())
+            }
+        }
+        for p in extra_staged {
+            remove_worktree_file(r.root, p)
+            let _ = idx_map.remove(p)
+            changed_paths.push(p.clone())
+            index_modified = true
+        }
+
+        // Restore any entry in new_tree that is missing, staged-modified, or dirty in worktree
+        let target_paths: Vec<str> = []
+        for k in target_flat.keys_view() {
+            target_paths.push(k.clone())
+        }
+        target_paths.sort()
+
+        for p in target_paths {
+            if written_paths.contains(p) { continue }
+            let .Some(fe) = target_flat.lookup(p) else { continue }
+            let needs_restore = match idx_map.lookup(p) {
+                .None => true
+                .Some(ie) => {
+                    if ie.oid != fe.oid || ie.mode != fe.mode {
+                        true
+                    } else {
+                        is_worktree_dirty(r.root, ie)
+                    }
+                }
+            }
+            if needs_restore {
+                if force {
+                    clear_blocking_ancestors(r.root, p)?
+                }
+                let data: Vec<u8> = if fe.mode == 0o160000u32 {
+                    []
+                } else {
+                    store.read(fe.oid)?.data
+                }
+                let st = write_worktree_entry(r.root, p, fe.mode, data.view_of())?
+                let ie = index_entry_from_stat(p, fe.mode, fe.oid, st, data.len())
+                idx_map.insert(p.clone(), move ie)
+                changed_paths.push(p.clone())
+                index_modified = true
+            }
+        }
+    }
+
+    let index_exists = lstat_opt(std.path.join(r.git_dir, "index")).is_some()
+    if !index_modified && index_exists {
+        return
+    }
+
+    let new_entries = Vec.with_capacity<bgit.index.IndexEntry>(idx_map.len())
+    let pairs = std.Map.into_entries(move idx_map)
+    for pair in move pairs {
+        let (_, e) = move pair
+        new_entries.push(move e)
+    }
+    bgit.index.sort_index_entries(mut new_entries)
+
+    let new_ct: Option<bgit.index.CacheTree> = if has_unmerged {
+        .None
+    } else {
+        match parsed_ct {
+            .Some(ct) => .Some(bgit.index.invalidate_cache_tree(ct, changed_paths.view_of()))
+            .None => .None
+        }
+    }
+    bgit.index.write_index(r.git_dir, new_entries.view_of(), new_ct)?
+}
+
+test "worktree_ops write regular exec symlink gitlink and prune empty dirs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+
+        let reg_bytes = std.bytes.of_str("hello\n")
+        let st_reg = write_worktree_entry("/repo", "a/b/hello.txt", 0o100644u32, reg_bytes.view_of())?
+        assert st_reg.kind == .File
+        assert (st_reg.mode & 0o111u16) == 0u16
+        assert std.sys.Fs.read_text("/repo/a/b/hello.txt")? == "hello\n"
+
+        let exe_bytes = std.bytes.of_str("#!/bin/sh\necho hi\n")
+        let st_exe = write_worktree_entry("/repo", "bin/run.sh", 0o100755u32, exe_bytes.view_of())?
+        assert st_exe.kind == .File
+        // MemFs leaves POSIX mode bits at 0; real filesystems set 0o755.
+        if st_exe.mode != 0u16 {
+            assert (st_exe.mode & 0o111u16) != 0u16
+        }
+
+        let link_bytes = std.bytes.of_str("a/b/hello.txt")
+        let st_link = write_worktree_entry("/repo", "latest", 0o120000u32, link_bytes.view_of())?
+        assert st_link.kind == .Symlink
+        assert std.sys.Fs.read_link("/repo/latest")? == "a/b/hello.txt"
+
+        let empty: Vec<u8> = []
+        let st_sub = write_worktree_entry("/repo", "deps/sub", 0o160000u32, empty.view_of())?
+        assert st_sub.kind == .Dir
+
+        // index_entry_from_stat clamps negative timestamps and uses content_len for symlinks
+        let link_oid = bgit.oid.hash_object("blob", link_bytes.view_of())
+        let neg_st = std.sys.Stat {
+            kind: .Symlink,
+            len: 0u64,
+            modified: std.time.Timestamp { ns: -500i64 },
+            inode: 7u64,
+            mode: 0o777u16,
+            dev: 3u64,
+            changed: std.time.Timestamp { ns: -100i64 },
+        }
+        let link_ie = index_entry_from_stat("latest", 0o120000u32, link_oid, neg_st, link_bytes.len())
+        assert link_ie.ctime_s == 0u32 && link_ie.ctime_ns == 0u32
+        assert link_ie.mtime_s == 0u32 && link_ie.mtime_ns == 0u32
+        assert link_ie.file_size == link_bytes.len().to_u32()
+        assert link_ie.stage == 0u8
+        assert (link_ie.flags & 0x0fffu16) == 6u16
+        assert !is_worktree_dirty("/repo", link_ie)
+
+        // Modifying regular file to same length still registers dirty
+        let reg_oid = bgit.oid.hash_object("blob", reg_bytes.view_of())
+        let reg_ie = index_entry_from_stat("a/b/hello.txt", 0o100644u32, reg_oid, st_reg, reg_bytes.len())
+        assert !is_worktree_dirty("/repo", reg_ie)
+        std.sys.write_text("/repo/a/b/hello.txt", "world\n")?
+        assert is_worktree_dirty("/repo", reg_ie)
+
+        // remove_worktree_file prunes empty ancestor dirs up to root without removing root
+        remove_worktree_file("/repo", "a/b/hello.txt")
+        assert !std.sys.Fs.exists("/repo/a/b/hello.txt")?
+        assert !std.sys.Fs.exists("/repo/a/b")?
+        assert !std.sys.Fs.exists("/repo/a")?
+        assert std.sys.Fs.exists("/repo")?
+
+        // normalize_pathspec handles subdir cwd, leading ./, trailing /, and outside-repo rejection
+        std.sys.Fs.make_dir_all("/repo/sub/deep")?
+        assert normalize_pathspec("/repo", "/repo", ".")? == ""
+        assert normalize_pathspec("/repo", "/repo", "./sub/deep/")? == "sub/deep"
+        assert normalize_pathspec("/repo", "/repo/sub", "deep/file.txt")? == "sub/deep/file.txt"
+        let outside = try {
+            let _ = normalize_pathspec("/repo", "/repo", "../escape.txt")?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("outside repository")
+            _ => false
+        }
+        assert outside
+    }
+}

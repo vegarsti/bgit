@@ -1,0 +1,544 @@
+namespace bgit.object
+
+@derive(Copy, Eq, Show)
+pub enum ObjKind {
+    Commit
+    Tree
+    Blob
+    Tag
+}
+
+pub fn ObjKind.name(k: ObjKind) -> str {
+    match k {
+        .Commit => "commit"
+        .Tree => "tree"
+        .Blob => "blob"
+        .Tag => "tag"
+    }
+}
+
+pub fn ObjKind.from_name(s: str) -> ObjKind fails { bgit.Error } {
+    if s == "commit" { return .Commit }
+    if s == "tree" { return .Tree }
+    if s == "blob" { return .Blob }
+    if s == "tag" { return .Tag }
+    fail bgit.Error.BadObject { msg: "unknown object kind: $s" }
+}
+
+pub fn ObjKind.from_pack_code(c: u8) -> ObjKind fails { bgit.Error } {
+    if c == 1u8 { return .Commit }
+    if c == 2u8 { return .Tree }
+    if c == 3u8 { return .Blob }
+    if c == 4u8 { return .Tag }
+    fail bgit.Error.BadPack { msg: "unknown pack type code: $c" }
+}
+
+pub fn ObjKind.to_pack_code(k: ObjKind) -> u8 {
+    match k {
+        .Commit => 1u8
+        .Tree => 2u8
+        .Blob => 3u8
+        .Tag => 4u8
+    }
+}
+
+pub struct RawObject {
+    pub kind: ObjKind
+    pub data: Vec<u8>
+}
+
+pub linear struct ObjectStore {
+    pub objects_dir: str
+    pub packs: Vec<bgit.pack.PackFile>
+    pub packs_loaded: bool
+}
+
+pub fn ObjectStore.new(objects_dir: str) -> ObjectStore {
+    ObjectStore { objects_dir: objects_dir.clone(), packs: [], packs_loaded: false }
+}
+
+pub fn ObjectStore.close(move s: ObjectStore) needs { std.sys.Fs } {
+    let ObjectStore { objects_dir: _, packs, packs_loaded: _ } = move s
+    for p in move packs {
+        bgit.pack.PackFile.close(move p)
+    }
+}
+
+pub fn ObjectStore.ensure_packs(mut s: ObjectStore) needs { std.sys.Fs } fails { bgit.Error } {
+    if s.packs_loaded { return }
+    s.packs_loaded = true
+    let pack_dir = std.path.join(s.objects_dir, "pack")
+    let exists = try { std.sys.Fs.exists(pack_dir)? } catch { _ => false }
+    if !exists { return }
+    let entries = try { std.sys.Fs.list(pack_dir)? } catch { e => fail bgit.Error.Io { msg: "list $pack_dir: $e" } }
+    // Collect pack pairs and sort newest-mtime first so recent commits hit pack 0 immediately
+    let cands: Vec<(i64, str, str)> = []
+    for entry in entries {
+        if entry.name.ends_with(".idx") {
+            let stem = entry.name[0..(entry.name.len() - 4)].clone()
+            let idx_path = std.path.join(pack_dir, entry.name)
+            let pack_path = std.path.join(pack_dir, "${stem}.pack")
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(pack_path)?) } catch { _ => .None }
+            if st_opt is .Some(st) {
+                cands.push((st.modified.ns, move idx_path, move pack_path))
+            }
+        }
+    }
+    if cands.len() > 1u64 {
+        cands.sort_by { a, b =>
+            let (ta, _, _) = a
+            let (tb, _, _) = b
+            if ta > tb { .Less } else if ta < tb { .Greater } else { .Equal }
+        }
+    }
+    for cand in move cands {
+        let (_, idx_path, pack_path) = move cand
+        let pf = bgit.pack.PackFile.open(idx_path, pack_path)?
+        s.packs.push(move pf)
+    }
+}
+
+priv fn read_loose(objects_dir: str, oid: bgit.oid.Oid) -> Option<RawObject> needs { std.sys.Fs } fails { bgit.Error } {
+    let hex = oid.to_hex()
+    let path = std.path.join(std.path.join(objects_dir, hex[0..2].clone()), hex[2..40].clone())
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return .None }
+    let compressed = try { std.sys.Fs.read(path)? } catch { e => fail bgit.Error.Io { msg: "read $path: $e" } }
+    let opts = std.compress.deflate.Options.default()
+    let raw = try {
+        std.compress.deflate.inflate_zlib(compressed.view_of(), opts)?
+    } catch { e => fail bgit.Error.BadObject { msg: "inflate loose $hex: $e" } }
+    // Parse "<kind> <size>\0<body>"
+    let nul: u64 = raw.len()
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            nul = i
+            break
+        }
+    }
+    if nul == raw.len() {
+        fail bgit.Error.BadObject { msg: "missing NUL header in loose $hex" }
+    }
+    let header = try { std.text.from_utf8_slice(raw.view_of()[0..nul])? } catch { _ => fail bgit.Error.BadObject { msg: "non-utf8 header in $hex" } }
+    let sp = try { header.find(" ")? } catch { _ => fail bgit.Error.BadObject { msg: "bad header '$header' in $hex" } }
+    let kind_str = header[0..sp].clone()
+    let kind = ObjKind.from_name(kind_str)?
+    let body = raw.slice(nul + 1, raw.len())
+    .Some(RawObject { kind, data: move body })
+}
+
+priv fn read_from_packs(mut s: ObjectStore, oid: bgit.oid.Oid) -> Option<RawObject> needs { std.sys.Fs } fails { bgit.Error } {
+    for i in 0..s.packs.len() {
+        let off_opt = s.packs[i].find_offset(oid)?
+        if off_opt is .Some(off) {
+            let entry = s.packs[i].read_at(off)?
+            match move entry {
+                .Raw { type_code, data } => {
+                    let kind = ObjKind.from_pack_code(type_code)?
+                    return .Some(RawObject { kind, data: move data })
+                }
+                .RefDelta { base_oid, deltas } => {
+                    let base_obj = read_object_loaded(mut s, base_oid)?
+                    let cur = move base_obj.data
+                    for d in move deltas {
+                        cur = bgit.pack.apply_delta(cur.view_of(), d.view_of())?
+                    }
+                    return .Some(RawObject { kind: base_obj.kind, data: move cur })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_object_loaded(mut s: ObjectStore, oid: bgit.oid.Oid) -> RawObject needs { std.sys.Fs } fails { bgit.Error } {
+    if read_from_packs(mut s, oid)? is .Some(obj) {
+        return move obj
+    }
+    if read_loose(s.objects_dir, oid)? is .Some(obj) {
+        return move obj
+    }
+    fail bgit.Error.NotFound { what: "object ${oid.to_hex()}" }
+}
+
+pub fn ObjectStore.read(mut s: ObjectStore, oid: bgit.oid.Oid) -> RawObject needs { std.sys.Fs } fails { bgit.Error } {
+    // Check pack indexes in memory first (zero syscalls), then fall back to loose objects
+    s.ensure_packs()?
+    if read_from_packs(mut s, oid)? is .Some(obj) {
+        return move obj
+    }
+    if read_loose(s.objects_dir, oid)? is .Some(obj) {
+        return move obj
+    }
+    fail bgit.Error.NotFound { what: "object ${oid.to_hex()}" }
+}
+
+/// Resolve an abbreviated hex prefix (length 4..40) across loose objects and packfiles.
+pub fn ObjectStore.resolve_prefix(mut s: ObjectStore, prefix: str) -> Option<bgit.oid.Oid> needs { std.sys.Fs } fails { bgit.Error } {
+    if prefix.len() < 4 || prefix.len() > 40 || !bgit.oid.is_hex_str(prefix) {
+        return .None
+    }
+    if prefix.len() == 40 {
+        let oid = bgit.oid.Oid.from_hex(prefix)?
+        // Check if it exists
+        let found = try {
+            let _ = s.read(oid)?
+            true
+        } catch { _ => false }
+        return if found { .Some(oid) } else { .None }
+    }
+    let matches: Vec<bgit.oid.Oid> = []
+    // 1. Loose objects under objects/<p0..p2>/
+    let dir_name = prefix[0..2].clone()
+    let rest_prefix = prefix[2..prefix.len()].clone()
+    let loose_dir = std.path.join(s.objects_dir, dir_name)
+    let has_loose = try { std.sys.Fs.exists(loose_dir)? } catch { _ => false }
+    if has_loose {
+        let entries = try { std.sys.Fs.list(loose_dir)? } catch { _ => [] }
+        for e in entries {
+            if e.name.len() == 38 && e.name.starts_with(rest_prefix) {
+                let full = "$dir_name${e.name}"
+                let oid = try { bgit.oid.Oid.from_hex(full)? } catch { _ => continue }
+                if !matches.contains(oid) { matches.push(oid) }
+            }
+        }
+    }
+    // 2. Packfiles
+    s.ensure_packs()?
+    for p in s.packs {
+        let pmatches: Vec<bgit.oid.Oid> = []
+        p.find_prefix(prefix, mut pmatches)?
+        for o in pmatches {
+            if !matches.contains(o) { matches.push(o) }
+        }
+    }
+    if matches.len() == 0 { return .None }
+    if matches.len() > 1 { fail bgit.Error.Ambiguous { prefix: prefix.clone() } }
+    .Some(matches[0])
+}
+
+// --- Commit, Tree, Tag parsers ---
+
+@derive(Eq, Show)
+pub struct Identity {
+    pub name: str
+    pub email: str
+    pub timestamp: i64
+    pub tz: str
+}
+
+pub fn parse_identity(line: str) -> Identity {
+    // Format: "Name <email> 1700000000 +0100"
+    let lt = try { line.find("<")? } catch { _ => return Identity { name: line.trim(), email: "", timestamp: 0, tz: "+0000" } }
+    let gt = try { line.find_from(">", lt)? } catch { _ => return Identity { name: line.trim(), email: "", timestamp: 0, tz: "+0000" } }
+    let name = line[0..lt].trim()
+    let email = line[(lt + 1)..gt].trim()
+    let rest = line[(gt + 1)..line.len()].trim()
+    let parts = rest.split(" ")
+    let ts: i64 = if parts.len() >= 1 { std.num.parse_i64(parts[0]) ?? 0 } else { 0 }
+    let tz: str = if parts.len() >= 2 { parts[1].clone() } else { "+0000" }
+    Identity { name, email, timestamp: ts, tz }
+}
+
+pub struct Commit {
+    pub oid: bgit.oid.Oid
+    pub tree: bgit.oid.Oid
+    pub parents: Vec<bgit.oid.Oid>
+    pub author: Identity
+    pub committer: Identity
+    pub message: str
+}
+
+pub fn parse_commit(oid: bgit.oid.Oid, data: [u8]) -> Commit fails { bgit.Error } {
+    let text = try { std.text.from_utf8_slice(data)? } catch { _ => fail bgit.Error.BadObject { msg: "non-utf8 commit ${oid.to_hex()}" } }
+    let tree = bgit.oid.Oid.zero()
+    let parents: Vec<bgit.oid.Oid> = []
+    let author = Identity { name: "", email: "", timestamp: 0, tz: "+0000" }
+    let committer = Identity { name: "", email: "", timestamp: 0, tz: "+0000" }
+
+    let split_idx = try { text.find("\n\n")? } catch { _ => text.len() }
+    let headers = text[0..split_idx].clone()
+    let message = if split_idx + 2 <= text.len() { text[(split_idx + 2)..text.len()].clone() } else { "" }
+
+    for line in headers.lines() {
+        if line.starts_with("tree ") {
+            tree = bgit.oid.Oid.from_hex(line[5..line.len()].trim())?
+        } else if line.starts_with("parent ") {
+            parents.push(bgit.oid.Oid.from_hex(line[7..line.len()].trim())?)
+        } else if line.starts_with("author ") {
+            author = parse_identity(line[7..line.len()].clone())
+        } else if line.starts_with("committer ") {
+            committer = parse_identity(line[10..line.len()].clone())
+        }
+    }
+    Commit { oid, tree, parents, author, committer, message }
+}
+
+pub struct CommitLight {
+    pub oid: bgit.oid.Oid
+    pub parents: Vec<bgit.oid.Oid>
+    pub commit_ts: i64
+    pub subject: str
+}
+
+priv fn parse_ascii_i64(data: [u8], start: u64, end: u64) -> i64 {
+    let neg = false
+    let pos = start
+    if pos < end && data[pos] == 45u8 {
+        neg = true
+        pos = pos + 1
+    }
+    let acc: i64 = 0
+    for i in pos..end {
+        let b = data[i]
+        if b < 48u8 || b > 57u8 { break }
+        acc = acc * 10 + (b - 48u8).to_i64()
+    }
+    if neg { -acc } else { acc }
+}
+
+/// Fast byte-level commit parser for `log --oneline`: extracts parents, committer timestamp, and subject.
+pub fn parse_commit_light(oid: bgit.oid.Oid, data: [u8]) -> CommitLight fails { bgit.Error } {
+    let parents: Vec<bgit.oid.Oid> = []
+    let commit_ts: i64 = 0
+    let pos: u64 = 0
+    let msg_start: u64 = data.len
+
+    loop () {
+        if pos >= data.len { break }
+        if data[pos] == 10u8 {
+            msg_start = pos + 1
+            break
+        }
+        // Find end of header line
+        let nl = pos
+        loop (k: u64 = pos) {
+            if k >= data.len { nl = data.len; break }
+            if data[k] == 10u8 { nl = k; break }
+            continue(k + 1)
+        }
+        let line_len = nl - pos
+        // "parent " (7 bytes + 40 hex = 47)
+        if line_len >= 47 && data[pos] == 112u8 && data[pos + 1] == 97u8 && data[pos + 2] == 114u8
+            && data[pos + 3] == 101u8 && data[pos + 4] == 110u8 && data[pos + 5] == 116u8 && data[pos + 6] == 32u8
+        {
+            let hex = try { std.text.from_utf8_slice(data[(pos + 7)..(pos + 47)])? } catch { _ => fail bgit.Error.BadObject { msg: "bad parent hex" } }
+            parents.push(bgit.oid.Oid.from_hex(hex)?)
+        } else if line_len >= 10 && data[pos] == 99u8 && data[pos + 1] == 111u8 && data[pos + 2] == 109u8
+            && data[pos + 3] == 109u8 && data[pos + 4] == 105u8 && data[pos + 5] == 116u8
+            && data[pos + 6] == 116u8 && data[pos + 7] == 101u8 && data[pos + 8] == 114u8 && data[pos + 9] == 32u8
+        {
+            // Find '>' then parse timestamp
+            let gt = pos + 10
+            loop (k: u64 = pos + 10) {
+                if k >= nl { gt = nl; break }
+                if data[k] == 62u8 { gt = k; break }
+                continue(k + 1)
+            }
+            let ts_start = gt + 1
+            loop () {
+                if ts_start < nl && data[ts_start] == 32u8 { ts_start = ts_start + 1; continue() }
+                break
+            }
+            commit_ts = parse_ascii_i64(data, ts_start, nl)
+        }
+        pos = if nl < data.len { nl + 1 } else { data.len }
+        continue()
+    }
+
+    // Subject is first line of message, trimmed
+    let subj_end = msg_start
+    loop (k: u64 = msg_start) {
+        if k >= data.len { subj_end = data.len; break }
+        if data[k] == 10u8 { subj_end = k; break }
+        continue(k + 1)
+    }
+    let subject = if msg_start < subj_end {
+        let s = try { std.text.from_utf8_slice(data[msg_start..subj_end])? } catch { _ => "" }
+        s.trim()
+    } else {
+        ""
+    }
+    CommitLight { oid, parents, commit_ts, subject }
+}
+
+pub fn Commit.subject(c: Commit) -> str {
+    let nl = try { c.message.find("\n")? } catch { _ => return c.message.trim() }
+    c.message[0..nl].trim()
+}
+
+pub struct TreeEntry {
+    pub mode: u32
+    pub name: str
+    pub oid: bgit.oid.Oid
+}
+
+pub fn TreeEntry.is_dir(e: TreeEntry) -> bool {
+    e.mode == 0o040000u32
+}
+
+priv fn parse_octal(s: [u8]) -> u32 fails { bgit.Error } {
+    let acc: u32 = 0u32
+    for b in s {
+        if b < 48u8 || b > 55u8 {
+            fail bgit.Error.BadObject { msg: "bad octal mode in tree" }
+        }
+        acc = (acc << 3) | (b - 48u8).to_u32()
+    }
+    acc
+}
+
+pub fn parse_tree(data: [u8]) -> Vec<TreeEntry> fails { bgit.Error } {
+    let out: Vec<TreeEntry> = []
+    loop (pos: u64 = 0) {
+        if pos >= data.len { break }
+        // Find space after mode
+        let sp = pos
+        loop (i: u64 = pos) {
+            if i >= data.len { fail bgit.Error.BadObject { msg: "truncated tree mode" } }
+            if data[i] == 32u8 { sp = i; break }
+            continue(i + 1)
+        }
+        let mode = parse_octal(data[pos..sp])?
+        // Find NUL after filename
+        let nul = sp + 1
+        loop (i: u64 = sp + 1) {
+            if i >= data.len { fail bgit.Error.BadObject { msg: "truncated tree name" } }
+            if data[i] == 0u8 { nul = i; break }
+            continue(i + 1)
+        }
+        let name = try { std.text.from_utf8_slice(data[(sp + 1)..nul])? } catch { _ => fail bgit.Error.BadObject { msg: "non-utf8 tree entry name" } }
+        let oid = bgit.oid.Oid.from_slice(data, nul + 1)?
+        out.push(TreeEntry { mode, name, oid })
+        continue(nul + 21)
+    }
+    move out
+}
+
+@derive(Copy, Eq)
+pub struct FlatEntry {
+    pub mode: u32
+    pub oid: bgit.oid.Oid
+}
+
+/// Recursively flatten a tree object into `path -> FlatEntry`.
+pub fn flatten_tree(mut store: ObjectStore, tree_oid: bgit.oid.Oid) -> Map<str, FlatEntry> needs { std.sys.Fs } fails { bgit.Error } {
+    let out = Map.new<str, FlatEntry>()
+    flatten_tree_rec(mut store, tree_oid, "", mut out)?
+    move out
+}
+
+priv fn flatten_tree_rec(
+    mut store: ObjectStore,
+    tree_oid: bgit.oid.Oid,
+    prefix: str,
+    mut out: Map<str, FlatEntry>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let raw = store.read(tree_oid)?
+    if raw.kind != .Tree {
+        fail bgit.Error.BadObject { msg: "expected tree, got ${raw.kind.name()}" }
+    }
+    let entries = parse_tree(raw.data.view_of())?
+    for e in entries {
+        let full = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if e.is_dir() {
+            flatten_tree_rec(mut store, e.oid, full, mut out)?
+        } else {
+            out.insert(move full, FlatEntry { mode: e.mode, oid: e.oid })
+        }
+    }
+}
+
+/// Look up a path (e.g. "src/main.blood") inside a tree object.
+pub fn lookup_tree_path(mut store: ObjectStore, tree_oid: bgit.oid.Oid, rel_path: str) -> TreeEntry needs { std.sys.Fs } fails { bgit.Error } {
+    let parts = rel_path.split("/")
+    let cur_tree = tree_oid
+    for idx in 0..parts.len() {
+        let part = parts[idx]
+        if part.is_empty() { continue }
+        let raw = store.read(cur_tree)?
+        if raw.kind != .Tree {
+            fail bgit.Error.NotFound { what: "path '$rel_path' (not a tree)" }
+        }
+        let entries = parse_tree(raw.data.view_of())?
+        let found: Option<TreeEntry> = .None
+        for e in move entries {
+            if e.name == part {
+                found = .Some(move e)
+                break
+            }
+        }
+        let .Some(entry) = found else {
+            fail bgit.Error.NotFound { what: "path '$rel_path' not in tree" }
+        }
+        if idx + 1 == parts.len() {
+            return move entry
+        }
+        if !entry.is_dir() {
+            fail bgit.Error.NotFound { what: "path '$rel_path' parent is not a directory" }
+        }
+        cur_tree = entry.oid
+    }
+    fail bgit.Error.NotFound { what: "empty path" }
+}
+
+pub struct Tag {
+    pub oid: bgit.oid.Oid
+    pub target: bgit.oid.Oid
+    pub target_kind: ObjKind
+    pub name: str
+    pub tagger: Option<Identity>
+    pub message: str
+}
+
+pub fn parse_tag(oid: bgit.oid.Oid, data: [u8]) -> Tag fails { bgit.Error } {
+    let text = try { std.text.from_utf8_slice(data)? } catch { _ => fail bgit.Error.BadObject { msg: "non-utf8 tag ${oid.to_hex()}" } }
+    let target = bgit.oid.Oid.zero()
+    let target_kind: ObjKind = .Commit
+    let name = ""
+    let tagger: Option<Identity> = .None
+    let split_idx = try { text.find("\n\n")? } catch { _ => text.len() }
+    let headers = text[0..split_idx].clone()
+    let message = if split_idx + 2 <= text.len() { text[(split_idx + 2)..text.len()].clone() } else { "" }
+    for line in headers.lines() {
+        if line.starts_with("object ") {
+            target = bgit.oid.Oid.from_hex(line[7..line.len()].trim())?
+        } else if line.starts_with("type ") {
+            target_kind = ObjKind.from_name(line[5..line.len()].trim())?
+        } else if line.starts_with("tag ") {
+            name = line[4..line.len()].trim()
+        } else if line.starts_with("tagger ") {
+            tagger = .Some(parse_identity(line[7..line.len()].clone()))
+        }
+    }
+    Tag { oid, target, target_kind, name, tagger, message }
+}
+
+/// Format a mode as 6-digit octal string (e.g. "100644" or "040000").
+pub fn format_mode(mode: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(6)
+    let shifts: [u32; 6] = [15u32, 12u32, 9u32, 6u32, 3u32, 0u32]
+    for sh in shifts {
+        let digit = ((mode >> sh) & 7u32).to_u8()
+        out.push_byte(48u8 + digit)
+    }
+    out.to_str() ?? "000000"
+}
+
+test "parse commit" {
+    let raw = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor Ada <ada@ex.org> 1700000000 +0100\ncommitter Ada <ada@ex.org> 1700000000 +0100\n\ninitial commit\n\nbody line\n"
+    let c = parse_commit(bgit.oid.Oid.zero(), std.bytes.of_str(raw).view_of())?
+    assert c.tree.to_hex() == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    assert c.parents.len() == 0
+    assert c.author.name == "Ada"
+    assert c.author.email == "ada@ex.org"
+    assert c.author.timestamp == 1700000000
+    assert c.author.tz == "+0100"
+    assert c.subject() == "initial commit"
+}
+
+test "format mode" {
+    assert format_mode(0o100644u32) == "100644"
+    assert format_mode(0o040000u32) == "040000"
+    assert format_mode(0o100755u32) == "100755"
+}

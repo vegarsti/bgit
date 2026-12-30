@@ -1,0 +1,1097 @@
+namespace bgit.add_cmd
+
+pub struct AddOpts {
+    pub all: bool
+    pub update: bool
+    pub force: bool
+    pub paths: Vec<str>
+}
+
+pub struct RmOpts {
+    pub cached: bool
+    pub force: bool
+    pub recursive: bool
+    pub paths: Vec<str>
+}
+
+priv struct IndexState {
+    pub stage0: Map<str, bgit.index.IndexEntry>
+    pub unmerged: Map<str, Vec<bgit.index.IndexEntry>>
+    pub changed_paths: Vec<str>
+    pub dirty: bool
+}
+
+priv fn IndexState.from_entries(move entries: Vec<bgit.index.IndexEntry>) -> IndexState {
+    let stage0 = Map.new<str, bgit.index.IndexEntry>()
+    let unmerged = Map.new<str, Vec<bgit.index.IndexEntry>>()
+    for e in move entries {
+        let key = e.path.clone()
+        if e.stage == 0u8 {
+            stage0.insert(move key, move e)
+        } else {
+            unmerged.push_entry(move key, move e)
+        }
+    }
+    IndexState {
+        stage0: move stage0,
+        unmerged: move unmerged,
+        changed_paths: [],
+        dirty: false,
+    }
+}
+
+priv fn IndexState.is_tracked(s: IndexState, path: str) -> bool {
+    s.stage0.contains(path) || s.unmerged.contains(path)
+}
+
+priv fn IndexState.set_stage0(mut s: IndexState, move entry: bgit.index.IndexEntry, tree_changed: bool) {
+    let key = entry.path.clone()
+    let _ = s.unmerged.remove(key)
+    s.stage0.insert(key.clone(), move entry)
+    s.dirty = true
+    if tree_changed {
+        s.changed_paths.push(move key)
+    }
+}
+
+priv fn IndexState.remove_path(mut s: IndexState, path: str) -> bool {
+    let r0 = s.stage0.remove(path).is_some()
+    let ru = s.unmerged.remove(path).is_some()
+    if r0 || ru {
+        s.dirty = true
+        s.changed_paths.push(path.clone())
+        true
+    } else {
+        false
+    }
+}
+
+priv fn IndexState.all_paths(s: IndexState) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for k in s.stage0.keys_view() {
+        if seen.insert(k.clone()) {
+            out.push(k.clone())
+        }
+    }
+    for k in s.unmerged.keys_view() {
+        if seen.insert(k.clone()) {
+            out.push(k.clone())
+        }
+    }
+    out.sort()
+    move out
+}
+
+priv fn IndexState.into_sorted_entries(
+    move s: IndexState,
+) -> (Vec<bgit.index.IndexEntry>, Vec<str>, bool) {
+    let IndexState { stage0, unmerged, changed_paths, dirty } = move s
+    let out = Vec.with_capacity<bgit.index.IndexEntry>(stage0.len() + unmerged.len())
+    let s0_entries = std.Map.into_entries(move stage0)
+    for pair in move s0_entries {
+        let (_, e) = move pair
+        out.push(move e)
+    }
+    let um_entries = std.Map.into_entries(move unmerged)
+    for pair in move um_entries {
+        let (_, list) = move pair
+        for e in move list {
+            out.push(move e)
+        }
+    }
+    bgit.index.sort_index_entries(mut out)
+    (move out, move changed_paths, dirty)
+}
+
+priv fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn split_timestamp(ts: std.time.Timestamp) -> (u32, u32) {
+    if ts.ns <= 0i64 {
+        return (0u32, 0u32)
+    }
+    let s = (ts.ns / 1_000_000_000i64).to_u32()
+    let ns = (ts.ns % 1_000_000_000i64).to_u32()
+    (s, ns)
+}
+
+priv fn strip_rel_slashes(s: str) -> str {
+    let cur = s.clone()
+    while cur.starts_with("./") || cur.starts_with("/") {
+        if cur.starts_with("./") {
+            cur = cur[2..cur.len()].clone()
+        } else {
+            cur = cur[1..cur.len()].clone()
+        }
+    }
+    while cur.ends_with("/") {
+        cur = cur[0..(cur.len() - 1)].clone()
+    }
+    if cur == "." { return "" }
+    cur
+}
+
+priv fn strip_root_prefix(abs: str, root: str) -> Option<str> {
+    if abs == root {
+        return .Some("")
+    }
+    if root == "/" {
+        if abs.starts_with("/") {
+            return .Some(strip_rel_slashes(abs[1..abs.len()].clone()))
+        }
+        return .None
+    }
+    let prefix = "$root/"
+    if abs.starts_with(prefix) {
+        return .Some(strip_rel_slashes(abs[prefix.len()..abs.len()].clone()))
+    }
+    .None
+}
+
+priv fn resolve_existing_ancestor(path: str) -> Option<str> needs { std.sys.Fs } {
+    let suffix: Vec<str> = []
+    loop (cur: str = path.clone()) {
+        let parent = try { std.path.parent(cur)? } catch { _ => return .None }
+        let name = try { std.path.file_name(cur)? } catch { _ => return .None }
+        if parent == cur { return .None }
+        suffix.push(move name)
+        let resolved_opt: Option<str> = try {
+            .Some(std.sys.Fs.resolve(parent)?)
+        } catch {
+            _ => .None
+        }
+        if resolved_opt is .Some(rp) {
+            let out = rp.clone()
+            let i = suffix.len()
+            while i > 0 {
+                i = i - 1
+                out = std.path.join(out, suffix[i])
+            }
+            return .Some(std.path.normalize(out))
+        }
+        continue(parent)
+    }
+}
+
+priv fn normalize_pathspec(
+    r: bgit.repo.Repo,
+    cwd: str,
+    p: str,
+) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let raw_root = std.path.normalize(r.root)
+    let resolved_root = std.path.normalize(
+        try { std.sys.Fs.resolve(r.root)? } catch { _ => raw_root.clone() }
+    )
+    let raw_cwd = std.path.normalize(cwd)
+    let resolved_cwd = std.path.normalize(
+        try { std.sys.Fs.resolve(cwd)? } catch { _ => raw_cwd.clone() }
+    )
+
+    if p == "." && (resolved_cwd == resolved_root || raw_cwd == raw_root) {
+        return ""
+    }
+
+    let joined = if p.starts_with("/") {
+        p.clone()
+    } else {
+        std.path.join(resolved_cwd, p)
+    }
+    let norm_abs = std.path.normalize(joined)
+
+    if strip_root_prefix(norm_abs, resolved_root) is .Some(rel) {
+        return rel.clone()
+    }
+    if resolved_root != raw_root {
+        if strip_root_prefix(norm_abs, raw_root) is .Some(rel) {
+            return rel.clone()
+        }
+    }
+
+    if resolve_existing_ancestor(norm_abs) is .Some(res_abs) {
+        if strip_root_prefix(res_abs, resolved_root) is .Some(rel) {
+            return rel.clone()
+        }
+        if resolved_root != raw_root {
+            if strip_root_prefix(res_abs, raw_root) is .Some(rel) {
+                return rel.clone()
+            }
+        }
+    }
+
+    fail bgit.Error.Usage { msg: "'$p' is outside repository at '${r.root}'" }
+}
+
+priv fn path_matches_spec(tracked_path: str, rel_spec: str) -> bool {
+    if rel_spec.is_empty() { return true }
+    if tracked_path == rel_spec { return true }
+    tracked_path.len() > rel_spec.len()
+        && tracked_path.starts_with(rel_spec)
+        && tracked_path.byte(rel_spec.len()) == 47u8
+}
+
+priv fn is_gitlink(state: IndexState, path: str) -> bool {
+    if state.stage0.lookup(path) is .Some(e) {
+        return e.mode == 0o160000u32
+    }
+    false
+}
+
+priv fn has_tracked_under(state: IndexState, rel_prefix: str) -> bool {
+    for k in state.stage0.keys_view() {
+        if path_matches_spec(k, rel_prefix) { return true }
+    }
+    for k in state.unmerged.keys_view() {
+        if path_matches_spec(k, rel_prefix) { return true }
+    }
+    false
+}
+
+priv fn prepare_matcher_for_parent(
+    r: bgit.repo.Repo,
+    rel: str,
+) -> (bgit.ignore.IgnoreMatcher, bool) needs { std.sys.Fs } {
+    let matcher = bgit.ignore.IgnoreMatcher.new()
+    matcher.load_file("", std.path.join(r.common_dir, "info/exclude"))
+    if rel.is_empty() {
+        return (move matcher, false)
+    }
+    matcher.load_file("", std.path.join(r.root, ".gitignore"))
+    for i in 0..rel.len() {
+        if rel.byte(i) == 47u8 && i > 0 {
+            let anc = rel[0..i].clone()
+            if matcher.is_ignored(anc, true) {
+                return (move matcher, true)
+            }
+            let gi_path = std.path.join(std.path.join(r.root, anc), ".gitignore")
+            matcher.load_file(anc, gi_path)
+        }
+    }
+    (move matcher, false)
+}
+
+priv fn stage_file(
+    r: bgit.repo.Repo,
+    rel_path: str,
+    index_mtime_ns: i64,
+    mut state: IndexState,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let full = std.path.join(r.root, rel_path)
+    let st = try {
+        std.sys.Fs.lstat(full)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "lstat $full: $e" }
+    }
+
+    let mode: u32 = if st.kind == .Symlink {
+        0o120000u32
+    } else if st.kind == .File {
+        if (st.mode & 0o111u16) != 0u16 { 0o100755u32 } else { 0o100644u32 }
+    } else {
+        return
+    }
+
+    let (ctime_s, ctime_ns) = split_timestamp(st.changed)
+    let (mtime_s, mtime_ns) = split_timestamp(st.modified)
+    let has_unmerged = state.unmerged.contains(rel_path)
+    let existing_opt = state.stage0.lookup(rel_path)
+
+    // Fast path: skip hashing & writing blob when stat matches a clean stage-0 entry
+    // and file mtime is strictly older than `.git/index` (avoids racy-git & MemFs 0-ns hits).
+    if existing_opt is .Some(existing) {
+        if !has_unmerged
+            && existing.stage == 0u8
+            && bgit.status.stat_matches_index(existing, st)
+            && st.modified.ns > 0i64
+            && index_mtime_ns > 0i64
+            && st.modified.ns < index_mtime_ns
+            && mtime_ns == existing.mtime_ns
+        {
+            return
+        }
+    }
+
+    let bytes: Vec<u8> = if st.kind == .Symlink {
+        let target = try {
+            std.sys.Fs.read_link(full)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "read_link $full: $e" }
+        }
+        std.bytes.of_str(target)
+    } else {
+        try {
+            std.sys.Fs.read(full)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "read $full: $e" }
+        }
+    }
+
+    let oid = bgit.object.write_loose_object(r.objects_dir(), .Blob, bytes.view_of())?
+    let file_size: u32 = if st.kind == .Symlink {
+        (bytes.len() & 0xffffffffu64).to_u32()
+    } else {
+        (st.len & 0xffffffffu64).to_u32()
+    }
+    let dev: u32 = (st.dev & 0xffffffffu64).to_u32()
+    let ino: u32 = (st.inode & 0xffffffffu64).to_u32()
+    let flags: u16 = if rel_path.len() < 4095 {
+        rel_path.len().to_u16()
+    } else {
+        4095u16
+    }
+
+    let entry = bgit.index.IndexEntry {
+        ctime_s,
+        ctime_ns,
+        mtime_s,
+        mtime_ns,
+        dev,
+        ino,
+        mode,
+        uid: 0u32,
+        gid: 0u32,
+        file_size,
+        oid,
+        flags,
+        stage: 0u8,
+        path: rel_path.clone(),
+    }
+
+    let (tree_changed, stat_changed): (bool, bool) = match existing_opt {
+        .Some(prev) => {
+            let tc = has_unmerged || prev.oid != oid || prev.mode != mode || prev.stage != 0u8
+            let sc = prev.ctime_s != ctime_s
+                || prev.ctime_ns != ctime_ns
+                || prev.mtime_s != mtime_s
+                || prev.mtime_ns != mtime_ns
+                || prev.dev != dev
+                || prev.ino != ino
+                || prev.file_size != file_size
+            (tc, sc)
+        }
+        .None => (true, true)
+    }
+
+    if tree_changed || stat_changed {
+        state.set_stage0(move entry, tree_changed)
+    }
+}
+
+priv fn remove_missing_under(
+    r: bgit.repo.Repo,
+    rel_prefix: str,
+    mut state: IndexState,
+) needs { std.sys.Fs } {
+    let tracked = state.all_paths()
+    for tp in tracked {
+        if !path_matches_spec(tp, rel_prefix) { continue }
+        let full = std.path.join(r.root, tp)
+        let st_opt = lstat_opt(full)
+        let keep = match st_opt {
+            .Some(st) => {
+                if st.kind == .File || st.kind == .Symlink {
+                    true
+                } else if st.kind == .Dir && is_gitlink(state, tp) {
+                    true
+                } else {
+                    false
+                }
+            }
+            .None => false
+        }
+        if !keep {
+            let _ = state.remove_path(tp)
+        }
+    }
+}
+
+priv fn update_tracked_under(
+    r: bgit.repo.Repo,
+    rel_prefix: str,
+    index_mtime_ns: i64,
+    mut state: IndexState,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let tracked = state.all_paths()
+    for tp in tracked {
+        if !path_matches_spec(tp, rel_prefix) { continue }
+        let full = std.path.join(r.root, tp)
+        let st_opt = lstat_opt(full)
+        match st_opt {
+            .Some(st) => {
+                if st.kind == .File || st.kind == .Symlink {
+                    stage_file(r, tp, index_mtime_ns, mut state)?
+                } else if st.kind == .Dir && is_gitlink(state, tp) {
+                    // preserve submodule gitlink
+                } else {
+                    let _ = state.remove_path(tp)
+                }
+            }
+            .None => {
+                let _ = state.remove_path(tp)
+            }
+        }
+    }
+}
+
+priv fn walk_dir(
+    r: bgit.repo.Repo,
+    rel_dir: str,
+    force: bool,
+    index_mtime_ns: i64,
+    mut matcher: bgit.ignore.IgnoreMatcher,
+    mut state: IndexState,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let abs_dir = if rel_dir.is_empty() { r.root.clone() } else { std.path.join(r.root, rel_dir) }
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "list $abs_dir: $e" }
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+
+    let prev_rules_len = matcher.rules.len()
+    let has_gi = false
+    for e in entries {
+        if e.name == ".gitignore" && e.kind != .Dir {
+            has_gi = true
+            break
+        }
+    }
+    if has_gi {
+        matcher.load_file(rel_dir, std.path.join(abs_dir, ".gitignore"))
+    }
+
+    for e in entries {
+        if e.name == ".git" { continue }
+        let child_rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+        if e.kind == .Dir {
+            if !force && matcher.is_ignored(child_rel, true) {
+                if has_tracked_under(state, child_rel) {
+                    update_tracked_under(r, child_rel, index_mtime_ns, mut state)?
+                }
+                continue
+            }
+            walk_dir(r, child_rel, force, index_mtime_ns, mut matcher, mut state)?
+        } else if e.kind == .File || e.kind == .Symlink {
+            if !force && !state.is_tracked(child_rel) && matcher.is_ignored(child_rel, false) {
+                continue
+            }
+            stage_file(r, child_rel, index_mtime_ns, mut state)?
+        }
+    }
+
+    loop () {
+        if matcher.rules.len() <= prev_rules_len { break }
+        let _ = try { matcher.rules.pop()? } catch { _ => break }
+        continue()
+    }
+}
+
+priv fn add_directory(
+    r: bgit.repo.Repo,
+    rel: str,
+    force: bool,
+    index_mtime_ns: i64,
+    mut state: IndexState,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let (matcher, anc_ignored) = prepare_matcher_for_parent(r, rel)
+    let dir_ignored = !rel.is_empty() && (anc_ignored || matcher.is_ignored(rel, true))
+    if !force && dir_ignored {
+        if has_tracked_under(state, rel) {
+            update_tracked_under(r, rel, index_mtime_ns, mut state)?
+            return
+        }
+        fail bgit.Error.Usage {
+            msg: "The following paths are ignored by one of your .gitignore files: $rel (use -f if you really want to add them)",
+        }
+    }
+    walk_dir(r, rel, force, index_mtime_ns, mut matcher, mut state)?
+    remove_missing_under(r, rel, mut state)
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    cwd: str,
+    opts: AddOpts,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Error } {
+    if opts.all && opts.update {
+        fail bgit.Error.Usage { msg: "options '--all' and '--update' cannot be used together" }
+    }
+    if !opts.all && !opts.update && opts.paths.len() == 0 {
+        fail bgit.Error.Usage {
+            msg: "Nothing specified, nothing added. Maybe you wanted to say 'bgit add .'?",
+        }
+    }
+
+    let index_path = std.path.join(r.git_dir, "index")
+    let index_st_opt = lstat_opt(index_path)
+    let index_exists = index_st_opt.is_some()
+    let index_mtime_ns: i64 = match index_st_opt {
+        .Some(st) => st.modified.ns
+        .None => 0i64
+    }
+
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    let parsed_ct = move parsed.cache_tree
+    let state = IndexState.from_entries(move parsed.entries)
+
+    if opts.update {
+        let norm_specs: Vec<str> = []
+        for p in opts.paths {
+            norm_specs.push(normalize_pathspec(r, cwd, p)?)
+        }
+        let tracked = state.all_paths()
+        for tp in tracked {
+            if norm_specs.len() > 0 {
+                let matched = false
+                for spec in norm_specs {
+                    if path_matches_spec(tp, spec) {
+                        matched = true
+                        break
+                    }
+                }
+                if !matched { continue }
+            }
+            let full = std.path.join(r.root, tp)
+            let st_opt = lstat_opt(full)
+            match st_opt {
+                .Some(st) => {
+                    if st.kind == .File || st.kind == .Symlink {
+                        stage_file(r, tp, index_mtime_ns, mut state)?
+                    } else if st.kind == .Dir && is_gitlink(state, tp) {
+                        // preserve submodule gitlink
+                    } else {
+                        let _ = state.remove_path(tp)
+                    }
+                }
+                .None => {
+                    let _ = state.remove_path(tp)
+                }
+            }
+        }
+    } else if opts.all && opts.paths.len() == 0 {
+        add_directory(r, "", opts.force, index_mtime_ns, mut state)?
+    } else {
+        for p in opts.paths {
+            let rel = normalize_pathspec(r, cwd, p)?
+            if rel == ".git" || rel.starts_with(".git/") {
+                fail bgit.Error.Usage { msg: "invalid path '$p'" }
+            }
+            let full = if rel.is_empty() { r.root.clone() } else { std.path.join(r.root, rel) }
+            let st_opt = lstat_opt(full)
+            match st_opt {
+                .Some(st) => {
+                    if st.kind == .Dir {
+                        add_directory(r, rel, opts.force, index_mtime_ns, mut state)?
+                    } else if st.kind == .File || st.kind == .Symlink {
+                        if !opts.force && !state.is_tracked(rel) {
+                            let (matcher, anc_ignored) = prepare_matcher_for_parent(r, rel)
+                            if anc_ignored || matcher.is_ignored(rel, false) {
+                                fail bgit.Error.Usage {
+                                    msg: "The following paths are ignored by one of your .gitignore files: $rel (use -f if you really want to add them)",
+                                }
+                            }
+                        }
+                        let dir_prefix = "$rel/"
+                        let tracked = state.all_paths()
+                        for tp in tracked {
+                            if tp.starts_with(dir_prefix) {
+                                let _ = state.remove_path(tp)
+                            }
+                        }
+                        stage_file(r, rel, index_mtime_ns, mut state)?
+                    }
+                }
+                .None => {
+                    let tracked = state.all_paths()
+                    let matched_any = false
+                    for tp in tracked {
+                        if path_matches_spec(tp, rel) {
+                            let _ = state.remove_path(tp)
+                            matched_any = true
+                        }
+                    }
+                    if !matched_any {
+                        fail bgit.Error.NotFound { what: "pathspec '$p' did not match any files" }
+                    }
+                }
+            }
+        }
+    }
+
+    let (new_entries, changed_paths, dirty) = IndexState.into_sorted_entries(move state)
+    if dirty || changed_paths.len() > 0 || !index_exists {
+        let new_ct: Option<bgit.index.CacheTree> = match parsed_ct {
+            .Some(ct) => .Some(bgit.index.invalidate_cache_tree(ct, changed_paths.view_of()))
+            .None => .None
+        }
+        bgit.index.write_index(r.git_dir, new_entries.view_of(), new_ct)?
+    }
+}
+
+priv fn worktree_matches_entry(
+    full: str,
+    entry: bgit.index.IndexEntry,
+    st: std.sys.Stat,
+) -> bool needs { std.sys.Fs } {
+    if entry.mode == 0o120000u32 {
+        if st.kind != .Symlink { return false }
+        let target = try { std.sys.Fs.read_link(full)? } catch { _ => return false }
+        let bytes = std.bytes.of_str(target)
+        let oid = bgit.oid.hash_object("blob", bytes.view_of())
+        return oid == entry.oid
+    }
+    if entry.mode == 0o160000u32 {
+        return false
+    }
+    if st.kind != .File { return false }
+    let wt_mode: u32 = if (st.mode & 0o111u16) != 0u16 { 0o100755u32 } else { 0o100644u32 }
+    if wt_mode != entry.mode { return false }
+    if st.len != entry.file_size.to_u64() { return false }
+    let bytes = try { std.sys.Fs.read(full)? } catch { _ => return false }
+    let oid = bgit.oid.hash_object("blob", bytes.view_of())
+    oid == entry.oid
+}
+
+pub fn run_rm(
+    r: bgit.repo.Repo,
+    cwd: str,
+    opts: RmOpts,
+) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    if opts.paths.len() == 0 {
+        fail bgit.Error.Usage { msg: "usage: bgit rm [-f] [-r] [--cached] <file>..." }
+    }
+
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    let parsed_ct = move parsed.cache_tree
+    let state = IndexState.from_entries(move parsed.entries)
+    let all_tracked = state.all_paths()
+
+    let seen = Set.new<str>()
+    let to_remove: Vec<str> = []
+
+    for p in opts.paths {
+        let rel = normalize_pathspec(r, cwd, p)?
+        if !rel.is_empty() && state.is_tracked(rel) {
+            if seen.insert(rel.clone()) {
+                to_remove.push(rel.clone())
+            }
+            continue
+        }
+
+        let dir_matches: Vec<str> = []
+        for tp in all_tracked {
+            let under_dir = if rel.is_empty() {
+                true
+            } else {
+                tp.len() > rel.len() && tp.starts_with(rel) && tp.byte(rel.len()) == 47u8
+            }
+            if under_dir {
+                dir_matches.push(tp.clone())
+            }
+        }
+
+        if dir_matches.len() > 0 {
+            if !opts.recursive {
+                fail bgit.Error.Usage { msg: "not removing '$p' recursively without -r" }
+            }
+            for tp in move dir_matches {
+                if seen.insert(tp.clone()) {
+                    to_remove.push(move tp)
+                }
+            }
+        } else {
+            fail bgit.Error.NotFound { what: "pathspec '$p' did not match any files" }
+        }
+    }
+
+    to_remove.sort()
+
+    if !opts.cached && !opts.force {
+        for path in to_remove {
+            let full = std.path.join(r.root, path)
+            let st_opt = lstat_opt(full)
+            if st_opt is .Some(st) {
+                let clean = match state.stage0.lookup(path) {
+                    .Some(entry) => worktree_matches_entry(full, entry, st)
+                    .None => false
+                }
+                if !clean {
+                    fail bgit.Error.Usage {
+                        msg: "'$path' has local modifications (use --cached to keep the file, or -f to force removal)",
+                    }
+                }
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    for path in to_remove {
+        if !opts.cached {
+            let full = std.path.join(r.root, path)
+            if lstat_opt(full) is .Some(_) {
+                try {
+                    std.sys.Fs.remove(full)?
+                } catch {
+                    e => fail bgit.Error.Io { msg: "remove $full: $e" }
+                }
+            }
+        }
+        let _ = state.remove_path(path)
+        out.push_str("rm '$path'\n")
+    }
+
+    let (new_entries, changed_paths, _) = IndexState.into_sorted_entries(move state)
+    let new_ct: Option<bgit.index.CacheTree> = match parsed_ct {
+        .Some(ct) => .Some(bgit.index.invalidate_cache_tree(ct, changed_paths.view_of()))
+        .None => .None
+    }
+    bgit.index.write_index(r.git_dir, new_entries.view_of(), new_ct)?
+    out.to_str() ?? ""
+}
+
+priv fn make_test_repo(root: str) -> bgit.repo.Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = std.path.join(root, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "info"))?
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    bgit.repo.Repo {
+        root: root.clone(),
+        git_dir: git_dir.clone(),
+        common_dir: git_dir,
+    }
+}
+
+test "add single file writes blob, updates index, clears unmerged stages, and invalidates cache tree" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let r = make_test_repo("/repo")?
+        std.sys.write_text("/repo/hello.txt", "hello world\n")?
+
+        run(r, "/repo", AddOpts {
+            all: false,
+            update: false,
+            force: false,
+            paths: ["hello.txt"],
+        })?
+
+        let entries = bgit.index.read_index(r.git_dir)?
+        assert entries.len() == 1
+        assert entries[0].path == "hello.txt"
+        assert entries[0].mode == 0o100644u32
+        assert entries[0].stage == 0u8
+        let want_oid = bgit.oid.hash_object("blob", std.bytes.of_str("hello world\n").view_of())
+        assert entries[0].oid == want_oid
+
+        let store = r.object_store()
+        defer store.close()
+        let raw = store.read(want_oid)?
+        assert raw.kind == .Blob
+        assert std.text.from_utf8_slice(raw.data.view_of())? == "hello world\n"
+
+        // Seed unmerged stage 1/2/3 entries and a valid CacheTree, then resolve with add
+        let dummy = bgit.oid.Oid.from_hex("1111111111111111111111111111111111111111")?
+        let unmerged: Vec<bgit.index.IndexEntry> = [
+            bgit.index.IndexEntry {
+                ctime_s: 0u32, ctime_ns: 0u32, mtime_s: 0u32, mtime_ns: 0u32,
+                dev: 0u32, ino: 0u32, mode: 0o100644u32, uid: 0u32, gid: 0u32,
+                file_size: 1u32, oid: dummy, flags: 9u16, stage: 1u8, path: "hello.txt",
+            },
+            bgit.index.IndexEntry {
+                ctime_s: 0u32, ctime_ns: 0u32, mtime_s: 0u32, mtime_ns: 0u32,
+                dev: 0u32, ino: 0u32, mode: 0o100644u32, uid: 0u32, gid: 0u32,
+                file_size: 1u32, oid: dummy, flags: 9u16, stage: 2u8, path: "hello.txt",
+            },
+            bgit.index.IndexEntry {
+                ctime_s: 0u32, ctime_ns: 0u32, mtime_s: 0u32, mtime_ns: 0u32,
+                dev: 0u32, ino: 0u32, mode: 0o100644u32, uid: 0u32, gid: 0u32,
+                file_size: 1u32, oid: dummy, flags: 9u16, stage: 3u8, path: "hello.txt",
+            },
+        ]
+        let ct = bgit.index.CacheTree {
+            name: "",
+            entry_count: 1,
+            oid: .Some(dummy),
+            children: [],
+        }
+        bgit.index.write_index(r.git_dir, unmerged.view_of(), .Some(move ct))?
+
+        std.sys.write_text("/repo/hello.txt", "resolved\n")?
+        run(r, "/repo", AddOpts {
+            all: false,
+            update: false,
+            force: false,
+            paths: ["hello.txt"],
+        })?
+
+        let parsed = bgit.index.read_index_full(r.git_dir)?
+        assert parsed.entries.len() == 1
+        assert parsed.entries[0].path == "hello.txt"
+        assert parsed.entries[0].stage == 0u8
+        assert parsed.entries[0].oid == bgit.oid.hash_object("blob", std.bytes.of_str("resolved\n").view_of())
+        assert parsed.cache_tree.is_some()
+        if parsed.cache_tree is .Some(after_ct) {
+            assert after_ct.entry_count == -1
+            assert after_ct.oid is .None
+        }
+    }
+}
+
+test "add directory with .gitignore, explicit ignored rejection, -f override, and outside-repo error" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let r = make_test_repo("/repo")?
+        std.sys.Fs.make_dir_all("/repo/build")?
+        std.sys.Fs.make_dir_all("/repo/sub")?
+        std.sys.write_text("/repo/.gitignore", "*.o\nbuild/\n!keep.o\n")?
+        std.sys.write_text("/repo/sub/.gitignore", "*.tmp\n")?
+        std.sys.write_text("/repo/a.txt", "a\n")?
+        std.sys.write_text("/repo/skip.o", "obj\n")?
+        std.sys.write_text("/repo/keep.o", "kept\n")?
+        std.sys.write_text("/repo/build/out.bin", "bin\n")?
+        std.sys.write_text("/repo/sub/ok.txt", "ok\n")?
+        std.sys.write_text("/repo/sub/junk.tmp", "tmp\n")?
+
+        run(r, "/repo", AddOpts {
+            all: false,
+            update: false,
+            force: false,
+            paths: ["."],
+        })?
+
+        let entries = bgit.index.read_index(r.git_dir)?
+        assert entries.len() == 5
+        assert entries[0].path == ".gitignore"
+        assert entries[1].path == "a.txt"
+        assert entries[2].path == "keep.o"
+        assert entries[3].path == "sub/.gitignore"
+        assert entries[4].path == "sub/ok.txt"
+
+        // Explicit add of ignored file without -f fails with Usage
+        let rejected_file = try {
+            run(r, "/repo", AddOpts {
+                all: false,
+                update: false,
+                force: false,
+                paths: ["skip.o"],
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("ignored")
+            _ => false
+        }
+        assert rejected_file
+
+        // Explicit add of file inside ignored directory fails with Usage
+        let rejected_in_dir = try {
+            run(r, "/repo", AddOpts {
+                all: false,
+                update: false,
+                force: false,
+                paths: ["build/out.bin"],
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("ignored")
+            _ => false
+        }
+        assert rejected_in_dir
+
+        // Explicit add -f stages ignored file
+        run(r, "/repo", AddOpts {
+            all: false,
+            update: false,
+            force: true,
+            paths: ["skip.o"],
+        })?
+        let after_force = bgit.index.read_index(r.git_dir)?
+        assert after_force.len() == 6
+
+        // Outside-repo pathspec fails with Usage
+        let outside = try {
+            run(r, "/repo", AddOpts {
+                all: false,
+                update: false,
+                force: false,
+                paths: ["../outside.txt"],
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("outside repository")
+            _ => false
+        }
+        assert outside
+    }
+}
+
+test "add -u updates modified tracked files, removes deleted ones, and skips untracked" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let r = make_test_repo("/repo")?
+        std.sys.write_text("/repo/a.txt", "v1\n")?
+        std.sys.write_text("/repo/b.txt", "keep\n")?
+
+        run(r, "/repo", AddOpts {
+            all: false,
+            update: false,
+            force: false,
+            paths: ["a.txt", "b.txt"],
+        })?
+
+        // Modify a.txt (same byte length!), delete b.txt, create untracked c.txt
+        std.sys.write_text("/repo/a.txt", "v2\n")?
+        std.sys.Fs.remove("/repo/b.txt")?
+        std.sys.write_text("/repo/c.txt", "untracked\n")?
+
+        run(r, "/repo", AddOpts {
+            all: false,
+            update: true,
+            force: false,
+            paths: [],
+        })?
+
+        let entries = bgit.index.read_index(r.git_dir)?
+        assert entries.len() == 1
+        assert entries[0].path == "a.txt"
+        assert entries[0].oid == bgit.oid.hash_object("blob", std.bytes.of_str("v2\n").view_of())
+    }
+}
+
+test "add -A stages new files, updates modified, and removes deleted even from subdir cwd" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let r = make_test_repo("/repo")?
+        std.sys.Fs.make_dir_all("/repo/sub")?
+        std.sys.write_text("/repo/.gitignore", "*.log\n")?
+        std.sys.write_text("/repo/keep.txt", "old\n")?
+        std.sys.write_text("/repo/del.txt", "gone\n")?
+        std.sys.write_text("/repo/sub/x.txt", "x\n")?
+
+        run(r, "/repo", AddOpts {
+            all: false,
+            update: false,
+            force: false,
+            paths: ["."],
+        })?
+
+        std.sys.write_text("/repo/keep.txt", "new\n")?
+        std.sys.Fs.remove("/repo/del.txt")?
+        std.sys.write_text("/repo/added.txt", "added\n")?
+        std.sys.write_text("/repo/debug.log", "ignored\n")?
+
+        run(r, "/repo/sub", AddOpts {
+            all: true,
+            update: false,
+            force: false,
+            paths: [],
+        })?
+
+        let entries = bgit.index.read_index(r.git_dir)?
+        assert entries.len() == 4
+        assert entries[0].path == ".gitignore"
+        assert entries[1].path == "added.txt"
+        assert entries[2].path == "keep.txt"
+        assert entries[2].oid == bgit.oid.hash_object("blob", std.bytes.of_str("new\n").view_of())
+        assert entries[3].path == "sub/x.txt"
+    }
+}
+
+test "rm --cached, rm clean file, rm modification check, -f, and -r" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let r = make_test_repo("/repo")?
+        std.sys.Fs.make_dir_all("/repo/dir")?
+        std.sys.write_text("/repo/a.txt", "aaa\n")?
+        std.sys.write_text("/repo/b.txt", "bbb\n")?
+        std.sys.write_text("/repo/c.txt", "ccc\n")?
+        std.sys.write_text("/repo/dir/x.txt", "x\n")?
+        std.sys.write_text("/repo/dir/y.txt", "y\n")?
+
+        run(r, "/repo", AddOpts {
+            all: true,
+            update: false,
+            force: false,
+            paths: [],
+        })?
+
+        // rm --cached removes from index only, keeping file in worktree
+        let out_cached = run_rm(r, "/repo", RmOpts {
+            cached: true,
+            force: false,
+            recursive: false,
+            paths: ["a.txt"],
+        })?
+        assert out_cached == "rm 'a.txt'\n"
+        assert std.sys.Fs.exists("/repo/a.txt")?
+        let e1 = bgit.index.read_index(r.git_dir)?
+        assert e1.len() == 4
+
+        // rm on clean file removes from both index and worktree
+        let out_clean = run_rm(r, "/repo", RmOpts {
+            cached: false,
+            force: false,
+            recursive: false,
+            paths: ["b.txt"],
+        })?
+        assert out_clean == "rm 'b.txt'\n"
+        assert !std.sys.Fs.exists("/repo/b.txt")?
+        let e2 = bgit.index.read_index(r.git_dir)?
+        assert e2.len() == 3
+
+        // rm on locally modified file fails without -f (even with same byte length!)
+        std.sys.write_text("/repo/c.txt", "mod\n")?
+        let rejected_mod = try {
+            let _ = run_rm(r, "/repo", RmOpts {
+                cached: false,
+                force: false,
+                recursive: false,
+                paths: ["c.txt"],
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("local modifications")
+            _ => false
+        }
+        assert rejected_mod
+        assert std.sys.Fs.exists("/repo/c.txt")?
+
+        // rm -f forces removal of modified file
+        let out_force = run_rm(r, "/repo", RmOpts {
+            cached: false,
+            force: true,
+            recursive: false,
+            paths: ["c.txt"],
+        })?
+        assert out_force == "rm 'c.txt'\n"
+        assert !std.sys.Fs.exists("/repo/c.txt")?
+
+        // rm directory without -r fails
+        let rejected_dir = try {
+            let _ = run_rm(r, "/repo", RmOpts {
+                cached: false,
+                force: false,
+                recursive: false,
+                paths: ["dir"],
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("not removing 'dir' recursively without -r")
+            _ => false
+        }
+        assert rejected_dir
+
+        // rm -r removes directory entries recursively
+        let out_rec = run_rm(r, "/repo", RmOpts {
+            cached: false,
+            force: false,
+            recursive: true,
+            paths: ["dir"],
+        })?
+        assert out_rec == "rm 'dir/x.txt'\nrm 'dir/y.txt'\n"
+        assert !std.sys.Fs.exists("/repo/dir/x.txt")?
+        assert !std.sys.Fs.exists("/repo/dir/y.txt")?
+        let e_final = bgit.index.read_index(r.git_dir)?
+        assert e_final.len() == 0
+    }
+}

@@ -1,0 +1,400 @@
+namespace bgit.refs
+
+priv fn is_worktree_local_ref(ref_name: str) -> bool {
+    if ref_name == "HEAD"
+        || ref_name == "ORIG_HEAD"
+        || ref_name == "FETCH_HEAD"
+        || ref_name == "MERGE_HEAD"
+        || ref_name == "CHERRY_PICK_HEAD"
+        || ref_name == "REVERT_HEAD"
+    {
+        return true
+    }
+    ref_name.starts_with("refs/bisect/")
+        || ref_name.starts_with("refs/rewritten/")
+        || ref_name.starts_with("refs/worktree/")
+}
+
+pub fn ref_file_path(r: bgit.repo.Repo, ref_name: str) -> str {
+    if is_worktree_local_ref(ref_name) {
+        std.path.join(r.git_dir, ref_name)
+    } else {
+        std.path.join(r.common_dir, ref_name)
+    }
+}
+
+pub fn reflog_file_path(r: bgit.repo.Repo, ref_name: str) -> str {
+    let log_rel = "logs/$ref_name"
+    if is_worktree_local_ref(ref_name) {
+        std.path.join(r.git_dir, log_rel)
+    } else {
+        std.path.join(r.common_dir, log_rel)
+    }
+}
+
+pub fn append_reflog(
+    r: bgit.repo.Repo,
+    ref_name: str,
+    old_oid: bgit.oid.Oid,
+    new_oid: bgit.oid.Oid,
+    committer: bgit.object.Identity,
+    msg: str,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let path = reflog_file_path(r, ref_name)
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "mkdir $parent: $e" }
+        }
+    }
+    let line = "${old_oid.to_hex()} ${new_oid.to_hex()} ${committer.name} <${committer.email}> ${committer.timestamp} ${committer.tz}\t${msg}\n"
+    let fd = try {
+        std.sys.Fs.open(path, .Append)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "open reflog $path: $e" }
+    }
+    let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())
+    match move write_res {
+        .Ok(_) => {
+            try {
+                std.sys.Fs.close(move fd)?
+            } catch {
+                e => fail bgit.Error.Io { msg: "close reflog $path: $e" }
+            }
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail bgit.Error.Io { msg: "write reflog $path: $e" }
+        }
+    }
+}
+
+priv fn write_ref_under_lock(
+    lk: bgit.lock.LockFile,
+    r: bgit.repo.Repo,
+    ref_name: str,
+    new_oid: bgit.oid.Oid,
+    expected_old: Option<bgit.oid.Oid>,
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let cur_opt = r.resolve_ref(ref_name)?
+    let cur = cur_opt ?? bgit.oid.Oid.zero()
+    if expected_old is .Some(exp) && cur != exp {
+        fail bgit.Error.Io {
+            msg: "cannot lock ref '$ref_name': is at ${cur.to_hex()} but expected ${exp.to_hex()}",
+        }
+    }
+    let content = "${new_oid.to_hex()}\n"
+    lk.write_all(std.bytes.of_str(content).view_of())?
+    cur
+}
+
+pub fn update_ref(
+    r: bgit.repo.Repo,
+    ref_name: str,
+    new_oid: bgit.oid.Oid,
+    expected_old: Option<bgit.oid.Oid>,
+    committer: bgit.object.Identity,
+    reflog_msg: str,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let lk = bgit.lock.LockFile.acquire(ref_file_path(r, ref_name))?
+    let res = try write_ref_under_lock(lk, r, ref_name, new_oid, expected_old)
+    let old_oid = match move res {
+        .Ok(cur) => {
+            bgit.lock.LockFile.commit(move lk)?
+            cur
+        }
+        .Err(e) => {
+            bgit.lock.LockFile.rollback(move lk)
+            fail e
+        }
+    }
+    if !reflog_msg.is_empty() {
+        append_reflog(r, ref_name, old_oid, new_oid, committer, reflog_msg)?
+    }
+}
+
+pub fn update_head_commit(
+    r: bgit.repo.Repo,
+    new_oid: bgit.oid.Oid,
+    expected_old: Option<bgit.oid.Oid>,
+    committer: bgit.object.Identity,
+    reflog_msg: str,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    match r.read_head()? {
+        .Sym { ref_name } => {
+            let cur_opt = r.resolve_ref(ref_name)?
+            let old_oid = cur_opt ?? bgit.oid.Oid.zero()
+            update_ref(r, ref_name, new_oid, expected_old, committer, reflog_msg)?
+            if !reflog_msg.is_empty() {
+                append_reflog(r, "HEAD", old_oid, new_oid, committer, reflog_msg)?
+            }
+        }
+        .Detached { .. } => {
+            update_ref(r, "HEAD", new_oid, expected_old, committer, reflog_msg)?
+        }
+    }
+}
+
+/// Remove `ref_name` from `packed-refs` atomically if present (preserving peeled `^<oid>` lines of other refs).
+priv fn remove_from_packed_refs(common_dir: str, ref_name: str) needs { std.sys.Fs } fails { bgit.Error } {
+    let packed_path = std.path.join(common_dir, "packed-refs")
+    let exists = try { std.sys.Fs.exists(packed_path)? } catch { _ => false }
+    if !exists { return }
+    let text = try { std.sys.Fs.read_text(packed_path)? } catch { _ => return }
+    let found = false
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let skip_peeled = false
+    for line in text.lines() {
+        let t = line.trim()
+        if skip_peeled && t.starts_with("^") {
+            skip_peeled = false
+            continue
+        }
+        skip_peeled = false
+        if !t.is_empty() && !t.starts_with("#") && !t.starts_with("^") {
+            let sp = try { t.find(" ")? } catch { _ => t.len() }
+            if sp < t.len() {
+                let name = t[(sp + 1)..t.len()].trim()
+                if name == ref_name {
+                    found = true
+                    skip_peeled = true
+                    continue
+                }
+            }
+        }
+        out.push_str(line)
+        out.push_byte(10u8)
+    }
+    if found {
+        bgit.lock.write_locked(packed_path, out.view_of())?
+    }
+}
+
+/// Delete a ref (both loose file and packed-refs entry if present) and its reflog.
+pub fn delete_ref(r: bgit.repo.Repo, ref_name: str) needs { std.sys.Fs } fails { bgit.Error } {
+    let path = ref_file_path(r, ref_name)
+    let lk = bgit.lock.LockFile.acquire(path)?
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if exists {
+        let rm_res = try std.sys.Fs.remove(path)
+        match move rm_res {
+            .Ok(_) => {}
+            .Err(e) => {
+                bgit.lock.LockFile.rollback(move lk)
+                fail bgit.Error.Io { msg: "remove ref $ref_name: $e" }
+            }
+        }
+    }
+    bgit.lock.LockFile.rollback(move lk)
+    remove_from_packed_refs(r.common_dir, ref_name)?
+    // Best-effort remove reflog
+    let log_path = reflog_file_path(r, ref_name)
+    let _ = try std.sys.Fs.remove(log_path)
+}
+
+/// Atomically point `HEAD` symbolically to `target_ref` (e.g. `refs/heads/main`) and append `logs/HEAD`.
+pub fn update_head_sym(
+    r: bgit.repo.Repo,
+    target_ref: str,
+    old_oid: bgit.oid.Oid,
+    new_oid: bgit.oid.Oid,
+    committer: bgit.object.Identity,
+    reflog_msg: str,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let head_path = ref_file_path(r, "HEAD")
+    let content = "ref: $target_ref\n"
+    bgit.lock.write_locked(head_path, std.bytes.of_str(content).view_of())?
+    if !reflog_msg.is_empty() {
+        append_reflog(r, "HEAD", old_oid, new_oid, committer, reflog_msg)?
+    }
+}
+
+/// Atomically detach `HEAD` to `new_oid` and append `logs/HEAD`.
+pub fn update_head_detached(
+    r: bgit.repo.Repo,
+    old_oid: bgit.oid.Oid,
+    new_oid: bgit.oid.Oid,
+    committer: bgit.object.Identity,
+    reflog_msg: str,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let head_path = ref_file_path(r, "HEAD")
+    let content = "${new_oid.to_hex()}\n"
+    bgit.lock.write_locked(head_path, std.bytes.of_str(content).view_of())?
+    if !reflog_msg.is_empty() {
+        append_reflog(r, "HEAD", old_oid, new_oid, committer, reflog_msg)?
+    }
+}
+
+/// Atomically write `ORIG_HEAD` in the worktree git dir.
+pub fn write_orig_head(r: bgit.repo.Repo, oid: bgit.oid.Oid) needs { std.sys.Fs } fails { bgit.Error } {
+    let path = ref_file_path(r, "ORIG_HEAD")
+    let content = "${oid.to_hex()}\n"
+    bgit.lock.write_locked(path, std.bytes.of_str(content).view_of())?
+}
+
+priv fn walk_refs_into(dir: str, rel_prefix: str, mut out: Set<str>) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if !exists { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "$rel_prefix/${e.name}" }
+        if e.kind == .Dir {
+            walk_refs_into(full, rel, mut out)
+        } else {
+            let _ = out.insert(move rel)
+        }
+    }
+}
+
+/// List sorted ref names under `prefix` (e.g. `"refs/tags/"`), with `prefix` stripped, across loose & packed-refs.
+pub fn list_refs_with_prefix(r: bgit.repo.Repo, prefix: str) -> Vec<str> needs { std.sys.Fs } {
+    let set = Set.new<str>()
+    let packed_path = std.path.join(r.common_dir, "packed-refs")
+    if (try { std.sys.Fs.exists(packed_path)? } catch { _ => false }) {
+        let text = try { std.sys.Fs.read_text(packed_path)? } catch { _ => "" }
+        for line in text.lines() {
+            let t = line.trim()
+            if t.is_empty() || t.starts_with("#") || t.starts_with("^") { continue }
+            let sp = try { t.find(" ")? } catch { _ => continue }
+            let name = t[(sp + 1)..t.len()].trim()
+            if name.starts_with(prefix) {
+                let _ = set.insert(name[prefix.len()..name.len()].clone())
+            }
+        }
+    }
+    let trimmed = if prefix.ends_with("/") { prefix[0..(prefix.len() - 1)].clone() } else { prefix.clone() }
+    let dir = std.path.join(r.common_dir, trimmed)
+    walk_refs_into(dir, "", mut set)
+    let out: Vec<str> = []
+    for name in set.items_view() {
+        out.push(name.clone())
+    }
+    out.sort()
+    move out
+}
+
+test "ref_file_path and reflog_file_path separate worktree-local and shared refs" {
+    let r = bgit.repo.Repo {
+        root: "/wt",
+        git_dir: "/repo/.git/worktrees/wt",
+        common_dir: "/repo/.git",
+    }
+    assert ref_file_path(r, "HEAD") == "/repo/.git/worktrees/wt/HEAD"
+    assert ref_file_path(r, "MERGE_HEAD") == "/repo/.git/worktrees/wt/MERGE_HEAD"
+    assert ref_file_path(r, "refs/bisect/bad") == "/repo/.git/worktrees/wt/refs/bisect/bad"
+    assert ref_file_path(r, "refs/worktree/tmp") == "/repo/.git/worktrees/wt/refs/worktree/tmp"
+    assert ref_file_path(r, "refs/heads/main") == "/repo/.git/refs/heads/main"
+    assert ref_file_path(r, "refs/tags/v1") == "/repo/.git/refs/tags/v1"
+
+    assert reflog_file_path(r, "HEAD") == "/repo/.git/worktrees/wt/logs/HEAD"
+    assert reflog_file_path(r, "refs/heads/main") == "/repo/.git/logs/refs/heads/main"
+}
+
+test "unborn branch initial commit, subsequent commit, and reflogs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git/refs/heads")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+
+        let r = bgit.repo.Repo {
+            root: "/repo",
+            git_dir: "/repo/.git",
+            common_dir: "/repo/.git",
+        }
+        let zero = bgit.oid.Oid.zero()
+        let c1 = bgit.oid.Oid.from_hex("1111111111111111111111111111111111111111")?
+        let c2 = bgit.oid.Oid.from_hex("2222222222222222222222222222222222222222")?
+        let committer = bgit.object.Identity {
+            name: "Ada",
+            email: "ada@ex.org",
+            timestamp: 1700000000,
+            tz: "+0100",
+        }
+
+        // Initial commit on unborn branch
+        update_head_commit(r, c1, .Some(zero), committer, "commit (initial): first")?
+        assert std.sys.Fs.read_text("/repo/.git/refs/heads/main")? == "${c1.to_hex()}\n"
+        assert !std.sys.Fs.exists("/repo/.git/refs/heads/main.lock")?
+        let head1 = r.resolve_ref("HEAD")?
+        assert head1.is_some()
+        assert (head1 ?? zero) == c1
+
+        let line1 = "${zero.to_hex()} ${c1.to_hex()} Ada <ada@ex.org> 1700000000 +0100\tcommit (initial): first\n"
+        assert std.sys.Fs.read_text("/repo/.git/logs/refs/heads/main")? == line1
+        assert std.sys.Fs.read_text("/repo/.git/logs/HEAD")? == line1
+
+        // Subsequent commit on main
+        update_head_commit(r, c2, .Some(c1), committer, "commit: second")?
+        assert std.sys.Fs.read_text("/repo/.git/refs/heads/main")? == "${c2.to_hex()}\n"
+        let head2 = r.resolve_ref("HEAD")?
+        assert head2.is_some()
+        assert (head2 ?? zero) == c2
+
+        let line2 = "${c1.to_hex()} ${c2.to_hex()} Ada <ada@ex.org> 1700000000 +0100\tcommit: second\n"
+        assert std.sys.Fs.read_text("/repo/.git/logs/refs/heads/main")? == "${line1}${line2}"
+        assert std.sys.Fs.read_text("/repo/.git/logs/HEAD")? == "${line1}${line2}"
+    }
+}
+
+test "update_ref CAS mismatch leaves ref unchanged and cleans up lockfile" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git/refs/heads")?
+        let c1 = bgit.oid.Oid.from_hex("1111111111111111111111111111111111111111")?
+        let c2 = bgit.oid.Oid.from_hex("2222222222222222222222222222222222222222")?
+        let c3 = bgit.oid.Oid.from_hex("3333333333333333333333333333333333333333")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c1.to_hex()}\n")?
+
+        let r = bgit.repo.Repo {
+            root: "/repo",
+            git_dir: "/repo/.git",
+            common_dir: "/repo/.git",
+        }
+        let committer = bgit.object.Identity {
+            name: "Ada",
+            email: "ada@ex.org",
+            timestamp: 1700000000,
+            tz: "+0000",
+        }
+
+        let got_mismatch = try {
+            update_ref(r, "refs/heads/main", c3, .Some(c2), committer, "commit: stale")?
+            false
+        } catch {
+            bgit.Error.Io { msg } => msg.contains("cannot lock ref 'refs/heads/main'")
+            _ => false
+        }
+        assert got_mismatch
+        assert std.sys.Fs.read_text("/repo/.git/refs/heads/main")? == "${c1.to_hex()}\n"
+        assert !std.sys.Fs.exists("/repo/.git/refs/heads/main.lock")?
+        assert !std.sys.Fs.exists("/repo/.git/logs/refs/heads/main")?
+    }
+}
+
+test "update_head_commit on detached HEAD" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let c1 = bgit.oid.Oid.from_hex("1111111111111111111111111111111111111111")?
+        let c2 = bgit.oid.Oid.from_hex("2222222222222222222222222222222222222222")?
+        std.sys.write_text("/repo/.git/HEAD", "${c1.to_hex()}\n")?
+
+        let r = bgit.repo.Repo {
+            root: "/repo",
+            git_dir: "/repo/.git",
+            common_dir: "/repo/.git",
+        }
+        let committer = bgit.object.Identity {
+            name: "Ada",
+            email: "ada@ex.org",
+            timestamp: 1700000000,
+            tz: "+0000",
+        }
+
+        update_head_commit(r, c2, .Some(c1), committer, "commit: detached")?
+        assert std.sys.Fs.read_text("/repo/.git/HEAD")? == "${c2.to_hex()}\n"
+        let expected_log = "${c1.to_hex()} ${c2.to_hex()} Ada <ada@ex.org> 1700000000 +0000\tcommit: detached\n"
+        assert std.sys.Fs.read_text("/repo/.git/logs/HEAD")? == expected_log
+    }
+}

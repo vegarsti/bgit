@@ -1,0 +1,145 @@
+namespace bgit.oid
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct Oid {
+    pub bytes: [u8; 20]
+}
+
+pub fn Oid.zero() -> Oid {
+    Oid { bytes: [0u8; 20] }
+}
+
+pub fn Oid.is_zero(o: Oid) -> bool {
+    for i in 0..20u64 {
+        if o.bytes[i] != 0u8 { return false }
+    }
+    true
+}
+
+pub fn Oid.from_slice(data: [u8], offset: u64) -> Oid fails { bgit.Error } {
+    if offset + 20 > data.len {
+        fail bgit.Error.BadOid { text: "truncated 20-byte oid" }
+    }
+    let b: [u8; 20] = [0u8; 20]
+    for i in 0..20u64 {
+        b[i] = data[offset + i]
+    }
+    Oid { bytes: b }
+}
+
+priv fn hex_val(c: u8) -> u8 fails { bgit.Error } {
+    if c >= 48u8 && c <= 57u8 { return c - 48u8 }
+    if c >= 97u8 && c <= 102u8 { return c - 97u8 + 10u8 }
+    if c >= 65u8 && c <= 70u8 { return c - 65u8 + 10u8 }
+    fail bgit.Error.BadOid { text: "non-hex character" }
+}
+
+priv fn hex_char(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 97u8 + (n - 10u8) }
+}
+
+pub fn is_hex_str(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn Oid.from_hex(s: str) -> Oid fails { bgit.Error } {
+    if s.len() != 40 {
+        fail bgit.Error.BadOid { text: s.clone() }
+    }
+    let b: [u8; 20] = [0u8; 20]
+    for i in 0..20u64 {
+        let hi = hex_val(s.byte(i * 2))?
+        let lo = hex_val(s.byte(i * 2 + 1))?
+        b[i] = (hi << 4) | lo
+    }
+    Oid { bytes: b }
+}
+
+pub fn Oid.to_hex(o: Oid) -> str {
+    let out = std.bytes.Bytes.with_capacity(40)
+    for i in 0..20u64 {
+        let byte = o.bytes[i]
+        out.push_byte(hex_char((byte >> 4) & 15u8))
+        out.push_byte(hex_char(byte & 15u8))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Oid.short(o: Oid, n: u64) -> str {
+    let hex = o.to_hex()
+    let len = if n > 40 { 40 } else { n }
+    hex[0..len].clone()
+}
+
+pub fn Oid.matches_prefix(o: Oid, prefix: str) -> bool {
+    let plen = prefix.len()
+    if plen == 0 || plen > 40 { return false }
+    for i in 0..plen {
+        let byte = o.bytes[i / 2]
+        let nibble = if i % 2 == 0 { (byte >> 4) & 15u8 } else { byte & 15u8 }
+        let want = try { hex_val(prefix.byte(i))? } catch { _ => return false }
+        if nibble != want { return false }
+    }
+    true
+}
+
+pub fn hash_object(kind: str, body: [u8]) -> Oid {
+    let h = std.crypto.Sha1.new()
+    let hdr = std.bytes.Bytes.with_capacity(32)
+    hdr.push_str(kind)
+    hdr.push_byte(32u8) // ' '
+    hdr.push_u64(body.len)
+    hdr.push_byte(0u8)
+    h.update(hdr.view_of())
+    h.update(body)
+    Oid { bytes: h.finish() }
+}
+
+pub fn read_u16_be(data: [u8], off: u64) -> u16 {
+    ((data[off].to_u16()) << 8) | data[off + 1].to_u16()
+}
+
+pub fn read_u32_be(data: [u8], off: u64) -> u32 {
+    ((data[off].to_u32()) << 24)
+        | ((data[off + 1].to_u32()) << 16)
+        | ((data[off + 2].to_u32()) << 8)
+        | data[off + 3].to_u32()
+}
+
+pub fn read_u64_be(data: [u8], off: u64) -> u64 {
+    ((read_u32_be(data, off).to_u64()) << 32) | read_u32_be(data, off + 4).to_u64()
+}
+
+pub fn push_u16_be(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8) & 0xffu16).to_u8())
+    out.push_byte((v & 0xffu16).to_u8())
+}
+
+pub fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16) & 0xffu32).to_u8())
+    out.push_byte(((v >> 8) & 0xffu32).to_u8())
+    out.push_byte((v & 0xffu32).to_u8())
+}
+
+test "oid hex roundtrip and prefix" {
+    let hex = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    let o = Oid.from_hex(hex)?
+    assert o.to_hex() == hex
+    assert o.short(7) == "e69de29"
+    assert o.matches_prefix("e69de29")
+    assert o.matches_prefix("E69DE")
+    assert !o.matches_prefix("e69de28")
+}
+
+test "hash empty blob matches git" {
+    let empty: Vec<u8> = []
+    let o = hash_object("blob", empty.view_of())
+    assert o.to_hex() == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+}

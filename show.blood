@@ -1,0 +1,135 @@
+namespace bgit.show
+
+pub struct ShowOpts {
+    pub spec: str
+    pub stat: bool
+    pub no_patch: bool
+    pub color: bool = false
+    pub decorate: bool = false
+}
+
+priv fn format_tree_listing(data: [u8]) -> std.bytes.Bytes fails { bgit.Error } {
+    let entries = bgit.object.parse_tree(data)?
+    let out = std.bytes.Bytes.new()
+    for e in entries {
+        let kind = if e.is_dir() { "tree" } else if e.mode == 0o160000u32 { "commit" } else { "blob" }
+        out.push_str("${bgit.object.format_mode(e.mode)} $kind ${e.oid.to_hex()}\t${e.name}\n")
+    }
+    move out
+}
+
+pub fn run(r: bgit.repo.Repo, opts: ShowOpts) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+
+    // Handle `<rev>:<path>` syntax
+    let colon = try { opts.spec.find(":")? } catch { _ => opts.spec.len() }
+    if colon < opts.spec.len() {
+        let rev_part = if colon == 0 { "HEAD" } else { opts.spec[0..colon].clone() }
+        let path_part = opts.spec[(colon + 1)..opts.spec.len()].clone()
+        let oid = r.resolve_rev(mut store, rev_part)?
+        let raw = store.read(oid)?
+        let tree_oid = match raw.kind {
+            .Commit => bgit.object.parse_commit(oid, raw.data.view_of())?.tree
+            .Tree => oid
+            .Tag => bgit.repo.peel_to_commit(mut store, oid)?.tree
+            .Blob => fail bgit.Error.BadRev { spec: opts.spec.clone() }
+        }
+        let entry = bgit.object.lookup_tree_path(mut store, tree_oid, path_part)?
+        let target = store.read(entry.oid)?
+        if target.kind == .Tree {
+            return format_tree_listing(target.data.view_of())?
+        }
+        let out = std.bytes.Bytes.with_capacity(target.data.len())
+        out.push_bytes(target.data.view_of())
+        return move out
+    }
+
+    let oid = r.resolve_rev(mut store, opts.spec)?
+    let raw = store.read(oid)?
+    let out = std.bytes.Bytes.new()
+
+    match raw.kind {
+        .Blob => {
+            out.push_bytes(raw.data.view_of())
+        }
+        .Tree => {
+            out.push_str("tree ${opts.spec}\n\n")
+            let entries = bgit.object.parse_tree(raw.data.view_of())?
+            for e in entries {
+                if e.is_dir() {
+                    out.push_str("${e.name}/\n")
+                } else {
+                    out.push_str("${e.name}\n")
+                }
+            }
+        }
+        .Tag => {
+            let tag = bgit.object.parse_tag(oid, raw.data.view_of())?
+            if opts.color { out.push_str("\x1b[33mtag ${tag.name}\x1b[m\n") } else { out.push_str("tag ${tag.name}\n") }
+            if tag.tagger is .Some(t) {
+                out.push_str("Tagger: ${t.name} <${t.email}>\n")
+                out.push_str("Date:   ${bgit.log.format_git_date(t.timestamp, t.tz)}\n")
+            }
+            out.push_str("\n${tag.message}\n")
+            if tag.target_kind == .Commit {
+                let c = bgit.repo.peel_to_commit(mut store, tag.target)?
+                let decos: Option<Map<bgit.oid.Oid, Vec<bgit.log.RefDeco>>> = if opts.decorate {
+                    .Some(bgit.log.build_ref_decorations(r))
+                } else {
+                    .None
+                }
+                bgit.log.format_commit_header_styled(c, decos, opts.color, mut out)
+            }
+        }
+        .Commit => {
+            let c = bgit.object.parse_commit(oid, raw.data.view_of())?
+            let decos: Option<Map<bgit.oid.Oid, Vec<bgit.log.RefDeco>>> = if opts.decorate {
+                .Some(bgit.log.build_ref_decorations(r))
+            } else {
+                .None
+            }
+            bgit.log.format_commit_header_styled(c, decos, opts.color, mut out)
+            if !opts.no_patch {
+                let parent_tree: Option<bgit.oid.Oid> = if c.parents.len() > 0 {
+                    let p = bgit.repo.peel_to_commit(mut store, c.parents[0])?
+                    .Some(p.tree)
+                } else {
+                    .None
+                }
+                let changes = bgit.diff_cmd.diff_tree_oids(mut store, parent_tree, .Some(c.tree), true)?
+                out.push_byte(10u8)
+                let mode: bgit.diff_cmd.DiffMode = if opts.stat { .Stat } else { .Patch }
+                let formatted = bgit.diff_cmd.format_changes_par(changes.view_of(), mode, opts.color)
+                out.push_bytes(formatted.view_of())
+            }
+        }
+    }
+    move out
+}
+
+pub fn cat_file(r: bgit.repo.Repo, mode: str, spec: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+    let oid = r.resolve_rev(mut store, spec)?
+    let raw = store.read(oid)?
+    let out = std.bytes.Bytes.new()
+    if mode == "-t" {
+        out.push_str("${raw.kind.name()}\n")
+        return move out
+    }
+    if mode == "-s" {
+        out.push_str("${raw.data.len()}\n")
+        return move out
+    }
+    if mode == "-p" {
+        match raw.kind {
+            .Tree => return format_tree_listing(raw.data.view_of())?
+            _ => {
+                out.push_bytes(raw.data.view_of())
+                return move out
+            }
+        }
+    }
+    fail bgit.Error.Usage { msg: "cat-file expects -t, -s, or -p" }
+}

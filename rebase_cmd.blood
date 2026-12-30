@@ -1,0 +1,1124 @@
+namespace bgit.rebase_cmd
+
+pub struct RebaseOpts {
+    pub upstream: Option<str>
+    pub onto: Option<str>
+    pub abort: bool
+    pub continue_rb: bool
+    pub skip: bool
+}
+
+priv fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+    match st_opt {
+        .Some(st) => st.kind == .Dir
+        .None => false
+    }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail bgit.Error.Io { msg: "read $path" }
+    }
+}
+
+priv fn write_file_atomic(path: str, text: str) needs { std.sys.Fs } fails { bgit.Error } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write $path: $e" }
+    }
+}
+
+priv fn remove_best_effort(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn first_line_subject(msg: str) -> str {
+    let nl = try { msg.find("\n")? } catch { _ => return msg.trim() }
+    msg[0..nl].trim()
+}
+
+priv fn has_unmerged_entries(entries: [bgit.index.IndexEntry]) -> bool {
+    for e in entries {
+        if e.stage != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_unmerged_paths(entries: [bgit.index.IndexEntry]) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for e in entries {
+        if e.stage != 0u8 && seen.insert(e.path.clone()) {
+            out.push(e.path.clone())
+        }
+    }
+    out.sort()
+    move out
+}
+
+priv fn resolve_committer_best_effort(
+    r: bgit.repo.Repo,
+) -> bgit.object.Identity needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    try {
+        bgit.config.resolve_identity(cfg, true)?
+    } catch {
+        _ => {
+            let now = std.sys.Clock.wall()
+            let ts: i64 = now.ns / 1_000_000_000i64
+            let off: i64 = try { std.sys.Clock.zone_offset(now)? } catch { _ => 0i64 }
+            let name = (cfg.get("user.name") ?? "").trim()
+            let email = (cfg.get("user.email") ?? "").trim()
+            bgit.object.Identity {
+                name: if name.is_empty() { "bgit" } else { name },
+                email: if email.is_empty() { "bgit@localhost" } else { email },
+                timestamp: ts,
+                tz: bgit.config.format_tz_offset(off),
+            }
+        }
+    }
+}
+
+priv fn parse_author_date(raw: str) -> (i64, str) {
+    let t = raw.trim()
+    let body = if t.starts_with("@") { t[1..t.len()].trim() } else { t }
+    let parts = body.split(" ")
+    let ts: i64 = if parts.len() >= 1 { std.num.parse_i64(parts[0]) ?? 0i64 } else { 0i64 }
+    let tz: str = if parts.len() >= 2 && !parts[1].is_empty() {
+        parts[1].clone()
+    } else {
+        "+0000"
+    }
+    (ts, tz)
+}
+
+priv fn read_todo_file(state_dir: str) -> Vec<bgit.oid.Oid> needs { std.sys.Fs } fails { bgit.Error } {
+    let path = std.path.join(state_dir, "todo")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists {
+        return []
+    }
+    let text = read_text_file(path)?
+    let out: Vec<bgit.oid.Oid> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(bgit.oid.Oid.from_hex(t)?)
+        }
+    }
+    move out
+}
+
+priv fn write_todo_file(
+    state_dir: str,
+    oids: [bgit.oid.Oid],
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let path = std.path.join(state_dir, "todo")
+    let buf = std.bytes.Bytes.with_capacity(oids.len() * 41)
+    for o in oids {
+        buf.push_str(o.to_hex())
+        buf.push_byte(10u8)
+    }
+    write_file_atomic(path, buf.to_str() ?? "")?
+}
+
+priv fn clear_stopped_files(r: bgit.repo.Repo, state_dir: str) needs { std.sys.Fs } {
+    remove_best_effort(std.path.join(r.git_dir, "REBASE_HEAD"))
+    remove_best_effort(std.path.join(state_dir, "stopped-sha"))
+    remove_best_effort(std.path.join(state_dir, "message"))
+    remove_best_effort(std.path.join(state_dir, "author-name"))
+    remove_best_effort(std.path.join(state_dir, "author-email"))
+    remove_best_effort(std.path.join(state_dir, "author-date"))
+}
+
+priv fn format_conflict_error(
+    cp_oid: bgit.oid.Oid,
+    subject: str,
+    conflicts: [str],
+) -> str {
+    let out = std.bytes.Bytes.new()
+    for p in conflicts {
+        out.push_str("CONFLICT: Merge conflict in $p\n")
+    }
+    out.push_str("could not apply ${cp_oid.short(7)}... $subject\n")
+    out.push_str("hint: Resolve all conflicts manually, mark them as resolved with 'bgit add <paths>', then run 'bgit rebase --continue'.\n")
+    out.push_str("hint: You can instead skip this commit: run 'bgit rebase --skip'.\n")
+    out.push_str("hint: To abort and get back to the state before 'bgit rebase', run 'bgit rebase --abort'.")
+    out.to_str() ?? "rebase conflict"
+}
+
+priv fn finish_rebase(
+    r: bgit.repo.Repo,
+    state_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let .Some(final_oid) = r.resolve_ref("HEAD")? else {
+        fail bgit.Error.Usage { msg: "HEAD missing when finishing rebase" }
+    }
+    let head_name = read_text_file(std.path.join(state_dir, "head-name"))?.trim()
+    let orig_oid = bgit.oid.Oid.from_hex(
+        read_text_file(std.path.join(state_dir, "orig-head"))?.trim(),
+    )?
+    let committer = resolve_committer_best_effort(r)
+
+    if head_name.starts_with("refs/") {
+        bgit.refs.update_ref(
+            r,
+            head_name,
+            final_oid,
+            .None,
+            committer,
+            "rebase (finish): $head_name onto ${final_oid.to_hex()}",
+        )?
+        bgit.refs.update_head_sym(
+            r,
+            head_name,
+            orig_oid,
+            final_oid,
+            committer,
+            "rebase (finish): returning to $head_name",
+        )?
+    }
+
+    try {
+        std.sys.Fs.remove_tree(state_dir)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "remove_tree $state_dir: $e" }
+    }
+    remove_best_effort(std.path.join(r.git_dir, "REBASE_HEAD"))
+    "Successfully rebased and updated $head_name.\n"
+}
+
+priv fn resume_rebase(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    state_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let todo = read_todo_file(state_dir)?
+    let msgnum_path = std.path.join(state_dir, "msgnum")
+    let msgnum: u64 = if (try { std.sys.Fs.exists(msgnum_path)? } catch { _ => false }) {
+        std.num.parse_u64(read_text_file(msgnum_path)?.trim()) ?? 0u64
+    } else {
+        0u64
+    }
+
+    for idx in 0..todo.len() {
+        let cp_oid = todo[idx]
+        msgnum = msgnum + 1u64
+        let cp = bgit.repo.peel_to_commit(mut store, cp_oid)?
+        let parent_tree: Option<bgit.oid.Oid> = if cp.parents.len() > 0 {
+            let p_commit = bgit.repo.peel_to_commit(mut store, cp.parents[0])?
+            .Some(p_commit.tree)
+        } else {
+            .None
+        }
+
+        let .Some(cur_head_oid) = r.resolve_ref("HEAD")? else {
+            fail bgit.Error.Usage { msg: "detached HEAD missing during rebase" }
+        }
+        let cur_head = bgit.repo.peel_to_commit(mut store, cur_head_oid)?
+
+        let subject = cp.subject()
+        let theirs_label = "${cp.oid.short(7)} ($subject)"
+        let res = bgit.merge_engine.merge_trees_3way(
+            mut store,
+            parent_tree,
+            cur_head.tree,
+            cp.tree,
+            "HEAD",
+            theirs_label,
+        )?
+        let (tree_opt, conflicts) = bgit.merge_engine.apply_merge_result(r, mut store, res)?
+
+        match tree_opt {
+            .None => {
+                let remaining: Vec<bgit.oid.Oid> = []
+                for k in (idx + 1)..todo.len() {
+                    remaining.push(todo[k])
+                }
+                write_todo_file(state_dir, remaining.view_of())?
+                write_file_atomic(
+                    std.path.join(state_dir, "stopped-sha"),
+                    "${cp.oid.to_hex()}\n",
+                )?
+                write_file_atomic(
+                    std.path.join(r.git_dir, "REBASE_HEAD"),
+                    "${cp.oid.to_hex()}\n",
+                )?
+                write_file_atomic(std.path.join(state_dir, "message"), cp.message)?
+                write_file_atomic(
+                    std.path.join(state_dir, "author-name"),
+                    "${cp.author.name}\n",
+                )?
+                write_file_atomic(
+                    std.path.join(state_dir, "author-email"),
+                    "${cp.author.email}\n",
+                )?
+                write_file_atomic(
+                    std.path.join(state_dir, "author-date"),
+                    "${cp.author.timestamp} ${cp.author.tz}\n",
+                )?
+                write_file_atomic(msgnum_path, "$msgnum\n")?
+                fail bgit.Error.Usage {
+                    msg: format_conflict_error(cp.oid, subject, conflicts.view_of()),
+                }
+            }
+            .Some(tree_oid) => {
+                if tree_oid == cur_head.tree {
+                    // Auto-drop empty / already-landed commit (matching Git)
+                    write_file_atomic(msgnum_path, "$msgnum\n")?
+                    continue
+                }
+                let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+                let committer = bgit.config.resolve_identity(cfg, true)?
+                let msg = if cp.message.is_empty() || cp.message.ends_with("\n") {
+                    cp.message.clone()
+                } else {
+                    "${cp.message}\n"
+                }
+                let parents: Vec<bgit.oid.Oid> = [cur_head.oid]
+                let commit_bytes = bgit.object.format_commit_bytes(
+                    tree_oid,
+                    parents.view_of(),
+                    cp.author,
+                    committer,
+                    msg,
+                )
+                let new_oid = store.write(.Commit, commit_bytes.view_of())?
+                bgit.refs.update_head_detached(
+                    r,
+                    cur_head.oid,
+                    new_oid,
+                    committer,
+                    "rebase (pick): $subject",
+                )?
+                write_file_atomic(msgnum_path, "$msgnum\n")?
+            }
+        }
+    }
+
+    finish_rebase(r, state_dir)?
+}
+
+priv fn run_abort(
+    r: bgit.repo.Repo,
+    state_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    if !dir_exists(state_dir) {
+        fail bgit.Error.Usage { msg: "No rebase in progress?" }
+    }
+
+    let head_name = read_text_file(std.path.join(state_dir, "head-name"))?.trim()
+    let orig_oid = bgit.oid.Oid.from_hex(
+        read_text_file(std.path.join(state_dir, "orig-head"))?.trim(),
+    )?
+
+    let store = r.object_store()
+    defer store.close()
+
+    let orig_commit = bgit.repo.peel_to_commit(mut store, orig_oid)?
+    let cur_head_opt = r.resolve_ref("HEAD")?
+    let cur_tree_opt: Option<bgit.oid.Oid> = match cur_head_opt {
+        .Some(h) => .Some(bgit.repo.peel_to_commit(mut store, h)?.tree)
+        .None => .None
+    }
+
+    let prev_entries = bgit.index.read_index(r.git_dir)?
+    let prev_unmerged = collect_unmerged_paths(prev_entries.view_of())
+
+    bgit.worktree_ops.checkout_tree_transition(
+        r,
+        mut store,
+        cur_tree_opt,
+        orig_commit.tree,
+        true,
+        true,
+    )?
+
+    if prev_unmerged.len() > 0 {
+        let orig_flat = bgit.object.flatten_tree(mut store, orig_commit.tree)?
+        for p in prev_unmerged {
+            if !orig_flat.contains(p) {
+                bgit.worktree_ops.remove_worktree_file(r.root, p)
+            }
+        }
+    }
+
+    let committer = resolve_committer_best_effort(r)
+    let cur_oid = cur_head_opt ?? orig_oid
+    if head_name.starts_with("refs/") {
+        bgit.refs.update_head_sym(
+            r,
+            head_name,
+            cur_oid,
+            orig_oid,
+            committer,
+            "rebase (abort): returning to $head_name",
+        )?
+    } else {
+        bgit.refs.update_head_detached(
+            r,
+            cur_oid,
+            orig_oid,
+            committer,
+            "rebase (abort): returning to ${orig_oid.to_hex()}",
+        )?
+    }
+
+    try {
+        std.sys.Fs.remove_tree(state_dir)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "remove_tree $state_dir: $e" }
+    }
+    remove_best_effort(std.path.join(r.git_dir, "REBASE_HEAD"))
+    ""
+}
+
+priv fn run_skip(
+    r: bgit.repo.Repo,
+    state_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    if !dir_exists(state_dir) {
+        fail bgit.Error.Usage { msg: "No rebase in progress?" }
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    let .Some(cur_head_oid) = r.resolve_ref("HEAD")? else {
+        fail bgit.Error.Usage { msg: "detached HEAD missing during rebase" }
+    }
+    let cur_head = bgit.repo.peel_to_commit(mut store, cur_head_oid)?
+
+    let prev_entries = bgit.index.read_index(r.git_dir)?
+    let prev_unmerged = collect_unmerged_paths(prev_entries.view_of())
+
+    bgit.worktree_ops.checkout_tree_transition(
+        r,
+        mut store,
+        .Some(cur_head.tree),
+        cur_head.tree,
+        true,
+        true,
+    )?
+
+    if prev_unmerged.len() > 0 {
+        let head_flat = bgit.object.flatten_tree(mut store, cur_head.tree)?
+        for p in prev_unmerged {
+            if !head_flat.contains(p) {
+                bgit.worktree_ops.remove_worktree_file(r.root, p)
+            }
+        }
+    }
+
+    clear_stopped_files(r, state_dir)
+    resume_rebase(r, mut store, state_dir)?
+}
+
+priv fn run_continue(
+    r: bgit.repo.Repo,
+    state_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    if !dir_exists(state_dir) {
+        fail bgit.Error.Usage { msg: "No rebase in progress?" }
+    }
+
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    if has_unmerged_entries(parsed.entries.view_of()) {
+        fail bgit.Error.Usage {
+            msg: "Resolve all conflicts manually, mark them as resolved with 'bgit add', then run 'bgit rebase --continue'.",
+        }
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    let (tree_oid, new_ct) = bgit.index.build_tree_from_index(
+        mut store,
+        parsed.entries.view_of(),
+        parsed.cache_tree,
+    )?
+
+    let .Some(cur_head_oid) = r.resolve_ref("HEAD")? else {
+        fail bgit.Error.Usage { msg: "detached HEAD missing during rebase" }
+    }
+    let cur_head = bgit.repo.peel_to_commit(mut store, cur_head_oid)?
+
+    if tree_oid != cur_head.tree {
+        let raw_msg = read_text_file(std.path.join(state_dir, "message"))?
+        let msg = if raw_msg.is_empty() || raw_msg.ends_with("\n") {
+            raw_msg
+        } else {
+            "${raw_msg}\n"
+        }
+        let author_name = read_text_file(std.path.join(state_dir, "author-name"))?.trim()
+        let author_email = read_text_file(std.path.join(state_dir, "author-email"))?.trim()
+        let author_date_raw = read_text_file(std.path.join(state_dir, "author-date"))?
+        let (author_ts, author_tz) = parse_author_date(author_date_raw)
+        let author = bgit.object.Identity {
+            name: author_name,
+            email: author_email,
+            timestamp: author_ts,
+            tz: author_tz,
+        }
+
+        let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+        let committer = bgit.config.resolve_identity(cfg, true)?
+        let parents: Vec<bgit.oid.Oid> = [cur_head.oid]
+        let commit_bytes = bgit.object.format_commit_bytes(
+            tree_oid,
+            parents.view_of(),
+            author,
+            committer,
+            msg,
+        )
+        let new_oid = store.write(.Commit, commit_bytes.view_of())?
+        let subject = first_line_subject(msg)
+        bgit.refs.update_head_detached(
+            r,
+            cur_head.oid,
+            new_oid,
+            committer,
+            "rebase (continue): $subject",
+        )?
+        bgit.index.write_index(r.git_dir, parsed.entries.view_of(), .Some(move new_ct))?
+    }
+
+    clear_stopped_files(r, state_dir)
+    resume_rebase(r, mut store, state_dir)?
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    opts: RebaseOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let mode_count: u64 = (if opts.abort { 1u64 } else { 0u64 })
+        + (if opts.continue_rb { 1u64 } else { 0u64 })
+        + (if opts.skip { 1u64 } else { 0u64 })
+    if mode_count > 1u64 {
+        fail bgit.Error.Usage {
+            msg: "options '--abort', '--continue', and '--skip' are mutually exclusive",
+        }
+    }
+
+    let state_dir = std.path.join(r.git_dir, "rebase-merge")
+
+    if opts.abort {
+        return run_abort(r, state_dir)?
+    }
+    if opts.skip {
+        return run_skip(r, state_dir)?
+    }
+    if opts.continue_rb {
+        return run_continue(r, state_dir)?
+    }
+
+    let .Some(up_spec) = opts.upstream else {
+        fail bgit.Error.Usage {
+            msg: "usage: bgit rebase [--onto <newbase>] <upstream> | --continue | --skip | --abort",
+        }
+    }
+
+    if dir_exists(state_dir) {
+        fail bgit.Error.Usage {
+            msg: "A rebase is already in progress; run 'bgit rebase --continue', '--skip', or '--abort'.",
+        }
+    }
+    let idx_entries = bgit.index.read_index(r.git_dir)?
+    if has_unmerged_entries(idx_entries.view_of()) {
+        fail bgit.Error.Usage { msg: "cannot rebase: you have unmerged entries in the index" }
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    let upstream_raw = r.resolve_rev(mut store, up_spec)?
+    let upstream_commit = bgit.repo.peel_to_commit(mut store, upstream_raw)?
+    let upstream_oid = upstream_commit.oid
+
+    let onto_oid = match opts.onto {
+        .Some(o) => {
+            let onto_raw = r.resolve_rev(mut store, o)?
+            bgit.repo.peel_to_commit(mut store, onto_raw)?.oid
+        }
+        .None => upstream_oid
+    }
+    let onto_commit = bgit.repo.peel_to_commit(mut store, onto_oid)?
+
+    let head_state = r.read_head()?
+    let head_name = match head_state {
+        .Sym { ref_name } => ref_name
+        .Detached { .. } => "detached HEAD"
+    }
+    let .Some(orig_oid) = r.resolve_ref("HEAD")? else {
+        fail bgit.Error.Usage { msg: "cannot rebase unborn HEAD" }
+    }
+    let orig_commit = bgit.repo.peel_to_commit(mut store, orig_oid)?
+    let orig_tree = orig_commit.tree
+
+    if opts.onto is .None {
+        if bgit.merge_engine.is_ancestor(mut store, upstream_oid, orig_oid)? {
+            return "Current branch is up to date.\n"
+        }
+        if bgit.merge_engine.is_ancestor(mut store, orig_oid, upstream_oid)? {
+            bgit.worktree_ops.checkout_tree_transition(
+                r,
+                mut store,
+                .Some(orig_tree),
+                upstream_commit.tree,
+                false,
+                false,
+            )?
+            bgit.refs.write_orig_head(r, orig_oid)?
+            let committer = resolve_committer_best_effort(r)
+            bgit.refs.update_head_commit(
+                r,
+                upstream_oid,
+                .Some(orig_oid),
+                committer,
+                "rebase (finish): returning to $head_name",
+            )?
+            return "Fast-forwarded to $up_spec.\n"
+        }
+    }
+
+    // Collect first-parent chain backward from orig_oid, stopping at any ancestor of upstream_oid
+    // and ignoring merge commits (> 1 parent), then reverse to oldest-first.
+    let rev_commits: Vec<bgit.oid.Oid> = []
+    let seen = Set.new<bgit.oid.Oid>()
+    loop (cur: bgit.oid.Oid = orig_oid) {
+        if !seen.insert(cur) { break }
+        if bgit.merge_engine.is_ancestor(mut store, cur, upstream_oid)? {
+            break
+        }
+        let c = bgit.repo.peel_to_commit(mut store, cur)?
+        if c.parents.len() <= 1 {
+            rev_commits.push(c.oid)
+        }
+        if c.parents.len() == 0 {
+            break
+        }
+        continue(c.parents[0])
+    }
+
+    let todo = Vec.with_capacity<bgit.oid.Oid>(rev_commits.len())
+    let ri = rev_commits.len()
+    while ri > 0u64 {
+        ri = ri - 1u64
+        todo.push(rev_commits[ri])
+    }
+
+    // Checkout onto tree first so a dirty-worktree refusal leaves zero rebase state behind
+    bgit.worktree_ops.checkout_tree_transition(
+        r,
+        mut store,
+        .Some(orig_tree),
+        onto_commit.tree,
+        false,
+        false,
+    )?
+
+    bgit.refs.write_orig_head(r, orig_oid)?
+    try {
+        std.sys.Fs.make_dir_all(state_dir)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "mkdir $state_dir: $e" }
+    }
+    write_file_atomic(std.path.join(state_dir, "head-name"), "$head_name\n")?
+    write_file_atomic(std.path.join(state_dir, "orig-head"), "${orig_oid.to_hex()}\n")?
+    write_file_atomic(std.path.join(state_dir, "onto"), "${onto_oid.to_hex()}\n")?
+    write_file_atomic(std.path.join(state_dir, "end"), "${todo.len()}\n")?
+    write_file_atomic(std.path.join(state_dir, "msgnum"), "0\n")?
+    write_todo_file(state_dir, todo.view_of())?
+
+    let committer = resolve_committer_best_effort(r)
+    bgit.refs.update_head_detached(
+        r,
+        orig_oid,
+        onto_oid,
+        committer,
+        "rebase (start): checkout ${onto_oid.short(7)}",
+    )?
+
+    resume_rebase(r, mut store, state_dir)?
+}
+
+priv fn setup_rb_repo(
+    root: str,
+) -> (bgit.repo.Repo, bgit.oid.Oid) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Env.TestControl,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+} fails { bgit.Error } {
+    let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+        target_dir: root.clone(),
+        bare: false,
+        initial_branch: .Some("main"),
+    })?
+    let r = bgit.repo.Repo.discover(root)?
+    std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada Lovelace")
+    std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000000 +0000")
+    std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada Lovelace")
+    std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0000")
+
+    try {
+        std.sys.write_text(std.path.join(root, "shared.txt"), "one\ntwo\nthree\n")?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write shared: $e" }
+    }
+    bgit.add_cmd.run(r, root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: ["base commit"],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    let c0 = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+    (r, c0)
+}
+
+priv fn rb_commit_file(
+    r: bgit.repo.Repo,
+    rel_path: str,
+    content: str,
+    msg: str,
+) -> bgit.oid.Oid needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+} fails { bgit.Error } {
+    try {
+        std.sys.write_text(std.path.join(r.root, rel_path), content)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write $rel_path: $e" }
+    }
+    bgit.add_cmd.run(r, r.root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: [msg.clone()],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+}
+
+test "rebase fast-forward and up-to-date detection" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, c0) = setup_rb_repo("/repo_rb_ff")?
+
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .None,
+            create_branch: .Some("feature"),
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        // Same commit -> up to date
+        let utd = run(r, RebaseOpts {
+            upstream: .Some("main"),
+            onto: .None,
+            abort: false,
+            continue_rb: false,
+            skip: false,
+        })?
+        assert utd == "Current branch is up to date.\n"
+
+        // Advance main while feature stays at c0
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some("main"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        let m1 = rb_commit_file(r, "main.txt", "ahead\n", "advance main")?
+
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some("feature"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        let ff = run(r, RebaseOpts {
+            upstream: .Some("main"),
+            onto: .None,
+            abort: false,
+            continue_rb: false,
+            skip: false,
+        })?
+        assert ff == "Fast-forwarded to main.\n"
+        assert (r.resolve_ref("HEAD")?) == .Some(m1)
+        assert (r.resolve_ref("ORIG_HEAD")?) == .Some(c0)
+        assert (r.current_branch()?) == .Some("feature")
+        assert std.sys.Fs.read_text("/repo_rb_ff/main.txt")? == "ahead\n"
+    }
+}
+
+test "rebase replays commits onto diverged upstream and auto-drops already-landed duplicate" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, _) = setup_rb_repo("/repo_rb_replay")?
+
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .None,
+            create_branch: .Some("feature"),
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Grace Hopper")
+        std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "grace@ex.org")
+        std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000200 -0500")
+        let _ = rb_commit_file(r, "dup.txt", "same-change\n", "duplicate fix")?
+        let _ = rb_commit_file(r, "feat1.txt", "f1\n", "feature commit 1")?
+        let _ = rb_commit_file(r, "feat2.txt", "f2\n", "feature commit 2")?
+
+        // Switch to main and land the exact same dup.txt change plus another main change
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some("main"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada Lovelace")
+        std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+        let _ = rb_commit_file(r, "dup.txt", "same-change\n", "landed upstream fix")?
+        let main_tip = rb_commit_file(r, "upstream.txt", "up\n", "upstream work")?
+
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some("feature"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        let out = run(r, RebaseOpts {
+            upstream: .Some("main"),
+            onto: .None,
+            abort: false,
+            continue_rb: false,
+            skip: false,
+        })?
+        assert out == "Successfully rebased and updated refs/heads/feature.\n"
+        assert (r.current_branch()?) == .Some("feature")
+        assert !std.sys.Fs.exists("/repo_rb_replay/.git/rebase-merge")?
+        assert std.sys.Fs.read_text("/repo_rb_replay/upstream.txt")? == "up\n"
+        assert std.sys.Fs.read_text("/repo_rb_replay/dup.txt")? == "same-change\n"
+        assert std.sys.Fs.read_text("/repo_rb_replay/feat1.txt")? == "f1\n"
+        assert std.sys.Fs.read_text("/repo_rb_replay/feat2.txt")? == "f2\n"
+
+        // Verify linear chain: HEAD (feat2) -> feat1 -> main_tip (duplicate commit auto-dropped!)
+        let store = r.object_store()
+        defer store.close()
+        let new_tip = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+        let c_f2 = bgit.repo.peel_to_commit(mut store, new_tip)?
+        assert c_f2.subject() == "feature commit 2"
+        assert c_f2.author.name == "Grace Hopper"
+        assert c_f2.parents.len() == 1
+        let c_f1 = bgit.repo.peel_to_commit(mut store, c_f2.parents[0])?
+        assert c_f1.subject() == "feature commit 1"
+        assert c_f1.author.name == "Grace Hopper"
+        assert c_f1.parents.len() == 1 && c_f1.parents[0] == main_tip
+    }
+}
+
+test "rebase conflict resolve with continue, skip, and abort" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, _) = setup_rb_repo("/repo_rb_conflict")?
+
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .None,
+            create_branch: .Some("feature"),
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Grace Hopper")
+        std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "grace@ex.org")
+        std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000300 -0500")
+        let _ = rb_commit_file(r, "shared.txt", "one\nfeat-two\nthree\n", "feature edit shared")?
+        let orig_feat_tip = rb_commit_file(r, "extra.txt", "extra\n", "feature extra file")?
+
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some("main"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada Lovelace")
+        std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+        let main_tip = rb_commit_file(r, "shared.txt", "one\nmain-two\nthree\n", "main edit shared")?
+
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some("feature"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+
+        // 1. Trigger conflict, verify state files, then --abort restores feature cleanly
+        let hit_conflict1 = try {
+            let _ = run(r, RebaseOpts {
+                upstream: .Some("main"),
+                onto: .None,
+                abort: false,
+                continue_rb: false,
+                skip: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("shared.txt") && msg.contains("--continue") && msg.contains("--skip") && msg.contains("--abort")
+            _ => false
+        }
+        assert hit_conflict1
+        assert std.sys.Fs.exists("/repo_rb_conflict/.git/rebase-merge/stopped-sha")?
+        assert std.sys.Fs.exists("/repo_rb_conflict/.git/REBASE_HEAD")?
+        assert (r.current_branch()?) is .None
+
+        // --continue while unmerged fails
+        let blocked_cont = try {
+            let _ = run(r, RebaseOpts {
+                upstream: .None,
+                onto: .None,
+                abort: false,
+                continue_rb: true,
+                skip: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("bgit add")
+            _ => false
+        }
+        assert blocked_cont
+
+        let abort_out = run(r, RebaseOpts {
+            upstream: .None,
+            onto: .None,
+            abort: true,
+            continue_rb: false,
+            skip: false,
+        })?
+        assert abort_out == ""
+        assert (r.current_branch()?) == .Some("feature")
+        assert (r.resolve_ref("HEAD")?) == .Some(orig_feat_tip)
+        assert !std.sys.Fs.exists("/repo_rb_conflict/.git/rebase-merge")?
+        assert !std.sys.Fs.exists("/repo_rb_conflict/.git/REBASE_HEAD")?
+        assert std.sys.Fs.read_text("/repo_rb_conflict/shared.txt")? == "one\nfeat-two\nthree\n"
+        assert std.sys.Fs.read_text("/repo_rb_conflict/extra.txt")? == "extra\n"
+
+        // 2. Trigger conflict again, then --skip drops conflicting commit and replays extra.txt
+        let _ = bgit.branch_cmd.run(r, .Create {
+            name: "feature-copy",
+            start_point: .Some("feature"),
+            force: false,
+        })?
+
+        let hit_conflict2 = try {
+            let _ = run(r, RebaseOpts {
+                upstream: .Some("main"),
+                onto: .None,
+                abort: false,
+                continue_rb: false,
+                skip: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { .. } => true
+            _ => false
+        }
+        assert hit_conflict2
+
+        let skip_out = run(r, RebaseOpts {
+            upstream: .None,
+            onto: .None,
+            abort: false,
+            continue_rb: false,
+            skip: true,
+        })?
+        assert skip_out == "Successfully rebased and updated refs/heads/feature.\n"
+        assert (r.current_branch()?) == .Some("feature")
+        assert !std.sys.Fs.exists("/repo_rb_conflict/.git/rebase-merge")?
+        assert std.sys.Fs.read_text("/repo_rb_conflict/shared.txt")? == "one\nmain-two\nthree\n"
+        assert std.sys.Fs.read_text("/repo_rb_conflict/extra.txt")? == "extra\n"
+
+        let store = r.object_store()
+        defer store.close()
+        let skipped_tip = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+        let c_extra = bgit.repo.peel_to_commit(mut store, skipped_tip)?
+        assert c_extra.subject() == "feature extra file"
+        assert c_extra.parents.len() == 1 && c_extra.parents[0] == main_tip
+
+        // 3. Switch to feature-copy, trigger conflict, resolve, and --continue
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some("feature-copy"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        let hit_conflict3 = try {
+            let _ = run(r, RebaseOpts {
+                upstream: .Some("main"),
+                onto: .None,
+                abort: false,
+                continue_rb: false,
+                skip: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { .. } => true
+            _ => false
+        }
+        assert hit_conflict3
+
+        std.sys.write_text("/repo_rb_conflict/shared.txt", "one\nresolved-two\nthree\n")?
+        bgit.add_cmd.run(r, "/repo_rb_conflict", bgit.add_cmd.AddOpts {
+            all: false,
+            update: false,
+            force: false,
+            paths: ["shared.txt"],
+        })?
+
+        let cont_out = run(r, RebaseOpts {
+            upstream: .None,
+            onto: .None,
+            abort: false,
+            continue_rb: true,
+            skip: false,
+        })?
+        assert cont_out == "Successfully rebased and updated refs/heads/feature-copy.\n"
+        assert (r.current_branch()?) == .Some("feature-copy")
+        assert !std.sys.Fs.exists("/repo_rb_conflict/.git/rebase-merge")?
+        assert std.sys.Fs.read_text("/repo_rb_conflict/shared.txt")? == "one\nresolved-two\nthree\n"
+        assert std.sys.Fs.read_text("/repo_rb_conflict/extra.txt")? == "extra\n"
+
+        let cont_tip = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+        let c_last = bgit.repo.peel_to_commit(mut store, cont_tip)?
+        assert c_last.subject() == "feature extra file"
+        assert c_last.author.name == "Grace Hopper"
+        assert c_last.parents.len() == 1
+        let c_first = bgit.repo.peel_to_commit(mut store, c_last.parents[0])?
+        assert c_first.subject() == "feature edit shared"
+        assert c_first.author.name == "Grace Hopper"
+        assert c_first.author.timestamp == 1700000300
+        assert c_first.author.tz == "-0500"
+        assert c_first.parents.len() == 1 && c_first.parents[0] == main_tip
+    }
+}
+
+test "rebase --onto transplants commit range onto new base" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, _) = setup_rb_repo("/repo_rb_onto")?
+
+        // topicA branches off base with a1.txt
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .None,
+            create_branch: .Some("topicA"),
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        let _ = rb_commit_file(r, "a1.txt", "from topicA\n", "topicA commit")?
+
+        // topicB branches off topicA with b1.txt
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .None,
+            create_branch: .Some("topicB"),
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        let _ = rb_commit_file(r, "b1.txt", "from topicB\n", "topicB commit")?
+
+        // Advance main with m1.txt
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some("main"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        let main_tip = rb_commit_file(r, "m1.txt", "from main\n", "main commit")?
+
+        // Rebase topicB --onto main topicA -> only b1.txt replayed onto main (a1.txt dropped)
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some("topicB"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        let out = run(r, RebaseOpts {
+            upstream: .Some("topicA"),
+            onto: .Some("main"),
+            abort: false,
+            continue_rb: false,
+            skip: false,
+        })?
+        assert out == "Successfully rebased and updated refs/heads/topicB.\n"
+        assert (r.current_branch()?) == .Some("topicB")
+        assert std.sys.Fs.read_text("/repo_rb_onto/m1.txt")? == "from main\n"
+        assert std.sys.Fs.read_text("/repo_rb_onto/b1.txt")? == "from topicB\n"
+        assert !std.sys.Fs.exists("/repo_rb_onto/a1.txt")?
+
+        let store = r.object_store()
+        defer store.close()
+        let new_tip = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+        let c_b = bgit.repo.peel_to_commit(mut store, new_tip)?
+        assert c_b.subject() == "topicB commit"
+        assert c_b.parents.len() == 1 && c_b.parents[0] == main_tip
+    }
+}

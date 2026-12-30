@@ -1,0 +1,38 @@
+namespace bgit
+
+@derive(Eq, Show)
+pub enum Error {
+    NotARepo { path: str }
+    NotFound { what: str }
+    Ambiguous { prefix: str }
+    BadOid { text: str }
+    BadObject { msg: str }
+    BadPack { msg: str }
+    BadIndex { msg: str }
+    BadRev { spec: str }
+    Locked { path: str }
+    HookFailed { hook: str, code: u8 }
+    NothingToCommit { msg: str }
+    Config { msg: str }
+    Io { msg: str }
+    Usage { msg: str }
+}
+
+pub fn Error.display(e: Error) -> str {
+    match e {
+        .NotARepo { path } => "fatal: not a git repository (or any of the parent directories): $path"
+        .NotFound { what } => "fatal: not found: $what"
+        .Ambiguous { prefix } => "fatal: short object ID $prefix is ambiguous"
+        .BadOid { text } => "fatal: invalid object ID: $text"
+        .BadObject { msg } => "fatal: corrupt git object: $msg"
+        .BadPack { msg } => "fatal: corrupt packfile: $msg"
+        .BadIndex { msg } => "fatal: corrupt index: $msg"
+        .BadRev { spec } => "fatal: ambiguous argument '$spec': unknown revision or path"
+        .Locked { path } => "fatal: Unable to create '$path': File exists.\n\nAnother git process seems to be running in this repository."
+        .HookFailed { hook, code } => "error: hook '$hook' failed with exit status $code"
+        .NothingToCommit { msg } => "$msg"
+        .Config { msg } => "fatal: config error: $msg"
+        .Io { msg } => "fatal: I/O error: $msg"
+        .Usage { msg } => "error: $msg"
+    }
+}

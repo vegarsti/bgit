@@ -1,0 +1,433 @@
+namespace bgit.tag_cmd
+
+pub enum TagAction {
+    List
+    Create { name: str, target: Option<str>, annotated: bool, message: Option<str>, force: bool }
+    Delete { names: Vec<str> }
+}
+
+priv fn run_list(r: bgit.repo.Repo) -> str needs { std.sys.Fs } {
+    let tags = bgit.refs.list_refs_with_prefix(r, "refs/tags/")
+    let out = std.bytes.Bytes.new()
+    for t in tags {
+        out.push_str("$t\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_create(
+    r: bgit.repo.Repo,
+    name: str,
+    target: Option<str>,
+    annotated: bool,
+    message: Option<str>,
+    force: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    if !bgit.branch_cmd.validate_ref_name(name) {
+        fail bgit.Error.Usage { msg: "'$name' is not a valid tag name" }
+    }
+    let ref_name = "refs/tags/$name"
+    if !force {
+        if r.resolve_ref(ref_name)? is .Some(_) {
+            fail bgit.Error.Usage { msg: "tag '$name' already exists" }
+        }
+    }
+    let store = r.object_store()
+    defer store.close()
+    let target_spec = match target {
+        .Some(t) => t.clone()
+        .None => "HEAD"
+    }
+    let target_oid = r.resolve_rev(mut store, target_spec)?
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    if annotated || message.is_some() {
+        let .Some(raw_msg) = message else {
+            fail bgit.Error.Usage { msg: "annotated tag requires -m <message>" }
+        }
+        let msg = if raw_msg.is_empty() || raw_msg.ends_with("\n") {
+            raw_msg.clone()
+        } else {
+            "${raw_msg}\n"
+        }
+        let raw = store.read(target_oid)?
+        let tagger = bgit.config.resolve_identity(cfg, true)?
+        let tag_bytes = bgit.object.format_tag_bytes(target_oid, raw.kind, name, tagger, msg)
+        let tag_oid = store.write(.Tag, tag_bytes.view_of())?
+        bgit.refs.update_ref(r, ref_name, tag_oid, .None, tagger, "")?
+    } else {
+        let dummy = bgit.object.Identity { name: "", email: "", timestamp: 0, tz: "+0000" }
+        bgit.refs.update_ref(r, ref_name, target_oid, .None, dummy, "")?
+    }
+    ""
+}
+
+priv fn run_delete(
+    r: bgit.repo.Repo,
+    names: [str],
+) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let out = std.bytes.Bytes.new()
+    for name in names {
+        let ref_name = "refs/tags/$name"
+        let .Some(oid) = r.resolve_ref(ref_name)? else {
+            fail bgit.Error.NotFound { what: "tag '$name'" }
+        }
+        bgit.refs.delete_ref(r, ref_name)?
+        out.push_str("Deleted tag '$name' (was ${oid.short(7)})\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    action: TagAction,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    match action {
+        .List => run_list(r)
+        .Create { name, target, annotated, message, force } => {
+            run_create(r, name, target, annotated, message, force)?
+        }
+        .Delete { names } => run_delete(r, names.view_of())?
+    }
+}
+
+priv fn make_test_repo(root: str) -> bgit.repo.Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = std.path.join(root, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/tags"))?
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    bgit.repo.Repo {
+        root: root.clone(),
+        git_dir: git_dir.clone(),
+        common_dir: git_dir,
+    }
+}
+
+priv fn make_test_commit(
+    r: bgit.repo.Repo,
+    parents: [bgit.oid.Oid],
+    content: str,
+    msg: str,
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let blob_oid = bgit.object.write_loose_object(
+        r.objects_dir(),
+        .Blob,
+        std.bytes.of_str(content).view_of(),
+    )?
+    let entries: Vec<bgit.object.TreeEntry> = [
+        bgit.object.TreeEntry { mode: 0o100644u32, name: "file.txt", oid: blob_oid },
+    ]
+    let tree_bytes = bgit.object.format_tree_bytes(entries.view_of())
+    let tree_oid = bgit.object.write_loose_object(r.objects_dir(), .Tree, tree_bytes.view_of())?
+    let id = bgit.object.Identity {
+        name: "Ada",
+        email: "ada@ex.org",
+        timestamp: 1700000000,
+        tz: "+0000",
+    }
+    let commit_bytes = bgit.object.format_commit_bytes(tree_oid, parents, id, id, msg)
+    bgit.object.write_loose_object(r.objects_dir(), .Commit, commit_bytes.view_of())?
+}
+
+priv fn read_parsed_tag(
+    r: bgit.repo.Repo,
+    tag_oid: bgit.oid.Oid,
+) -> bgit.object.Tag needs { std.sys.Fs } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+    let raw = store.read(tag_oid)?
+    if raw.kind != .Tag {
+        fail bgit.Error.BadObject { msg: "expected tag, got ${raw.kind.name()}" }
+    }
+    bgit.object.parse_tag(tag_oid, raw.data.view_of())?
+}
+
+test "tag lightweight create, explicit target, list with packed-refs, and no reflog" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let r = make_test_repo("/repo")?
+        assert run(r, .List)? == ""
+
+        let no_parents: Vec<bgit.oid.Oid> = []
+        let c1 = make_test_commit(r, no_parents.view_of(), "v1\n", "first\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = make_test_commit(r, p1.view_of(), "v2\n", "second\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c2.to_hex()}\n")?
+
+        // Lightweight tag works even with no user.name / user.email configured
+        let out = run(r, .Create {
+            name: "v0.2",
+            target: .None,
+            annotated: false,
+            message: .None,
+            force: false,
+        })?
+        assert out == ""
+        assert r.resolve_ref("refs/tags/v0.2")? == .Some(c2)
+        assert !std.sys.Fs.exists("/repo/.git/logs/refs/tags/v0.2")?
+
+        // Lightweight nested tag on explicit target HEAD~1
+        let _ = run(r, .Create {
+            name: "release/v0.1",
+            target: .Some("HEAD~1"),
+            annotated: false,
+            message: .None,
+            force: false,
+        })?
+        assert r.resolve_ref("refs/tags/release/v0.1")? == .Some(c1)
+
+        // Lightweight tag can also target a blob
+        let blob_oid = bgit.object.write_loose_object(
+            r.objects_dir(),
+            .Blob,
+            std.bytes.of_str("artifact\n").view_of(),
+        )?
+        let _ = run(r, .Create {
+            name: "blob-tag",
+            target: .Some(blob_oid.to_hex()),
+            annotated: false,
+            message: .None,
+            force: false,
+        })?
+        assert r.resolve_ref("refs/tags/blob-tag")? == .Some(blob_oid)
+
+        // Packed tag included in sorted list
+        std.sys.write_text(
+            "/repo/.git/packed-refs",
+            "# pack-refs with: peeled\n${c1.to_hex()} refs/tags/alpha\n",
+        )?
+        assert run(r, .List)? == "alpha\nblob-tag\nrelease/v0.1\nv0.2\n"
+    }
+}
+
+test "tag annotated create, parse_tag roundtrip, peel_to_commit, and validation" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let r = make_test_repo("/repo")?
+
+        let no_parents: Vec<bgit.oid.Oid> = []
+        let c1 = make_test_commit(r, no_parents.view_of(), "v1\n", "first\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = make_test_commit(r, p1.view_of(), "v2\n", "second\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c2.to_hex()}\n")?
+
+        // Annotated tag without -m fails with Usage
+        let no_msg_err = try {
+            let _ = run(r, .Create {
+                name: "v1.0",
+                target: .None,
+                annotated: true,
+                message: .None,
+                force: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg == "annotated tag requires -m <message>"
+            _ => false
+        }
+        assert no_msg_err
+
+        // Annotated tag without configured identity fails with Config
+        let no_id_err = try {
+            let _ = run(r, .Create {
+                name: "v1.0",
+                target: .None,
+                annotated: true,
+                message: .Some("Release 1.0"),
+                force: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Config { .. } => true
+            _ => false
+        }
+        assert no_id_err
+
+        // Configure committer identity and create annotated tag
+        std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada Lovelace")
+        std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+        std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0100")
+
+        let _ = run(r, .Create {
+            name: "v1.0",
+            target: .None,
+            annotated: true,
+            message: .Some("Release 1.0"),
+            force: false,
+        })?
+        let tag_opt = r.resolve_ref("refs/tags/v1.0")?
+        assert tag_opt.is_some()
+        let tag_oid = tag_opt ?? bgit.oid.Oid.zero()
+        assert tag_oid != c2
+        assert !std.sys.Fs.exists("/repo/.git/logs/refs/tags/v1.0")?
+
+        let parsed = read_parsed_tag(r, tag_oid)?
+        let want_tagger = bgit.object.Identity {
+            name: "Ada Lovelace",
+            email: "ada@ex.org",
+            timestamp: 1700000000,
+            tz: "+0100",
+        }
+        assert parsed.oid == tag_oid
+        assert parsed.target == c2
+        assert parsed.target_kind == .Commit
+        assert parsed.name == "v1.0"
+        assert parsed.tagger == .Some(want_tagger)
+        assert parsed.message == "Release 1.0\n"
+
+        // peel_to_commit peels annotated tag back to c2
+        let store = r.object_store()
+        defer store.close()
+        let peeled = bgit.repo.peel_to_commit(mut store, tag_oid)?
+        assert peeled.oid == c2
+
+        // Implicit annotated tag (annotated=false, message=.Some) preserves single trailing newline
+        let _ = run(r, .Create {
+            name: "v1.1",
+            target: .Some("HEAD~1"),
+            annotated: false,
+            message: .Some("Implicit annotated\n"),
+            force: false,
+        })?
+        let tag_opt2 = r.resolve_ref("refs/tags/v1.1")?
+        assert tag_opt2.is_some()
+        let tag_oid2 = tag_opt2 ?? bgit.oid.Oid.zero()
+        assert tag_oid2 != c1
+        let parsed2 = read_parsed_tag(r, tag_oid2)?
+        assert parsed2.target == c1
+        assert parsed2.target_kind == .Commit
+        assert parsed2.name == "v1.1"
+        assert parsed2.message == "Implicit annotated\n"
+
+        // Empty message stays empty (no extra newline appended)
+        let _ = run(r, .Create {
+            name: "v1.2-empty",
+            target: .None,
+            annotated: true,
+            message: .Some(""),
+            force: false,
+        })?
+        let tag_opt3 = r.resolve_ref("refs/tags/v1.2-empty")?
+        assert tag_opt3.is_some()
+        let tag_oid3 = tag_opt3 ?? bgit.oid.Oid.zero()
+        let parsed3 = read_parsed_tag(r, tag_oid3)?
+        assert parsed3.message == ""
+
+        // Annotated tag targeting a blob records type=blob
+        let blob_oid = bgit.object.write_loose_object(
+            r.objects_dir(),
+            .Blob,
+            std.bytes.of_str("data\n").view_of(),
+        )?
+        let _ = run(r, .Create {
+            name: "blob-annotated",
+            target: .Some(blob_oid.to_hex()),
+            annotated: true,
+            message: .Some("tag a blob"),
+            force: false,
+        })?
+        let blob_tag_opt = r.resolve_ref("refs/tags/blob-annotated")?
+        assert blob_tag_opt.is_some()
+        let blob_tag_oid = blob_tag_opt ?? bgit.oid.Oid.zero()
+        let parsed_blob_tag = read_parsed_tag(r, blob_tag_oid)?
+        assert parsed_blob_tag.target == blob_oid
+        assert parsed_blob_tag.target_kind == .Blob
+    }
+}
+
+test "tag duplicate rejection, force overwrite, invalid names, and delete" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let r = make_test_repo("/repo")?
+        std.sys.write_text("/repo/.git/config", "[user]\n\tname = Ada\n\temail = ada@ex.org\n")?
+
+        let no_parents: Vec<bgit.oid.Oid> = []
+        let c1 = make_test_commit(r, no_parents.view_of(), "v1\n", "first\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = make_test_commit(r, p1.view_of(), "v2\n", "second\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c2.to_hex()}\n")?
+
+        // Invalid tag names rejected
+        let bad_names: Vec<str> = ["", "HEAD", "bad..tag", "v1.lock", "a/b.lock"]
+        for bad in bad_names {
+            let err = try {
+                let _ = run(r, .Create {
+                    name: bad.clone(),
+                    target: .None,
+                    annotated: false,
+                    message: .None,
+                    force: false,
+                })?
+                false
+            } catch {
+                bgit.Error.Usage { .. } => true
+                _ => false
+            }
+            assert err
+        }
+
+        // Create initial lightweight tag at HEAD~1 (c1)
+        let _ = run(r, .Create {
+            name: "v1.0",
+            target: .Some("HEAD~1"),
+            annotated: false,
+            message: .None,
+            force: false,
+        })?
+        assert r.resolve_ref("refs/tags/v1.0")? == .Some(c1)
+
+        // Duplicate tag without force fails and preserves original target
+        let dup_err = try {
+            let _ = run(r, .Create {
+                name: "v1.0",
+                target: .Some("HEAD"),
+                annotated: false,
+                message: .None,
+                force: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg == "tag 'v1.0' already exists"
+            _ => false
+        }
+        assert dup_err
+        assert r.resolve_ref("refs/tags/v1.0")? == .Some(c1)
+
+        // Force overwrite moves tag to HEAD (c2) as an annotated tag
+        let _ = run(r, .Create {
+            name: "v1.0",
+            target: .Some("HEAD"),
+            annotated: true,
+            message: .Some("forced annotated release"),
+            force: true,
+        })?
+        let new_tag_opt = r.resolve_ref("refs/tags/v1.0")?
+        assert new_tag_opt.is_some()
+        let new_tag_oid = new_tag_opt ?? bgit.oid.Oid.zero()
+        assert new_tag_oid != c1 && new_tag_oid != c2
+        let parsed = read_parsed_tag(r, new_tag_oid)?
+        assert parsed.target == c2
+        assert parsed.message == "forced annotated release\n"
+
+        // Add a packed tag (with peeled ^line) and delete both loose and packed tags in one call
+        std.sys.write_text(
+            "/repo/.git/packed-refs",
+            "# pack-refs with: peeled\n${c1.to_hex()} refs/tags/packed-v0\n^${c1.to_hex()}\n${c2.to_hex()} refs/tags/keep-v2\n",
+        )?
+        assert run(r, .List)? == "keep-v2\npacked-v0\nv1.0\n"
+
+        let del_out = run(r, .Delete { names: ["v1.0", "packed-v0"] })?
+        assert del_out == "Deleted tag 'v1.0' (was ${new_tag_oid.short(7)})\nDeleted tag 'packed-v0' (was ${c1.short(7)})\n"
+        assert r.resolve_ref("refs/tags/v1.0")?.is_none()
+        assert r.resolve_ref("refs/tags/packed-v0")?.is_none()
+        assert r.resolve_ref("refs/tags/keep-v2")? == .Some(c2)
+        assert run(r, .List)? == "keep-v2\n"
+
+        // Deleting nonexistent tag fails with NotFound
+        let missing_err = try {
+            let _ = run(r, .Delete { names: ["missing"] })?
+            false
+        } catch {
+            bgit.Error.NotFound { what } => what == "tag 'missing'"
+            _ => false
+        }
+        assert missing_err
+    }
+}

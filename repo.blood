@@ -1,0 +1,287 @@
+namespace bgit.repo
+
+pub struct Repo {
+    pub root: str
+    pub git_dir: str
+    pub common_dir: str
+}
+
+@derive(Eq, Show)
+pub enum Head {
+    Sym { ref_name: str }
+    Detached { oid: bgit.oid.Oid }
+}
+
+pub fn Repo.discover(start: str) -> Repo needs { std.sys.Fs } fails { bgit.Error } {
+    let abs = try { std.sys.Fs.resolve(start)? } catch { _ => start.clone() }
+    loop (dir: str = abs) {
+        let dotgit = std.path.join(dir, ".git")
+        let exists = try { std.sys.Fs.exists(dotgit)? } catch { _ => false }
+        if exists {
+            let st = try { std.sys.Fs.stat(dotgit)? } catch { e => fail bgit.Error.Io { msg: "stat $dotgit: $e" } }
+            if st.kind == .Dir {
+                return Repo { root: dir.clone(), git_dir: dotgit.clone(), common_dir: dotgit }
+            }
+            if st.kind == .File {
+                // Worktree or submodule: `.git` file contains `gitdir: <path>`
+                let text = try { std.sys.Fs.read_text(dotgit)? } catch { _ => fail bgit.Error.Io { msg: "read $dotgit" } }
+                let trimmed = text.trim()
+                if !trimmed.starts_with("gitdir:") {
+                    fail bgit.Error.NotARepo { path: start.clone() }
+                }
+                let raw_target = trimmed[7..trimmed.len()].trim()
+                let git_dir = if raw_target.starts_with("/") {
+                    raw_target
+                } else {
+                    std.path.normalize(std.path.join(dir, raw_target))
+                }
+                let common_file = std.path.join(git_dir, "commondir")
+                let common_dir = if (try { std.sys.Fs.exists(common_file)? } catch { _ => false }) {
+                    let ct = try { std.sys.Fs.read_text(common_file)? } catch { _ => "" }
+                    let rel = ct.trim()
+                    if rel.is_empty() {
+                        git_dir.clone()
+                    } else if rel.starts_with("/") {
+                        rel
+                    } else {
+                        std.path.normalize(std.path.join(git_dir, rel))
+                    }
+                } else {
+                    git_dir.clone()
+                }
+                return Repo { root: dir.clone(), git_dir, common_dir }
+            }
+        }
+        // Check if `dir` itself is a bare repo (contains HEAD + objects/)
+        let head_p = std.path.join(dir, "HEAD")
+        let objs_p = std.path.join(dir, "objects")
+        let is_bare = (try { std.sys.Fs.exists(head_p)? } catch { _ => false })
+            && (try { std.sys.Fs.exists(objs_p)? } catch { _ => false })
+        if is_bare {
+            return Repo { root: dir.clone(), git_dir: dir.clone(), common_dir: dir }
+        }
+        let parent = try { std.path.parent(dir)? } catch { _ => fail bgit.Error.NotARepo { path: start.clone() } }
+        if parent == dir || parent.is_empty() {
+            fail bgit.Error.NotARepo { path: start.clone() }
+        }
+        continue(parent)
+    }
+}
+
+pub fn Repo.objects_dir(r: Repo) -> str {
+    std.path.join(r.common_dir, "objects")
+}
+
+pub fn Repo.object_store(r: Repo) -> bgit.object.ObjectStore {
+    bgit.object.ObjectStore.new(r.objects_dir())
+}
+
+pub fn Repo.read_head(r: Repo) -> Head needs { std.sys.Fs } fails { bgit.Error } {
+    let head_path = std.path.join(r.git_dir, "HEAD")
+    let text = try { std.sys.Fs.read_text(head_path)? } catch { _ => fail bgit.Error.Io { msg: "read HEAD" } }
+    let trimmed = text.trim()
+    if trimmed.starts_with("ref:") {
+        return .Sym { ref_name: trimmed[4..trimmed.len()].trim() }
+    }
+    let oid = bgit.oid.Oid.from_hex(trimmed)?
+    .Detached { oid }
+}
+
+pub fn Repo.current_branch(r: Repo) -> Option<str> needs { std.sys.Fs } fails { bgit.Error } {
+    match r.read_head()? {
+        .Sym { ref_name } => {
+            if ref_name.starts_with("refs/heads/") {
+                .Some(ref_name[11..ref_name.len()].clone())
+            } else {
+                .Some(ref_name)
+            }
+        }
+        .Detached { .. } => .None
+    }
+}
+
+priv fn read_loose_ref(base_dir: str, ref_name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(base_dir, ref_name)
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    .Some(text.trim())
+}
+
+priv fn read_packed_refs(common_dir: str) -> Map<str, bgit.oid.Oid> needs { std.sys.Fs } {
+    let out = Map.new<str, bgit.oid.Oid>()
+    let path = std.path.join(common_dir, "packed-refs")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return move out }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return move out }
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") || t.starts_with("^") { continue }
+        let sp = try { t.find(" ")? } catch { _ => continue }
+        let hex = t[0..sp].clone()
+        let name = t[(sp + 1)..t.len()].trim()
+        let oid = try { bgit.oid.Oid.from_hex(hex)? } catch { _ => continue }
+        out.insert(move name, oid)
+    }
+    move out
+}
+
+/// Resolve an exact ref name (e.g. "HEAD", "refs/heads/main"), following symbolic refs up to 8 hops.
+pub fn Repo.resolve_ref(r: Repo, name: str) -> Option<bgit.oid.Oid> needs { std.sys.Fs } fails { bgit.Error } {
+    loop (cur: str = name.clone(), depth: u64 = 0) {
+        if depth >= 8 { return .None }
+        let loose: Option<str> = match read_loose_ref(r.git_dir, cur) {
+            .Some(v) => .Some(v)
+            .None => if r.common_dir != r.git_dir { read_loose_ref(r.common_dir, cur) } else { .None }
+        }
+        if loose is .Some(val) {
+            if val.starts_with("ref:") {
+                continue(val[4..val.len()].trim(), depth + 1)
+            }
+            let oid = bgit.oid.Oid.from_hex(val)?
+            return .Some(oid)
+        }
+        let packed = read_packed_refs(r.common_dir)
+        return packed.lookup(cur)
+    }
+}
+
+/// Peel annotated tags until we reach a non-tag object (typically a commit).
+pub fn peel_to_commit(mut store: bgit.object.ObjectStore, oid: bgit.oid.Oid) -> bgit.object.Commit needs { std.sys.Fs } fails { bgit.Error } {
+    loop (cur: bgit.oid.Oid = oid, depth: u64 = 0) {
+        if depth > 16 { fail bgit.Error.BadObject { msg: "tag peel depth exceeded" } }
+        let raw = store.read(cur)?
+        match raw.kind {
+            .Commit => return bgit.object.parse_commit(cur, raw.data.view_of())?
+            .Tag => {
+                let tag = bgit.object.parse_tag(cur, raw.data.view_of())?
+                continue(tag.target, depth + 1)
+            }
+            _ => fail bgit.Error.BadObject { msg: "expected commit, got ${raw.kind.name()} for ${cur.to_hex()}" }
+        }
+    }
+}
+
+priv fn resolve_base_rev(r: Repo, mut store: bgit.object.ObjectStore, base: str) -> Option<bgit.oid.Oid> needs { std.sys.Fs } fails { bgit.Error } {
+    if base == "HEAD" || base == "@" {
+        return r.resolve_ref("HEAD")?
+    }
+    // Try ref candidates in standard git order
+    let candidates: Vec<str> = [
+        base.clone(),
+        "refs/$base",
+        "refs/tags/$base",
+        "refs/heads/$base",
+        "refs/remotes/$base",
+        "refs/remotes/$base/HEAD",
+    ]
+    for cand in candidates {
+        if r.resolve_ref(cand)? is .Some(oid) {
+            return .Some(oid)
+        }
+    }
+    // Try hex OID / short prefix
+    if base.len() >= 4 && base.len() <= 40 && bgit.oid.is_hex_str(base) {
+        return store.resolve_prefix(base)?
+    }
+    .None
+}
+
+/// Resolve a revision spec supporting refs, OIDs, short prefixes, `~N`, `^`, `^N`.
+pub fn Repo.resolve_rev(r: Repo, mut store: bgit.object.ObjectStore, spec: str) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    if spec.is_empty() { fail bgit.Error.BadRev { spec: spec.clone() } }
+    // Split base from trailing ~ / ^ modifiers
+    let split_pos = spec.len()
+    for i in 0..spec.len() {
+        let c = spec.byte(i)
+        if c == 126u8 || c == 94u8 { // '~' or '^'
+            split_pos = i
+            break
+        }
+    }
+    let base = if split_pos == 0 { "HEAD" } else { spec[0..split_pos].clone() }
+    let .Some(start_oid) = resolve_base_rev(r, mut store, base)? else {
+        fail bgit.Error.BadRev { spec: spec.clone() }
+    }
+    if split_pos == spec.len() {
+        return start_oid
+    }
+    // Apply ~N and ^N modifiers left-to-right
+    let cur_oid = start_oid
+    loop (pos: u64 = split_pos) {
+        if pos >= spec.len() { break }
+        let op = spec.byte(pos)
+        let num_start = pos + 1
+        let num_end = num_start
+        loop (k: u64 = num_start) {
+            if k < spec.len() && spec.byte(k) >= 48u8 && spec.byte(k) <= 57u8 {
+                num_end = k + 1
+                continue(k + 1)
+            }
+            break
+        }
+        let n: u64 = if num_end > num_start {
+            std.num.parse_u64(spec[num_start..num_end].clone()) ?? 1
+        } else {
+            1
+        }
+        if op == 126u8 { // '~'
+            for _ in 0..n {
+                let c = peel_to_commit(mut store, cur_oid)?
+                if c.parents.len() == 0 {
+                    fail bgit.Error.BadRev { spec: spec.clone() }
+                }
+                cur_oid = c.parents[0]
+            }
+        } else if op == 94u8 { // '^'
+            if n == 0 {
+                let c = peel_to_commit(mut store, cur_oid)?
+                cur_oid = c.oid
+            } else {
+                let c = peel_to_commit(mut store, cur_oid)?
+                if n > c.parents.len() {
+                    fail bgit.Error.BadRev { spec: spec.clone() }
+                }
+                cur_oid = c.parents[n - 1]
+            }
+        } else {
+            fail bgit.Error.BadRev { spec: spec.clone() }
+        }
+        continue(num_end)
+    }
+    cur_oid
+}
+
+/// List all local branch names under `refs/heads/` (sorted).
+pub fn Repo.list_branches(r: Repo) -> Vec<str> needs { std.sys.Fs } {
+    let set = Set.new<str>()
+    let packed = read_packed_refs(r.common_dir)
+    for k in packed.keys_view() {
+        if k.starts_with("refs/heads/") {
+            let _ = set.insert(k[11..k.len()].clone())
+        }
+    }
+    let heads_dir = std.path.join(r.common_dir, "refs/heads")
+    walk_ref_dir(heads_dir, "", mut set)
+    let out: Vec<str> = []
+    for name in set.items_view() {
+        out.push(name.clone())
+    }
+    out.sort()
+    move out
+}
+
+priv fn walk_ref_dir(dir: str, prefix: str, mut out: Set<str>) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if !exists { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        let rel = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if e.kind == .Dir {
+            walk_ref_dir(full, rel, mut out)
+        } else {
+            let _ = out.insert(move rel)
+        }
+    }
+}

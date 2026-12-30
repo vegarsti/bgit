@@ -1,0 +1,1407 @@
+namespace bgit.fetch_push_cmd
+
+pub struct FetchOpts {
+    pub remote: str
+    pub refspecs: Vec<str>
+    pub prune: bool
+    pub tags: bool
+}
+
+pub struct PullOpts {
+    pub remote: Option<str>
+    pub branch: Option<str>
+    pub rebase: bool
+    pub ff_only: bool
+}
+
+pub struct PushOpts {
+    pub remote: Option<str>
+    pub refspecs: Vec<str>
+    pub force: bool
+    pub set_upstream: bool
+    pub delete: bool
+    pub tags: bool
+}
+
+pub struct CloneOpts {
+    pub url: str
+    pub target_dir: Option<str>
+    pub bare: bool
+    pub branch: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct Refspec {
+    pub force: bool
+    pub src: str
+    pub dst: str
+    pub has_colon: bool
+}
+
+pub fn parse_refspec(raw: str) -> Refspec {
+    let force = raw.starts_with("+")
+    let body = if force { raw[1..raw.len()].clone() } else { raw.clone() }
+    let colon_opt: Option<u64> = try { .Some(std.text.find(body, ":")?) } catch { _ => .None }
+    match colon_opt {
+        .Some(c) => Refspec {
+            force,
+            src: body[0..c].clone(),
+            dst: body[(c + 1u64)..body.len()].clone(),
+            has_colon: true,
+        }
+        .None => Refspec {
+            force,
+            src: body,
+            dst: "",
+            has_colon: false,
+        }
+    }
+}
+
+pub fn match_fetch_refspec(spec: Refspec, remote_ref: str) -> Option<str> {
+    if spec.src.is_empty() {
+        return .None
+    }
+    let star_opt: Option<u64> = try { .Some(std.text.find(spec.src, "*")?) } catch { _ => .None }
+    if star_opt is .Some(star) {
+        let src_pre = spec.src[0..star].clone()
+        let src_suf = spec.src[(star + 1u64)..spec.src.len()].clone()
+        if remote_ref.len() < src_pre.len() + src_suf.len() {
+            return .None
+        }
+        if !remote_ref.starts_with(src_pre) || !remote_ref.ends_with(src_suf) {
+            return .None
+        }
+        let captured = remote_ref[src_pre.len()..(remote_ref.len() - src_suf.len())].clone()
+        if spec.dst.is_empty() {
+            return .Some("")
+        }
+        let dst_star_opt: Option<u64> = try { .Some(std.text.find(spec.dst, "*")?) } catch { _ => .None }
+        return match dst_star_opt {
+            .Some(ds) => {
+                let dst_pre = spec.dst[0..ds].clone()
+                let dst_suf = spec.dst[(ds + 1u64)..spec.dst.len()].clone()
+                .Some("${dst_pre}${captured}${dst_suf}")
+            }
+            .None => .Some(spec.dst.clone())
+        }
+    }
+
+    let matched = if remote_ref == spec.src {
+        true
+    } else if !spec.src.starts_with("refs/") && spec.src != "HEAD" {
+        remote_ref == "refs/heads/${spec.src}" || remote_ref == "refs/tags/${spec.src}"
+    } else {
+        false
+    }
+    if !matched {
+        return .None
+    }
+    if spec.dst.is_empty() {
+        return .Some("")
+    }
+    if spec.dst.starts_with("refs/") {
+        return .Some(spec.dst.clone())
+    }
+    if remote_ref.starts_with("refs/tags/") {
+        return .Some("refs/tags/${spec.dst}")
+    }
+    .Some("refs/heads/${spec.dst}")
+}
+
+pub fn derive_clone_dir_name(url: str, bare: bool) -> str {
+    let cur = url.trim()
+    while cur.len() > 1u64 && cur.ends_with("/") {
+        cur = cur[0..(cur.len() - 1u64)].clone()
+    }
+    let last_slash: Option<u64> = try { .Some(std.text.rfind(cur, "/")?) } catch { _ => .None }
+    let last_colon: Option<u64> = try { .Some(std.text.rfind(cur, ":")?) } catch { _ => .None }
+    let sep_opt: Option<u64> = match (last_slash, last_colon) {
+        (.Some(s), .Some(c)) => .Some(if s > c { s } else { c })
+        (.Some(s), .None) => .Some(s)
+        (.None, .Some(c)) => .Some(c)
+        (.None, .None) => .None
+    }
+    let raw_name = match sep_opt {
+        .Some(pos) => if pos + 1u64 < cur.len() { cur[(pos + 1u64)..cur.len()].clone() } else { "" }
+        .None => cur.clone()
+    }
+    let stripped = if raw_name.ends_with(".git") && raw_name.len() > 4u64 {
+        raw_name[0..(raw_name.len() - 4u64)].clone()
+    } else {
+        raw_name
+    }
+    let base = if stripped.is_empty() || stripped == "." || stripped == ".." {
+        "repo"
+    } else {
+        stripped
+    }
+    if bare { "${base}.git" } else { base }
+}
+
+priv fn shorten_ref(name: str) -> str {
+    if name.starts_with("refs/heads/") {
+        return name[11..name.len()].clone()
+    }
+    if name.starts_with("refs/remotes/") {
+        return name[13..name.len()].clone()
+    }
+    if name.starts_with("refs/tags/") {
+        return name[10..name.len()].clone()
+    }
+    name.clone()
+}
+
+priv fn looks_like_url_or_path(s: str) -> bool needs { std.sys.Fs } {
+    if s.contains("://") || s.contains(":") || s.contains("/") || s.starts_with(".") {
+        return true
+    }
+    try { std.sys.Fs.exists(s)? } catch { _ => false }
+}
+
+priv fn resolve_committer_best_effort(
+    r: bgit.repo.Repo,
+) -> bgit.object.Identity needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    try {
+        bgit.config.resolve_identity(cfg, true)?
+    } catch {
+        _ => {
+            let now = std.sys.Clock.wall()
+            let ts: i64 = now.ns / 1_000_000_000i64
+            let off: i64 = try { std.sys.Clock.zone_offset(now)? } catch { _ => 0i64 }
+            let name = (cfg.get("user.name") ?? "").trim()
+            let email = (cfg.get("user.email") ?? "").trim()
+            bgit.object.Identity {
+                name: if name.is_empty() { "bgit" } else { name },
+                email: if email.is_empty() { "bgit@localhost" } else { email },
+                timestamp: ts,
+                tz: bgit.config.format_tz_offset(off),
+            }
+        }
+    }
+}
+
+priv fn has_object_local(
+    objects_dir: str,
+    store: bgit.object.ObjectStore,
+    oid: bgit.oid.Oid,
+) -> bool needs { std.sys.Fs } {
+    for i in 0..store.packs.len() {
+        let found = try { store.packs[i].find_offset(oid)? } catch { _ => .None }
+        if found.is_some() {
+            return true
+        }
+    }
+    let hex = oid.to_hex()
+    let path = std.path.join(std.path.join(objects_dir, hex[0..2].clone()), hex[2..40].clone())
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+priv fn collect_local_haves(r: bgit.repo.Repo) -> Vec<bgit.oid.Oid> needs { std.sys.Fs } {
+    let seen = Set.new<bgit.oid.Oid>()
+    let out: Vec<bgit.oid.Oid> = []
+
+    if (try { r.resolve_ref("HEAD")? } catch { _ => .None }) is .Some(h) {
+        if !h.is_zero() && seen.insert(h) {
+            out.push(h)
+        }
+    }
+    for br in r.list_branches() {
+        if (try { r.resolve_ref("refs/heads/$br")? } catch { _ => .None }) is .Some(o) {
+            if !o.is_zero() && seen.insert(o) {
+                out.push(o)
+            }
+        }
+    }
+    for rem in bgit.refs.list_refs_with_prefix(r, "refs/remotes/") {
+        if (try { r.resolve_ref("refs/remotes/$rem")? } catch { _ => .None }) is .Some(o) {
+            if !o.is_zero() && seen.insert(o) {
+                out.push(o)
+            }
+        }
+    }
+    for tag in bgit.refs.list_refs_with_prefix(r, "refs/tags/") {
+        if (try { r.resolve_ref("refs/tags/$tag")? } catch { _ => .None }) is .Some(o) {
+            if !o.is_zero() && seen.insert(o) {
+                out.push(o)
+            }
+        }
+    }
+    move out
+}
+
+priv fn find_first_spec_match(
+    specs: [Refspec],
+    remote_ref: str,
+) -> Option<(str, bool)> {
+    for i in 0..specs.len {
+        if match_fetch_refspec(specs[i], remote_ref) is .Some(dst) {
+            return .Some((dst, specs[i].force))
+        }
+    }
+    .None
+}
+
+priv fn compute_fetch_wants(
+    objects_dir: str,
+    store: bgit.object.ObjectStore,
+    adv: bgit.transport.RefAdvertisement,
+    specs: [Refspec],
+    tags: bool,
+) -> Vec<bgit.oid.Oid> needs { std.sys.Fs } {
+    let want_set = Set.new<bgit.oid.Oid>()
+    let wants: Vec<bgit.oid.Oid> = []
+    let matched_targets = Set.new<bgit.oid.Oid>()
+
+    for rref in adv.refs {
+        if rref.oid.is_zero() { continue }
+        if find_first_spec_match(specs, rref.name).is_some() {
+            let _ = matched_targets.insert(rref.oid)
+            if rref.peeled is .Some(p) {
+                let _ = matched_targets.insert(p)
+            }
+            if !has_object_local(objects_dir, store, rref.oid) && want_set.insert(rref.oid) {
+                wants.push(rref.oid)
+            }
+        }
+    }
+
+    // Auto-follow tags whose target is among the fetched refs (or already present locally)
+    if !tags {
+        for rref in adv.refs {
+            if !rref.name.starts_with("refs/tags/") || rref.oid.is_zero() { continue }
+            let target = rref.peeled ?? rref.oid
+            let want_tag = matched_targets.contains(target)
+                || has_object_local(objects_dir, store, target)
+            if want_tag && !has_object_local(objects_dir, store, rref.oid) && want_set.insert(rref.oid) {
+                wants.push(rref.oid)
+            }
+        }
+    }
+
+    move wants
+}
+
+priv fn fetch_and_install_pack(
+    r: bgit.repo.Repo,
+    url: str,
+    local_haves: [bgit.oid.Oid],
+    specs: [Refspec],
+    tags: bool,
+) -> bgit.transport.RefAdvertisement needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+    store.ensure_packs()?
+
+    let (adv, pack_bytes, _progress) = bgit.transport.fetch_with_filter(url, local_haves) { adv_ref =>
+        compute_fetch_wants(r.objects_dir(), store, adv_ref, specs, tags)
+    }?
+
+    if pack_bytes.len() > 0u64 {
+        let _ = bgit.pack_write.index_and_install_pack(
+            r.objects_dir(),
+            mut store,
+            pack_bytes.view_of(),
+        )?
+    }
+    move adv
+}
+
+priv fn run_fetch_with_adv(
+    r: bgit.repo.Repo,
+    opts: FetchOpts,
+) -> (str, bgit.transport.RefAdvertisement) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Error } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    let remote_name = if opts.remote.is_empty() { "origin" } else { opts.remote.clone() }
+    let (url, is_named_remote) = match cfg.get("remote.$remote_name.url") {
+        .Some(u) => (u, true)
+        .None => {
+            if looks_like_url_or_path(remote_name) {
+                (remote_name.clone(), false)
+            } else {
+                fail bgit.Error.NotFound { what: "remote '$remote_name'" }
+            }
+        }
+    }
+
+    let configured_specs: Vec<Refspec> = []
+    if is_named_remote {
+        match cfg.get("remote.$remote_name.fetch") {
+            .Some(fs) if !fs.trim().is_empty() => configured_specs.push(parse_refspec(fs.trim()))
+            _ => configured_specs.push(parse_refspec("+refs/heads/*:refs/remotes/$remote_name/*"))
+        }
+    }
+
+    let specs: Vec<Refspec> = []
+    if opts.refspecs.len() > 0u64 {
+        for raw in opts.refspecs {
+            specs.push(parse_refspec(raw))
+        }
+    } else if is_named_remote {
+        for cs in configured_specs {
+            specs.push(cs.clone())
+        }
+    } else {
+        specs.push(parse_refspec("HEAD:"))
+    }
+
+    if opts.tags {
+        specs.push(parse_refspec("refs/tags/*:refs/tags/*"))
+    }
+
+    let local_haves = collect_local_haves(r)
+    let adv = fetch_and_install_pack(
+        r,
+        url,
+        local_haves.view_of(),
+        specs.view_of(),
+        opts.tags,
+    )?
+
+    // Open fresh object store so newly installed packfile is visible to is_ancestor checks
+    let store = r.object_store()
+    defer store.close()
+    store.ensure_packs()?
+
+    let committer = resolve_committer_best_effort(r)
+    let summary = std.bytes.Bytes.new()
+    let seen_dst = Set.new<str>()
+    let matched_targets = Set.new<bgit.oid.Oid>()
+    let primary_head_oid: Option<bgit.oid.Oid> = .None
+    let first_non_tag_oid: Option<bgit.oid.Oid> = .None
+    let first_any_oid: Option<bgit.oid.Oid> = .None
+
+    for rref in adv.refs {
+        if rref.oid.is_zero() { continue }
+        let m = find_first_spec_match(specs.view_of(), rref.name)
+        if m is .Some((dst, force)) {
+            let _ = matched_targets.insert(rref.oid)
+            if rref.peeled is .Some(p) {
+                let _ = matched_targets.insert(p)
+            }
+            if first_any_oid.is_none() {
+                first_any_oid = .Some(rref.oid)
+            }
+            if !rref.name.starts_with("refs/tags/") && first_non_tag_oid.is_none() {
+                first_non_tag_oid = .Some(rref.oid)
+            }
+            if adv.head_symref is .Some(hs) && rref.name == hs {
+                primary_head_oid = .Some(rref.oid)
+            }
+
+            // Matching Git 1.8.4+: bare refspec (`git fetch origin main`) also updates
+            // the remote-tracking ref via configured `remote.<name>.fetch`!
+            let eff_dst = dst.clone()
+            let eff_force = force
+            if eff_dst.is_empty() && is_named_remote && configured_specs.len() > 0u64 {
+                if find_first_spec_match(configured_specs.view_of(), rref.name) is .Some((cdst, cforce)) {
+                    eff_dst = cdst
+                    eff_force = cforce
+                }
+            }
+
+            if !eff_dst.is_empty() {
+                let dst = eff_dst
+                let force = eff_force
+                let _ = seen_dst.insert(dst.clone())
+                let old_opt = r.resolve_ref(dst)?
+                let src_short = shorten_ref(rref.name)
+                let dst_short = shorten_ref(dst)
+                match old_opt {
+                    .None => {
+                        bgit.refs.update_ref(
+                            r,
+                            dst,
+                            rref.oid,
+                            .None,
+                            committer,
+                            "fetch $remote_name: storing head",
+                        )?
+                        let kind_label = if rref.name.starts_with("refs/tags/") {
+                            "[new tag]"
+                        } else {
+                            "[new branch]"
+                        }
+                        summary.push_str(" * $kind_label  $src_short -> $dst_short\n")
+                    }
+                    .Some(old_oid) => {
+                        if old_oid != rref.oid {
+                            let is_ff = try {
+                                bgit.merge_engine.is_ancestor(mut store, old_oid, rref.oid)?
+                            } catch {
+                                _ => false
+                            }
+                            if is_ff {
+                                bgit.refs.update_ref(
+                                    r,
+                                    dst,
+                                    rref.oid,
+                                    .Some(old_oid),
+                                    committer,
+                                    "fetch $remote_name: fast-forward",
+                                )?
+                                summary.push_str("   ${old_oid.short(7)}..${rref.oid.short(7)}  $src_short -> $dst_short\n")
+                            } else if force {
+                                bgit.refs.update_ref(
+                                    r,
+                                    dst,
+                                    rref.oid,
+                                    .Some(old_oid),
+                                    committer,
+                                    "fetch $remote_name: forced-update",
+                                )?
+                                summary.push_str(" + ${old_oid.short(7)}...${rref.oid.short(7)} $src_short -> $dst_short  (forced update)\n")
+                            } else {
+                                fail bgit.Error.Usage {
+                                    msg: " ! [rejected]  $src_short -> $dst_short  (non-fast-forward)",
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Store auto-followed tags if not explicitly disabled and not already existing locally
+    if !opts.tags && opts.refspecs.len() == 0u64 && is_named_remote {
+        for rref in adv.refs {
+            if !rref.name.starts_with("refs/tags/") || rref.oid.is_zero() { continue }
+            if seen_dst.contains(rref.name) { continue }
+            let target = rref.peeled ?? rref.oid
+            if matched_targets.contains(target) && has_object_local(r.objects_dir(), store, rref.oid) {
+                if r.resolve_ref(rref.name)?.is_none() {
+                    bgit.refs.update_ref(
+                        r,
+                        rref.name,
+                        rref.oid,
+                        .None,
+                        committer,
+                        "fetch $remote_name: storing tag",
+                    )?
+                    let tshort = shorten_ref(rref.name)
+                    summary.push_str(" * [new tag]  $tshort -> $tshort\n")
+                }
+            }
+        }
+    }
+
+    // Record FETCH_HEAD for the primary fetched ref
+    let fetch_head_oid: Option<bgit.oid.Oid> = match primary_head_oid {
+        .Some(o) => .Some(o)
+        .None => match first_non_tag_oid {
+            .Some(o) => .Some(o)
+            .None => first_any_oid
+        }
+    }
+    if fetch_head_oid is .Some(fh) {
+        bgit.refs.update_ref(r, "FETCH_HEAD", fh, .None, committer, "")?
+    }
+
+    // Prune stale refs/remotes/<remote>/* branches if requested
+    if opts.prune && is_named_remote {
+        let prefix = "refs/remotes/$remote_name/"
+        let local_remote_refs = bgit.refs.list_refs_with_prefix(r, prefix)
+        for sub in local_remote_refs {
+            if sub == "HEAD" { continue }
+            let full = "${prefix}${sub}"
+            if !seen_dst.contains(full) {
+                bgit.refs.delete_ref(r, full)?
+                summary.push_str(" - [deleted]  (none) -> $remote_name/$sub\n")
+            }
+        }
+    }
+
+    let out = if summary.len() > 0u64 {
+        let full_out = std.bytes.Bytes.with_capacity(summary.len() + url.len() + 16u64)
+        full_out.push_str("From $url\n")
+        full_out.push_bytes(summary.view_of())
+        full_out.to_str() ?? ""
+    } else {
+        ""
+    }
+    (out, move adv)
+}
+
+pub fn run_fetch(
+    r: bgit.repo.Repo,
+    opts: FetchOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Error } {
+    let (out, _adv) = run_fetch_with_adv(r, opts)?
+    out
+}
+
+pub fn run_pull(
+    r: bgit.repo.Repo,
+    opts: PullOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { bgit.Error } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    let cur_branch_opt = r.current_branch()?
+
+    let remote_name = match opts.remote {
+        .Some(rem) => rem.clone()
+        .None => match cur_branch_opt {
+            .Some(cur) => cfg.get("branch.$cur.remote") ?? "origin"
+            .None => "origin"
+        }
+    }
+
+    let branch_opt: Option<str> = match opts.branch {
+        .Some(b) => {
+            if b.starts_with("refs/heads/") {
+                .Some(b[11..b.len()].clone())
+            } else {
+                .Some(b.clone())
+            }
+        }
+        .None => match cur_branch_opt {
+            .Some(cur) => match cfg.get("branch.$cur.merge") {
+                .Some(m) => {
+                    let t = m.trim()
+                    if t.starts_with("refs/heads/") {
+                        .Some(t[11..t.len()].clone())
+                    } else if !t.is_empty() {
+                        .Some(t)
+                    } else {
+                        .Some(cur.clone())
+                    }
+                }
+                .None => .Some(cur.clone())
+            }
+            .None => .None
+        }
+    }
+
+    let is_named_remote = cfg.get("remote.$remote_name.url").is_some()
+    let fetch_refspecs: Vec<str> = []
+    if opts.branch is .Some(_) && branch_opt is .Some(b) {
+        if is_named_remote {
+            fetch_refspecs.push("+refs/heads/$b:refs/remotes/$remote_name/$b")
+        } else {
+            fetch_refspecs.push("refs/heads/$b:")
+        }
+    }
+
+    let fetch_out = run_fetch(r, FetchOpts {
+        remote: remote_name.clone(),
+        refspecs: move fetch_refspecs,
+        prune: false,
+        tags: false,
+    })?
+
+    let target_ref = match branch_opt {
+        .Some(b) => {
+            let tracking = "refs/remotes/$remote_name/$b"
+            if r.resolve_ref(tracking)?.is_some() {
+                tracking
+            } else if r.resolve_ref("FETCH_HEAD")?.is_some() {
+                "FETCH_HEAD"
+            } else {
+                fail bgit.Error.NotFound { what: "remote branch '$b' on '$remote_name'" }
+            }
+        }
+        .None => {
+            if r.resolve_ref("FETCH_HEAD")?.is_some() {
+                "FETCH_HEAD"
+            } else {
+                fail bgit.Error.Usage { msg: "no tracking branch configured and FETCH_HEAD missing" }
+            }
+        }
+    }
+
+    // Handle pull into an unborn local branch cleanly by checking out target commit
+    if r.resolve_ref("HEAD")?.is_none() {
+        let store = r.object_store()
+        defer store.close()
+        let target_oid = r.resolve_rev(mut store, target_ref)?
+        let target_commit = bgit.repo.peel_to_commit(mut store, target_oid)?
+        bgit.worktree_ops.checkout_tree_transition(
+            r,
+            mut store,
+            .None,
+            target_commit.tree,
+            false,
+            false,
+        )?
+        let committer = resolve_committer_best_effort(r)
+        bgit.refs.update_head_commit(
+            r,
+            target_commit.oid,
+            .None,
+            committer,
+            "pull: Fast-forward",
+        )?
+        return "${fetch_out}Fast-forward\n"
+    }
+
+    let do_rebase = opts.rebase || (cfg.get_bool("pull.rebase") == .Some(true))
+    if do_rebase {
+        let rb_out = bgit.rebase_cmd.run(r, bgit.rebase_cmd.RebaseOpts {
+            upstream: .Some(target_ref),
+            onto: .None,
+            abort: false,
+            continue_rb: false,
+            skip: false,
+        })?
+        "${fetch_out}${rb_out}"
+    } else {
+        let cfg_ff_only = match cfg.get("pull.ff") {
+            .Some(v) => v.trim() == "only"
+            .None => false
+        }
+        let m_out = bgit.merge_cmd.run(r, bgit.merge_cmd.MergeOpts {
+            target: .Some(target_ref),
+            no_ff: false,
+            ff_only: opts.ff_only || cfg_ff_only,
+            no_commit: false,
+            abort: false,
+            continue_merge: false,
+            message: .None,
+        })?
+        "${fetch_out}${m_out}"
+    }
+}
+
+priv struct PlannedPush {
+    pub local_ref: str
+    pub remote_ref: str
+    pub new_oid: bgit.oid.Oid
+    pub force: bool
+    pub local_branch_name: Option<str>
+    pub is_bare_delete: bool
+}
+
+priv fn apply_set_upstream_for(
+    r: bgit.repo.Repo,
+    remote_name: str,
+    planned: [PlannedPush],
+    ok_refs: Option<Set<str>>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let cfg_path = std.path.join(r.common_dir, "config")
+    for p in planned {
+        if p.new_oid.is_zero() { continue }
+        if ok_refs is .Some(ok_set) && !ok_set.contains(p.remote_ref) { continue }
+        if p.local_branch_name is .Some(lb) {
+            bgit.remote_cmd.set_config_key(cfg_path, "branch", .Some(lb.clone()), "remote", remote_name)?
+            bgit.remote_cmd.set_config_key(cfg_path, "branch", .Some(lb.clone()), "merge", p.remote_ref)?
+        }
+    }
+}
+
+pub fn run_push(
+    r: bgit.repo.Repo,
+    opts: PushOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Error } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    let cur_branch_opt = r.current_branch()?
+
+    let remote_name = match opts.remote {
+        .Some(rem) => rem.clone()
+        .None => match cur_branch_opt {
+            .Some(cur) => cfg.get("branch.$cur.remote") ?? "origin"
+            .None => "origin"
+        }
+    }
+
+    let url_opt: Option<str> = match cfg.get("remote.$remote_name.pushurl") {
+        .Some(pu) => .Some(pu)
+        .None => cfg.get("remote.$remote_name.url")
+    }
+    let (url, is_named_remote) = match url_opt {
+        .Some(u) => (u, true)
+        .None => {
+            if looks_like_url_or_path(remote_name) {
+                (remote_name.clone(), false)
+            } else {
+                fail bgit.Error.NotFound { what: "remote '$remote_name'" }
+            }
+        }
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    let planned: Vec<PlannedPush> = []
+    let seen_remote_refs = Set.new<str>()
+
+    if opts.delete {
+        if opts.refspecs.len() == 0u64 {
+            fail bgit.Error.Usage { msg: "--delete requires at least one ref name" }
+        }
+        for raw in opts.refspecs {
+            let stripped = if raw.starts_with("+") { raw[1..raw.len()].clone() } else { raw.clone() }
+            let clean = if stripped.starts_with(":") { stripped[1..stripped.len()].clone() } else { stripped }
+            if clean.is_empty() {
+                fail bgit.Error.Usage { msg: "invalid refspec for --delete: '$raw'" }
+            }
+            let is_bare = !clean.starts_with("refs/")
+            let dst = if is_bare { "refs/heads/$clean" } else { clean }
+            if seen_remote_refs.insert(dst.clone()) {
+                planned.push(PlannedPush {
+                    local_ref: "",
+                    remote_ref: dst,
+                    new_oid: bgit.oid.Oid.zero(),
+                    force: true,
+                    local_branch_name: .None,
+                    is_bare_delete: is_bare,
+                })
+            }
+        }
+    } else if opts.refspecs.len() > 0u64 {
+        for raw in opts.refspecs {
+            let spec = parse_refspec(raw)
+            let is_force = opts.force || spec.force
+
+            if spec.has_colon && spec.src.is_empty() {
+                if spec.dst.is_empty() {
+                    fail bgit.Error.Usage { msg: "invalid refspec: '$raw'" }
+                }
+                let is_bare = !spec.dst.starts_with("refs/")
+                let dst = if is_bare { "refs/heads/${spec.dst}" } else { spec.dst.clone() }
+                if seen_remote_refs.insert(dst.clone()) {
+                    planned.push(PlannedPush {
+                        local_ref: "",
+                        remote_ref: dst,
+                        new_oid: bgit.oid.Oid.zero(),
+                        force: true,
+                        local_branch_name: .None,
+                        is_bare_delete: is_bare,
+                    })
+                }
+            } else if spec.has_colon {
+                // src:dst
+                let (local_ref, new_oid, local_br): (str, bgit.oid.Oid, Option<str>) = if spec.src == "HEAD" {
+                    let .Some(oid) = r.resolve_ref("HEAD")? else {
+                        fail bgit.Error.Usage { msg: "src refspec 'HEAD' does not match any" }
+                    }
+                    let lref = match cur_branch_opt {
+                        .Some(cur) => "refs/heads/$cur"
+                        .None => "HEAD"
+                    }
+                    (lref, oid, cur_branch_opt.clone())
+                } else if spec.src.starts_with("refs/") {
+                    let .Some(oid) = r.resolve_ref(spec.src)? else {
+                        fail bgit.Error.NotFound { what: "src refspec '${spec.src}'" }
+                    }
+                    let lbr: Option<str> = if spec.src.starts_with("refs/heads/") {
+                        .Some(spec.src[11..spec.src.len()].clone())
+                    } else {
+                        .None
+                    }
+                    (spec.src.clone(), oid, lbr)
+                } else if r.resolve_ref("refs/heads/${spec.src}")? is .Some(oid) {
+                    ("refs/heads/${spec.src}", oid, .Some(spec.src.clone()))
+                } else if r.resolve_ref("refs/tags/${spec.src}")? is .Some(oid) {
+                    ("refs/tags/${spec.src}", oid, .None)
+                } else {
+                    let oid = r.resolve_rev(mut store, spec.src)?
+                    (spec.src.clone(), oid, .None)
+                }
+
+                let dst = if spec.dst.starts_with("refs/") {
+                    spec.dst.clone()
+                } else if local_ref.starts_with("refs/tags/") {
+                    "refs/tags/${spec.dst}"
+                } else {
+                    "refs/heads/${spec.dst}"
+                }
+                if seen_remote_refs.insert(dst.clone()) {
+                    planned.push(PlannedPush {
+                        local_ref,
+                        remote_ref: dst,
+                        new_oid,
+                        force: is_force,
+                        local_branch_name: local_br,
+                        is_bare_delete: false,
+                    })
+                }
+            } else {
+                // Bare refspec: src == dst
+                if spec.src == "HEAD" {
+                    let .Some(cur) = cur_branch_opt else {
+                        fail bgit.Error.Usage { msg: "You are not currently on a branch; specify a destination refspec." }
+                    }
+                    let lref = "refs/heads/$cur"
+                    let .Some(oid) = r.resolve_ref(lref)? else {
+                        fail bgit.Error.Usage { msg: "src refspec '$cur' does not match any" }
+                    }
+                    if seen_remote_refs.insert(lref.clone()) {
+                        planned.push(PlannedPush {
+                            local_ref: lref.clone(),
+                            remote_ref: lref,
+                            new_oid: oid,
+                            force: is_force,
+                            local_branch_name: .Some(cur.clone()),
+                            is_bare_delete: false,
+                        })
+                    }
+                } else if spec.src.starts_with("refs/") {
+                    let .Some(oid) = r.resolve_ref(spec.src)? else {
+                        fail bgit.Error.NotFound { what: "src refspec '${spec.src}'" }
+                    }
+                    let lbr: Option<str> = if spec.src.starts_with("refs/heads/") {
+                        .Some(spec.src[11..spec.src.len()].clone())
+                    } else {
+                        .None
+                    }
+                    if seen_remote_refs.insert(spec.src.clone()) {
+                        planned.push(PlannedPush {
+                            local_ref: spec.src.clone(),
+                            remote_ref: spec.src.clone(),
+                            new_oid: oid,
+                            force: is_force,
+                            local_branch_name: lbr,
+                            is_bare_delete: false,
+                        })
+                    }
+                } else if r.resolve_ref("refs/heads/${spec.src}")? is .Some(oid) {
+                    let full = "refs/heads/${spec.src}"
+                    if seen_remote_refs.insert(full.clone()) {
+                        planned.push(PlannedPush {
+                            local_ref: full.clone(),
+                            remote_ref: full,
+                            new_oid: oid,
+                            force: is_force,
+                            local_branch_name: .Some(spec.src.clone()),
+                            is_bare_delete: false,
+                        })
+                    }
+                } else if r.resolve_ref("refs/tags/${spec.src}")? is .Some(oid) {
+                    let full = "refs/tags/${spec.src}"
+                    if seen_remote_refs.insert(full.clone()) {
+                        planned.push(PlannedPush {
+                            local_ref: full.clone(),
+                            remote_ref: full,
+                            new_oid: oid,
+                            force: is_force,
+                            local_branch_name: .None,
+                            is_bare_delete: false,
+                        })
+                    }
+                } else {
+                    fail bgit.Error.NotFound { what: "src refspec '${spec.src}' does not match any" }
+                }
+            }
+        }
+    } else if !opts.tags {
+        let .Some(cur) = cur_branch_opt else {
+            fail bgit.Error.Usage { msg: "You are not currently on a branch." }
+        }
+        let lref = "refs/heads/$cur"
+        let .Some(oid) = r.resolve_ref(lref)? else {
+            fail bgit.Error.Usage { msg: "src refspec '$cur' does not match any" }
+        }
+        let _ = seen_remote_refs.insert(lref.clone())
+        planned.push(PlannedPush {
+            local_ref: lref.clone(),
+            remote_ref: lref,
+            new_oid: oid,
+            force: opts.force,
+            local_branch_name: .Some(cur.clone()),
+            is_bare_delete: false,
+        })
+    }
+
+    if opts.tags {
+        let tags = bgit.refs.list_refs_with_prefix(r, "refs/tags/")
+        for t in tags {
+            let full = "refs/tags/$t"
+            if r.resolve_ref(full)? is .Some(oid) {
+                if seen_remote_refs.insert(full.clone()) {
+                    planned.push(PlannedPush {
+                        local_ref: full.clone(),
+                        remote_ref: full,
+                        new_oid: oid,
+                        force: opts.force,
+                        local_branch_name: .None,
+                        is_bare_delete: false,
+                    })
+                }
+            }
+        }
+    }
+
+    if planned.len() == 0u64 {
+        return "Everything up-to-date\n"
+    }
+
+    // Query remote refs via ls_remote
+    let adv = bgit.transport.ls_remote(url)?
+    let remote_map = Map.new<str, bgit.oid.Oid>()
+    let remote_have_set = Set.new<bgit.oid.Oid>()
+    let remote_have_oids: Vec<bgit.oid.Oid> = []
+    for rref in adv.refs {
+        if !rref.oid.is_zero() {
+            remote_map.insert(rref.name.clone(), rref.oid)
+            if remote_have_set.insert(rref.oid) {
+                remote_have_oids.push(rref.oid)
+            }
+        }
+        if rref.peeled is .Some(p) && !p.is_zero() {
+            if remote_have_set.insert(p) {
+                remote_have_oids.push(p)
+            }
+        }
+    }
+
+    // Resolve bare deletes that match a remote tag if not found as a remote branch
+    for i in 0..planned.len() {
+        if planned[i].is_bare_delete && !remote_map.contains(planned[i].remote_ref) {
+            if planned[i].remote_ref.starts_with("refs/heads/") {
+                let short = planned[i].remote_ref[11..planned[i].remote_ref.len()].clone()
+                let tag_cand = "refs/tags/$short"
+                if remote_map.contains(tag_cand) {
+                    planned[i].remote_ref = tag_cand
+                }
+            }
+        }
+    }
+
+    let updates: Vec<bgit.transport.PushUpdate> = []
+    let update_src_map = Map.new<str, str>()
+    let update_forced_map = Map.new<str, bool>()
+    let want_oids: Vec<bgit.oid.Oid> = []
+
+    for p in planned {
+        let old_oid = remote_map.lookup(p.remote_ref) ?? bgit.oid.Oid.zero()
+        if old_oid == p.new_oid {
+            if p.new_oid.is_zero() {
+                fail bgit.Error.Usage {
+                    msg: "unable to delete '${shorten_ref(p.remote_ref)}': remote ref does not exist",
+                }
+            }
+            continue
+        }
+
+        let is_forced_non_ff = false
+        if !old_oid.is_zero() && !p.new_oid.is_zero() {
+            let is_ff = try {
+                bgit.merge_engine.is_ancestor(mut store, old_oid, p.new_oid)?
+            } catch {
+                _ => false
+            }
+            if !is_ff {
+                if !p.force {
+                    let src_lbl = shorten_ref(p.local_ref)
+                    let dst_lbl = shorten_ref(p.remote_ref)
+                    fail bgit.Error.Usage {
+                        msg: "! [rejected]        $src_lbl -> $dst_lbl (non-fast-forward)\nerror: failed to push some refs to '$url'",
+                    }
+                }
+                is_forced_non_ff = true
+            }
+        }
+
+        update_src_map.insert(p.remote_ref.clone(), shorten_ref(p.local_ref))
+        update_forced_map.insert(p.remote_ref.clone(), is_forced_non_ff)
+        updates.push(bgit.transport.PushUpdate {
+            ref_name: p.remote_ref.clone(),
+            old_oid,
+            new_oid: p.new_oid,
+        })
+        if !p.new_oid.is_zero() {
+            want_oids.push(p.new_oid)
+        }
+    }
+
+    if updates.len() == 0u64 {
+        if opts.set_upstream && is_named_remote {
+            apply_set_upstream_for(r, remote_name, planned.view_of(), .None)?
+        }
+        return "Everything up-to-date\n"
+    }
+
+    let pack_bytes: Vec<u8> = if want_oids.len() > 0u64 {
+        let send_oids = bgit.pack_write.collect_objects_to_send(
+            mut store,
+            want_oids.view_of(),
+            remote_have_oids.view_of(),
+        )?
+        bgit.pack_write.build_pack_v2(mut store, send_oids.view_of())?
+    } else {
+        []
+    }
+
+    let (statuses, _progress) = bgit.transport.push_pack(
+        url,
+        updates.view_of(),
+        pack_bytes.view_of(),
+    )?
+
+    let status_map = Map.new<str, bgit.transport.PushRefStatus>()
+    for st in statuses {
+        status_map.insert(st.ref_name.clone(), bgit.transport.PushRefStatus {
+            ref_name: st.ref_name.clone(),
+            ok: st.ok,
+            msg: st.msg.clone(),
+        })
+    }
+
+    let committer = resolve_committer_best_effort(r)
+    let ok_refs = Set.new<str>()
+    let any_failed = false
+    let out = std.bytes.Bytes.new()
+    out.push_str("To $url\n")
+
+    for u in updates {
+        let (is_ok, err_msg) = match status_map.lookup(u.ref_name) {
+            .Some(st) => (st.ok, st.msg)
+            .None => (true, "")
+        }
+        let dst_lbl = shorten_ref(u.ref_name)
+        let src_lbl = update_src_map.lookup(u.ref_name) ?? dst_lbl.clone()
+        let forced_non_ff = update_forced_map.lookup(u.ref_name) ?? false
+
+        if !is_ok {
+            any_failed = true
+            let reason = if err_msg.is_empty() { "remote rejected" } else { err_msg }
+            out.push_str(" ! [remote rejected] $src_lbl -> $dst_lbl ($reason)\n")
+        } else {
+            let _ = ok_refs.insert(u.ref_name.clone())
+            if u.new_oid.is_zero() {
+                out.push_str(" - [deleted]         $dst_lbl\n")
+            } else if u.old_oid.is_zero() {
+                let kind = if u.ref_name.starts_with("refs/tags/") {
+                    "[new tag]"
+                } else {
+                    "[new branch]"
+                }
+                out.push_str(" * $kind      $src_lbl -> $dst_lbl\n")
+            } else if forced_non_ff {
+                out.push_str(" + ${u.old_oid.short(7)}...${u.new_oid.short(7)} $src_lbl -> $dst_lbl (forced update)\n")
+            } else {
+                out.push_str("   ${u.old_oid.short(7)}..${u.new_oid.short(7)}  $src_lbl -> $dst_lbl\n")
+            }
+
+            if is_named_remote && u.ref_name.starts_with("refs/heads/") {
+                let br = u.ref_name[11..u.ref_name.len()].clone()
+                let tracking = "refs/remotes/$remote_name/$br"
+                if u.new_oid.is_zero() {
+                    let _ = try bgit.refs.delete_ref(r, tracking)
+                } else {
+                    bgit.refs.update_ref(r, tracking, u.new_oid, .None, committer, "update by push")?
+                }
+            }
+        }
+    }
+
+    let auto_setup = cfg.get_bool("push.autosetupremote") == .Some(true)
+    if (opts.set_upstream || auto_setup) && is_named_remote {
+        apply_set_upstream_for(r, remote_name, planned.view_of(), .Some(move ok_refs))?
+    }
+
+    if any_failed {
+        out.push_str("error: failed to push some refs to '$url'")
+        fail bgit.Error.Usage { msg: out.to_str() ?? "failed to push some refs" }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_clone_default_branch(
+    adv: bgit.transport.RefAdvertisement,
+    explicit: Option<str>,
+) -> Option<(str, bgit.oid.Oid)> fails { bgit.Error } {
+    if explicit is .Some(b) {
+        let target_ref = if b.starts_with("refs/heads/") {
+            b.clone()
+        } else {
+            "refs/heads/$b"
+        }
+        let short_b = if b.starts_with("refs/heads/") {
+            b[11..b.len()].clone()
+        } else {
+            b.clone()
+        }
+        for rref in adv.refs {
+            if rref.name == target_ref && !rref.oid.is_zero() {
+                return .Some((short_b, rref.oid))
+            }
+        }
+        if adv.refs.len() > 0u64 {
+            fail bgit.Error.NotFound { what: "remote branch '$short_b'" }
+        }
+        return .None
+    }
+
+    if adv.head_symref is .Some(sym) && sym.starts_with("refs/heads/") {
+        let br = sym[11..sym.len()].clone()
+        for rref in adv.refs {
+            if rref.name == sym && !rref.oid.is_zero() {
+                return .Some((br, rref.oid))
+            }
+        }
+    }
+
+    // Match HEAD OID against advertised refs/heads/* (preferring main/master)
+    let head_oid_opt: Option<bgit.oid.Oid> = .None
+    for rref in adv.refs {
+        if rref.name == "HEAD" && !rref.oid.is_zero() {
+            head_oid_opt = .Some(rref.oid)
+            break
+        }
+    }
+    if head_oid_opt is .Some(hoid) {
+        let fallback_match: Option<(str, bgit.oid.Oid)> = .None
+        for rref in adv.refs {
+            if rref.name.starts_with("refs/heads/") && rref.oid == hoid {
+                let br = rref.name[11..rref.name.len()].clone()
+                if br == "main" || br == "master" {
+                    return .Some((br, hoid))
+                }
+                if fallback_match.is_none() {
+                    fallback_match = .Some((br, hoid))
+                }
+            }
+        }
+        if fallback_match.is_some() {
+            return fallback_match
+        }
+    }
+
+    // Fallback: main, then master, then first branch
+    for pref in ["refs/heads/main", "refs/heads/master"] {
+        for rref in adv.refs {
+            if rref.name == pref && !rref.oid.is_zero() {
+                return .Some((pref[11..pref.len()].clone(), rref.oid))
+            }
+        }
+    }
+    for rref in adv.refs {
+        if rref.name.starts_with("refs/heads/") && !rref.oid.is_zero() {
+            return .Some((rref.name[11..rref.name.len()].clone(), rref.oid))
+        }
+    }
+    .None
+}
+
+priv fn link_or_copy_file(src: str, dst: str) needs { std.sys.Fs } {
+    let linked = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dst))?
+        true
+    } catch { _ => false }
+    if !linked {
+        let _ = try std.sys.Fs.copy_file(src, dst)
+    }
+}
+
+/// Git `--local` clone optimization: hardlink (or copy across filesystems) existing packs & loose
+/// objects from a local source repository directly into `dst_objects_dir`.
+priv fn clone_local_objects(src_repo_path: str, dst_objects_dir: str) needs { std.sys.Fs } {
+    let src_repo = try { bgit.repo.Repo.discover(src_repo_path)? } catch { _ => return }
+    let src_objs = src_repo.objects_dir()
+    // 1. Packfiles (.pack and .idx)
+    let src_pack = std.path.join(src_objs, "pack")
+    let dst_pack = std.path.join(dst_objects_dir, "pack")
+    if (try { std.sys.Fs.exists(src_pack)? } catch { _ => false }) {
+        let _ = try std.sys.Fs.make_dir_all(dst_pack)
+        let entries = try { std.sys.Fs.list(src_pack)? } catch { _ => [] }
+        for e in entries {
+            if e.kind == .File && (e.name.ends_with(".pack") || e.name.ends_with(".idx")) {
+                link_or_copy_file(std.path.join(src_pack, e.name), std.path.join(dst_pack, e.name))
+            }
+        }
+    }
+    // 2. Loose objects (2-hex-char fanout subdirs)
+    let obj_entries = try { std.sys.Fs.list(src_objs)? } catch { _ => [] }
+    for d in obj_entries {
+        if d.kind == .Dir && d.name.len() == 2u64 && bgit.oid.is_hex_str(d.name) {
+            let sd = std.path.join(src_objs, d.name)
+            let dd = std.path.join(dst_objects_dir, d.name)
+            let files = try { std.sys.Fs.list(sd)? } catch { _ => [] }
+            if files.len() > 0u64 {
+                let _ = try std.sys.Fs.make_dir_all(dd)
+                for f in files {
+                    if f.kind == .File {
+                        link_or_copy_file(std.path.join(sd, f.name), std.path.join(dd, f.name))
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn run_clone(
+    cwd: str,
+    opts: CloneOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Error } {
+    let dir_label = match opts.target_dir {
+        .Some(d) => d.clone()
+        .None => derive_clone_dir_name(opts.url, opts.bare)
+    }
+    let target_abs = if dir_label.starts_with("/") {
+        std.path.normalize(dir_label)
+    } else {
+        std.path.normalize(std.path.join(cwd, dir_label))
+    }
+
+    let exists = try { std.sys.Fs.exists(target_abs)? } catch { _ => false }
+    if exists {
+        let st = try {
+            std.sys.Fs.stat(target_abs)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "stat $target_abs: $e" }
+        }
+        if st.kind != .Dir {
+            fail bgit.Error.Usage {
+                msg: "destination path '$dir_label' already exists and is not a directory",
+            }
+        }
+        let entries = try {
+            std.sys.Fs.list(target_abs)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "list $target_abs: $e" }
+        }
+        if entries.len() > 0u64 {
+            fail bgit.Error.Usage {
+                msg: "destination path '$dir_label' already exists and is not an empty directory.",
+            }
+        }
+    }
+
+    // Resolve relative local clone URLs against cwd so [remote "origin"] stays valid after cd
+    let clone_url = match bgit.transport.parse_remote_url(opts.url) {
+        .Local { path } => {
+            let abs_p = if path.starts_with("/") {
+                std.path.normalize(path)
+            } else {
+                std.path.normalize(std.path.join(cwd, path))
+            }
+            try { std.sys.Fs.resolve(abs_p)? } catch { _ => abs_p }
+        }
+        _ => opts.url.clone()
+    }
+
+    let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+        target_dir: target_abs.clone(),
+        bare: opts.bare,
+        initial_branch: opts.branch.clone(),
+    })?
+    let r = bgit.repo.Repo.discover(target_abs)?
+
+    let cfg_path = std.path.join(r.common_dir, "config")
+    let fetch_spec = if opts.bare {
+        "+refs/heads/*:refs/heads/*"
+    } else {
+        "+refs/heads/*:refs/remotes/origin/*"
+    }
+    bgit.remote_cmd.set_config_key(cfg_path, "remote", .Some("origin"), "url", clone_url)?
+    bgit.remote_cmd.set_config_key(cfg_path, "remote", .Some("origin"), "fetch", fetch_spec)?
+
+    // Fast path matching `git clone /local/path`: hardlink local packfiles & loose objects
+    if !opts.url.starts_with("file://") {
+        if bgit.transport.parse_remote_url(opts.url) is .Local { .. } {
+            clone_local_objects(clone_url, r.objects_dir())
+        }
+    }
+
+    let (_, adv) = run_fetch_with_adv(r, FetchOpts {
+        remote: "origin",
+        refspecs: [],
+        prune: false,
+        tags: true,
+    })?
+
+    let default_branch_opt = find_clone_default_branch(adv, opts.branch)?
+    if default_branch_opt is .Some((br, head_oid)) {
+        if opts.bare {
+            let head_path = bgit.refs.ref_file_path(r, "HEAD")
+            bgit.lock.write_locked(head_path, std.bytes.of_str("ref: refs/heads/$br\n").view_of())?
+        } else {
+            let committer = resolve_committer_best_effort(r)
+            bgit.refs.update_ref(
+                r,
+                "refs/heads/$br",
+                head_oid,
+                .None,
+                committer,
+                "clone: from $clone_url",
+            )?
+            bgit.refs.update_head_sym(
+                r,
+                "refs/heads/$br",
+                bgit.oid.Oid.zero(),
+                head_oid,
+                committer,
+                "clone: from $clone_url",
+            )?
+            let origin_head_path = bgit.refs.ref_file_path(r, "refs/remotes/origin/HEAD")
+            bgit.lock.write_locked(
+                origin_head_path,
+                std.bytes.of_str("ref: refs/remotes/origin/$br\n").view_of(),
+            )?
+            bgit.remote_cmd.set_config_key(cfg_path, "branch", .Some(br.clone()), "remote", "origin")?
+            bgit.remote_cmd.set_config_key(cfg_path, "branch", .Some(br.clone()), "merge", "refs/heads/$br")?
+
+            let store = r.object_store()
+            defer store.close()
+            let commit = bgit.repo.peel_to_commit(mut store, head_oid)?
+            bgit.worktree_ops.checkout_tree_transition(
+                r,
+                mut store,
+                .None,
+                commit.tree,
+                true,
+                false,
+            )?
+        }
+    }
+
+    "Cloning into '$dir_label'...\ndone.\n"
+}
+
+// --- Unit tests ---
+
+test "fetch_push_cmd parse_refspec and match_fetch_refspec exact and wildcard" {
+    let s1 = parse_refspec("+refs/heads/*:refs/remotes/origin/*")
+    assert s1.force && s1.has_colon && s1.src == "refs/heads/*" && s1.dst == "refs/remotes/origin/*"
+    assert match_fetch_refspec(s1, "refs/heads/main") == .Some("refs/remotes/origin/main")
+    assert match_fetch_refspec(s1, "refs/heads/feat/sub") == .Some("refs/remotes/origin/feat/sub")
+    assert match_fetch_refspec(s1, "refs/tags/v1.0").is_none()
+
+    let s2 = parse_refspec("refs/heads/main:refs/remotes/origin/main")
+    assert !s2.force && s2.has_colon
+    assert match_fetch_refspec(s2, "refs/heads/main") == .Some("refs/remotes/origin/main")
+    assert match_fetch_refspec(s2, "refs/heads/other").is_none()
+
+    let s3 = parse_refspec("main")
+    assert !s3.force && !s3.has_colon && s3.src == "main" && s3.dst == ""
+    assert match_fetch_refspec(s3, "refs/heads/main") == .Some("")
+    assert match_fetch_refspec(s3, "refs/heads/dev").is_none()
+
+    let s4 = parse_refspec(":refs/heads/old")
+    assert !s4.force && s4.has_colon && s4.src == "" && s4.dst == "refs/heads/old"
+    assert match_fetch_refspec(s4, "refs/heads/old").is_none()
+}
+
+test "fetch_push_cmd derive_clone_dir_name handles https scp file local and bare" {
+    assert derive_clone_dir_name("https://github.com/org/bgit.git", false) == "bgit"
+    assert derive_clone_dir_name("https://github.com/org/bgit.git", true) == "bgit.git"
+    assert derive_clone_dir_name("https://github.com/org/bgit/", false) == "bgit"
+    assert derive_clone_dir_name("git@github.com:org/bgit.git", false) == "bgit"
+    assert derive_clone_dir_name("git@host:repo.git", false) == "repo"
+    assert derive_clone_dir_name("/tmp/upstream.git", false) == "upstream"
+    assert derive_clone_dir_name("/tmp/upstream", true) == "upstream.git"
+    assert derive_clone_dir_name("file:///srv/code/app.git/", false) == "app"
+}
+
+test "fetch_push_cmd clone fails cleanly on non-empty destination in MemFs" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/work/existing")?
+        std.sys.write_text("/work/existing/file.txt", "occupied\n")?
+
+        let failed = try {
+            let _ = run_clone("/work", CloneOpts {
+                url: "/srv/upstream.git",
+                target_dir: .Some("existing"),
+                bare: false,
+                branch: .None,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("not an empty directory")
+            _ => false
+        }
+        assert failed
+    }
+}

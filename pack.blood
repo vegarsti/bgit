@@ -1,0 +1,338 @@
+namespace bgit.pack
+
+pub struct CachedRaw {
+    pub type_code: u8
+    pub data: Vec<u8>
+}
+
+/// Loaded packfile pair: zero-copy `mmap`ped `.idx` v2 and `.pack` via `std.ReadMap`.
+pub linear struct PackFile {
+    pub idx_path: str
+    pub pack_path: str
+    pub idx: std.ReadMap
+    pub pack: std.ReadMap
+    pub pack_len: u64
+    pub count: u64
+    pub delta_cache: Map<u64, CachedRaw>
+}
+
+pub fn PackFile.open(idx_path: str, pack_path: str) -> PackFile needs { std.sys.Fs } fails { bgit.Error } {
+    let idx = try {
+        std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(idx_path))?
+    } catch { e => fail bgit.Error.Io { msg: "mmap $idx_path: $e" } }
+    let idx_bytes = idx.view_of()
+    if idx_bytes.len < 8 + 256 * 4 + 40 {
+        let _ = try std.ReadMap.close(move idx)
+        fail bgit.Error.BadPack { msg: "idx too short: $idx_path" }
+    }
+    // v2 magic: \377tOc (0xff, 0x74, 0x4f, 0x63) and version 2
+    if idx_bytes[0] != 255u8 || idx_bytes[1] != 116u8 || idx_bytes[2] != 79u8 || idx_bytes[3] != 99u8 {
+        let _ = try std.ReadMap.close(move idx)
+        fail bgit.Error.BadPack { msg: "unsupported idx version (only v2 supported): $idx_path" }
+    }
+    let ver = bgit.oid.read_u32_be(idx_bytes, 4)
+    if ver != 2u32 {
+        let _ = try std.ReadMap.close(move idx)
+        fail bgit.Error.BadPack { msg: "unsupported idx version $ver: $idx_path" }
+    }
+    let count = bgit.oid.read_u32_be(idx_bytes, 8 + 255 * 4).to_u64()
+    let min_len = 8 + 256 * 4 + count * 20 + count * 4 + count * 4 + 40
+    if idx_bytes.len < min_len {
+        let _ = try std.ReadMap.close(move idx)
+        fail bgit.Error.BadPack { msg: "truncated idx: $idx_path" }
+    }
+    let pack_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(pack_path))
+    let pack = match move pack_res {
+        .Ok(m) => move m
+        .Err(e) => {
+            let _ = try std.ReadMap.close(move idx)
+            fail bgit.Error.Io { msg: "mmap $pack_path: $e" }
+        }
+    }
+    let pack_len = pack.len()
+    if pack_len < 12 {
+        let _ = try std.ReadMap.close(move idx)
+        let _ = try std.ReadMap.close(move pack)
+        fail bgit.Error.BadPack { msg: "pack too short: $pack_path" }
+    }
+    PackFile {
+        idx_path: idx_path.clone(),
+        pack_path: pack_path.clone(),
+        idx: move idx,
+        pack: move pack,
+        pack_len,
+        count,
+        delta_cache: Map.new<u64, CachedRaw>(),
+    }
+}
+
+pub fn PackFile.close(move p: PackFile) needs { std.sys.Fs } {
+    let PackFile { idx_path: _, pack_path: _, idx, pack, pack_len: _, count: _, delta_cache: _ } = move p
+    let _ = try std.ReadMap.close(move idx)
+    let _ = try std.ReadMap.close(move pack)
+}
+
+priv fn idx_fanout(idx: [u8], byte: u64) -> u64 {
+    bgit.oid.read_u32_be(idx, 8 + byte * 4).to_u64()
+}
+
+priv fn idx_oid_at(idx: [u8], i: u64) -> bgit.oid.Oid fails { bgit.Error } {
+    let base = 8 + 256 * 4 + i * 20
+    bgit.oid.Oid.from_slice(idx, base)?
+}
+
+priv fn idx_offset_at(idx: [u8], count: u64, i: u64) -> u64 fails { bgit.Error } {
+    let off32_base = 8 + 256 * 4 + count * 20 + count * 4
+    let raw = bgit.oid.read_u32_be(idx, off32_base + i * 4)
+    if (raw & 0x80000000u32) == 0u32 {
+        return raw.to_u64()
+    }
+    let big_idx = (raw & 0x7fffffffu32).to_u64()
+    let off64_base = off32_base + count * 4
+    let pos = off64_base + big_idx * 8
+    if pos + 8 > idx.len {
+        fail bgit.Error.BadPack { msg: "truncated 64-bit offset table" }
+    }
+    bgit.oid.read_u64_be(idx, pos)
+}
+
+priv fn cmp_oid_slice(idx: [u8], base: u64, target: bgit.oid.Oid) -> i64 {
+    for k in 0..20u64 {
+        let a = idx[base + k]
+        let b = target.bytes[k]
+        if a < b { return -1 }
+        if a > b { return 1 }
+    }
+    0
+}
+
+/// Binary-search for `oid` in this pack index; returns byte offset in `.pack` if found.
+pub fn PackFile.find_offset(p: PackFile, oid: bgit.oid.Oid) -> Option<u64> fails { bgit.Error } {
+    let first = oid.bytes[0].to_u64()
+    let lo_init: u64 = if first == 0 { 0 } else { idx_fanout(p.idx.view_of(), first - 1) }
+    let hi_init: u64 = idx_fanout(p.idx.view_of(), first)
+    let names_base = 8 + 256 * 4
+    loop (lo: u64 = lo_init, hi: u64 = hi_init) {
+        if lo >= hi { break .None }
+        let mid = lo + (hi - lo) / 2
+        let c = cmp_oid_slice(p.idx.view_of(), names_base + mid * 20, oid)
+        if c == 0 {
+            let off = idx_offset_at(p.idx.view_of(), p.count, mid)?
+            break .Some(off)
+        } else if c < 0 {
+            continue(mid + 1, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+}
+
+/// Find all OIDs in this pack matching a hex prefix (length >= 2).
+pub fn PackFile.find_prefix(p: PackFile, prefix: str, mut out: Vec<bgit.oid.Oid>) fails { bgit.Error } {
+    if prefix.len() < 2 { return }
+    let b0 = bgit.oid.Oid.from_hex("${prefix[0..2]}00000000000000000000000000000000000000")?
+    let first = b0.bytes[0].to_u64()
+    let lo: u64 = if first == 0 { 0 } else { idx_fanout(p.idx.view_of(), first - 1) }
+    let hi: u64 = idx_fanout(p.idx.view_of(), first)
+    for i in lo..hi {
+        let o = idx_oid_at(p.idx.view_of(), i)?
+        if o.matches_prefix(prefix) {
+            out.push(o)
+        }
+    }
+}
+
+/// Decoded pack object (raw type code 1=commit, 2=tree, 3=blob, 4=tag),
+/// or a REF_DELTA (possibly with outer OFS_DELTA layers) whose base OID must be resolved by ObjectStore.
+pub enum PackEntry {
+    Raw { type_code: u8, data: Vec<u8> }
+    RefDelta { base_oid: bgit.oid.Oid, deltas: Vec<Vec<u8>> }
+}
+
+/// Apply a Git binary delta stream onto `base`.
+pub fn apply_delta(base: [u8], delta: [u8]) -> Vec<u8> fails { bgit.Error } {
+    let pos: u64 = 0
+    let base_sz: u64 = 0
+    loop (p: u64 = 0, sz: u64 = 0, sh: u64 = 0) {
+        if p >= delta.len { fail bgit.Error.BadPack { msg: "truncated delta base size" } }
+        let b = delta[p]
+        let next_sz = sz | ((b & 0x7fu8).to_u64() << sh)
+        if (b & 0x80u8) == 0u8 {
+            pos = p + 1
+            base_sz = next_sz
+            break
+        }
+        continue(p + 1, next_sz, sh + 7)
+    }
+    if base_sz != base.len {
+        fail bgit.Error.BadPack { msg: "delta base size mismatch: expected $base_sz, got ${base.len}" }
+    }
+    let res_sz: u64 = 0
+    loop (p: u64 = pos, sz: u64 = 0, sh: u64 = 0) {
+        if p >= delta.len { fail bgit.Error.BadPack { msg: "truncated delta result size" } }
+        let b = delta[p]
+        let next_sz = sz | ((b & 0x7fu8).to_u64() << sh)
+        if (b & 0x80u8) == 0u8 {
+            pos = p + 1
+            res_sz = next_sz
+            break
+        }
+        continue(p + 1, next_sz, sh + 7)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(res_sz)
+    loop (p: u64 = pos) {
+        if p >= delta.len { break }
+        let cmd = delta[p]
+        let cur = p + 1
+        if (cmd & 0x80u8) != 0u8 {
+            let cp_off: u64 = 0
+            let cp_size: u64 = 0
+            if (cmd & 0x01u8) != 0u8 { cp_off = cp_off | delta[cur].to_u64(); cur = cur + 1 }
+            if (cmd & 0x02u8) != 0u8 { cp_off = cp_off | (delta[cur].to_u64() << 8); cur = cur + 1 }
+            if (cmd & 0x04u8) != 0u8 { cp_off = cp_off | (delta[cur].to_u64() << 16); cur = cur + 1 }
+            if (cmd & 0x08u8) != 0u8 { cp_off = cp_off | (delta[cur].to_u64() << 24); cur = cur + 1 }
+            if (cmd & 0x10u8) != 0u8 { cp_size = cp_size | delta[cur].to_u64(); cur = cur + 1 }
+            if (cmd & 0x20u8) != 0u8 { cp_size = cp_size | (delta[cur].to_u64() << 8); cur = cur + 1 }
+            if (cmd & 0x40u8) != 0u8 { cp_size = cp_size | (delta[cur].to_u64() << 16); cur = cur + 1 }
+            if cp_size == 0 { cp_size = 0x10000 }
+            if cp_off + cp_size > base.len {
+                fail bgit.Error.BadPack { msg: "delta copy out of bounds" }
+            }
+            out.push_bytes(base[cp_off..(cp_off + cp_size)])
+            continue(cur)
+        } else if cmd > 0u8 {
+            let n = cmd.to_u64()
+            if cur + n > delta.len {
+                fail bgit.Error.BadPack { msg: "delta insert out of bounds" }
+            }
+            out.push_bytes(delta[cur..(cur + n)])
+            continue(cur + n)
+        } else {
+            fail bgit.Error.BadPack { msg: "reserved delta opcode 0" }
+        }
+    }
+    if out.len() != res_sz {
+        fail bgit.Error.BadPack { msg: "delta result size mismatch: expected $res_sz, got ${out.len()}" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_at_mapped(
+    pack: [u8],
+    offset: u64,
+    mut cache: Map<u64, CachedRaw>,
+    cache_result: bool,
+) -> PackEntry fails { bgit.Error } {
+    if cache.lookup(offset) is .Some(hit) {
+        return .Raw { type_code: hit.type_code, data: hit.data.clone() }
+    }
+    if offset >= pack.len {
+        fail bgit.Error.BadPack { msg: "pack offset $offset out of range" }
+    }
+
+    let first = pack[offset]
+    let obj_type = (first >> 4) & 7u8
+    let size: u64 = (first & 0x0fu8).to_u64()
+    let pos: u64 = offset + 1
+    if (first & 0x80u8) != 0u8 {
+        loop (cur: u64 = pos, sz: u64 = size, sh: u64 = 4) {
+            if cur >= pack.len { fail bgit.Error.BadPack { msg: "truncated pack object header" } }
+            let b = pack[cur]
+            let nsz = sz | ((b & 0x7fu8).to_u64() << sh)
+            if (b & 0x80u8) == 0u8 {
+                pos = cur + 1
+                size = nsz
+                break
+            }
+            continue(cur + 1, nsz, sh + 7)
+        }
+    }
+
+    let opts = std.compress.deflate.Options.default()
+    if obj_type >= 1u8 && obj_type <= 4u8 {
+        let out = Vec.with_capacity<u8>(size)
+        let _ = try {
+            std.compress.deflate.inflate_zlib_consumed_into(pack[pos..pack.len], opts, mut out)?
+        } catch { _ => fail bgit.Error.BadPack { msg: "inflate pack object at $offset failed" } }
+        if cache_result && out.len() <= 262144 {
+            if cache.len() >= 256 { cache.clear() }
+            cache.insert(offset, CachedRaw { type_code: obj_type, data: out.clone() })
+        }
+        return .Raw { type_code: obj_type, data: move out }
+    }
+
+    if obj_type == 6u8 {
+        if pos >= pack.len { fail bgit.Error.BadPack { msg: "truncated ofs_delta offset" } }
+        let b0 = pack[pos]
+        let neg_off: u64 = (b0 & 0x7fu8).to_u64()
+        let zpos: u64 = pos + 1
+        if (b0 & 0x80u8) != 0u8 {
+            loop (cur: u64 = zpos, acc: u64 = neg_off) {
+                if cur >= pack.len { fail bgit.Error.BadPack { msg: "truncated ofs_delta varint" } }
+                let b = pack[cur]
+                let next_acc = ((acc + 1) << 7) | (b & 0x7fu8).to_u64()
+                if (b & 0x80u8) == 0u8 {
+                    zpos = cur + 1
+                    neg_off = next_acc
+                    break
+                }
+                continue(cur + 1, next_acc)
+            }
+        }
+        if neg_off > offset {
+            fail bgit.Error.BadPack { msg: "ofs_delta negative offset underflow" }
+        }
+        let delta_buf = Vec.with_capacity<u8>(size)
+        let _ = try {
+            std.compress.deflate.inflate_zlib_consumed_into(pack[zpos..pack.len], opts, mut delta_buf)?
+        } catch { _ => fail bgit.Error.BadPack { msg: "inflate ofs_delta at $offset failed" } }
+        let base_entry = read_at_mapped(pack, offset - neg_off, mut cache, true)?
+        match move base_entry {
+            .Raw { type_code, data: base_data } => {
+                let applied = apply_delta(base_data.view_of(), delta_buf.view_of())?
+                if cache_result && applied.len() <= 262144 {
+                    if cache.len() >= 256 { cache.clear() }
+                    cache.insert(offset, CachedRaw { type_code, data: applied.clone() })
+                }
+                return .Raw { type_code, data: move applied }
+            }
+            .RefDelta { base_oid, deltas } => {
+                let chain = move deltas
+                chain.push(move delta_buf)
+                return .RefDelta { base_oid, deltas: move chain }
+            }
+        }
+    }
+
+    if obj_type == 7u8 {
+        let base_oid = bgit.oid.Oid.from_slice(pack, pos)?
+        let zpos = pos + 20
+        let delta_buf = Vec.with_capacity<u8>(size)
+        let _ = try {
+            std.compress.deflate.inflate_zlib_consumed_into(pack[zpos..pack.len], opts, mut delta_buf)?
+        } catch { _ => fail bgit.Error.BadPack { msg: "inflate ref_delta at $offset failed" } }
+        let deltas: Vec<Vec<u8>> = []
+        deltas.push(move delta_buf)
+        return .RefDelta { base_oid, deltas: move deltas }
+    }
+
+    fail bgit.Error.BadPack { msg: "unknown pack object type $obj_type at $offset" }
+}
+
+/// Read an object at `offset` directly from the zero-copy mmap'd `.pack` (with delta-base caching).
+pub fn PackFile.read_at(mut p: PackFile, offset: u64) -> PackEntry needs { std.sys.Fs } fails { bgit.Error } {
+    read_at_mapped(p.pack.view_of(), offset, mut p.delta_cache, false)?
+}
+
+test "apply_delta copy and insert" {
+    let base = std.bytes.of_str("hello world")
+    let delta: Vec<u8> = [
+        11u8, 11u8,
+        0x90u8, 6u8,
+        5u8, 98u8, 108u8, 111u8, 111u8, 100u8,
+    ]
+    let out = apply_delta(base.view_of(), delta.view_of())?
+    let s = std.text.from_utf8(out)?
+    assert s == "hello blood"
+}

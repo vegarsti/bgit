@@ -1,0 +1,806 @@
+namespace bgit.diff_cmd
+
+@derive(Copy, Eq, Show)
+pub enum DiffMode {
+    Patch
+    Stat
+    NameOnly
+    NameStatus
+}
+
+pub struct DiffOpts {
+    pub cached: bool
+    pub mode: DiffMode
+    pub rev_a: Option<str>
+    pub rev_b: Option<str>
+    pub paths: Vec<str> = []
+    pub color: bool = false
+}
+
+pub struct FileChange {
+    pub path: str
+    pub status: str // "A", "M", "D"
+    pub old_mode: u32
+    pub new_mode: u32
+    pub old_oid: bgit.oid.Oid
+    pub new_oid: bgit.oid.Oid
+    pub old_bytes: Vec<u8>
+    pub new_bytes: Vec<u8>
+}
+
+pub fn is_binary(data: [u8]) -> bool {
+    let limit = if data.len < 8192 { data.len } else { 8192 }
+    for i in 0..limit {
+        if data[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn find_hunk_context(old_bytes: [u8], old_start_1based: u64) -> str {
+    if old_start_1based <= 1u64 || old_bytes.len == 0u64 { return "" }
+    // Collect line start offsets up to old_start_1based - 1
+    let line_starts: Vec<u64> = [0u64]
+    for i in 0..old_bytes.len {
+        if old_bytes[i] == 10u8 {
+            line_starts.push(i + 1u64)
+            if line_starts.len() >= old_start_1based { break }
+        }
+    }
+    let last_idx = if old_start_1based >= 2u64 && old_start_1based - 2u64 < line_starts.len() {
+        old_start_1based - 2u64
+    } else if line_starts.len() >= 2u64 {
+        line_starts.len() - 2u64
+    } else {
+        return ""
+    }
+    // Scan upward for the nearest line starting with a letter, '_', or '$' (Git's default xfuncname!)
+    let idx = last_idx
+    loop () {
+        let s = line_starts[idx]
+        if s < old_bytes.len {
+            let c = old_bytes[s]
+            let is_alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 36u8
+            if is_alpha {
+                let e = s
+                while e < old_bytes.len && old_bytes[e] != 10u8 && old_bytes[e] != 13u8 {
+                    e = e + 1u64
+                }
+                let raw = try { std.text.from_utf8_slice(old_bytes[s..e])? } catch { _ => "" }
+                let trimmed = raw.trim()
+                if trimmed.len() > 80u64 {
+                    return trimmed[0..80].clone()
+                }
+                return trimmed
+            }
+        }
+        if idx == 0u64 { break }
+        idx = idx - 1u64
+        continue()
+    }
+    ""
+}
+
+priv fn parse_hunk_old_start(line: [u8]) -> u64 {
+    // Expects "@@ -<num>..."
+    if line.len < 5u64 || line[0] != 64u8 || line[1] != 64u8 || line[2] != 32u8 || line[3] != 45u8 {
+        return 0u64
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 4u64
+    while i < line.len && line[i] >= 48u8 && line[i] <= 57u8 {
+        acc = acc * 10u64 + (line[i] - 48u8).to_u64()
+        i = i + 1u64
+    }
+    acc
+}
+
+priv fn emit_unified_patch(
+    old_bytes: [u8],
+    uni: [u8],
+    color: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let pos: u64 = 0u64
+    while pos < uni.len {
+        let nl = pos
+        while nl < uni.len && uni[nl] != 10u8 { nl = nl + 1u64 }
+        let has_nl = nl < uni.len
+        let line = uni[pos..nl]
+
+        if line.len >= 4u64 && line[0] == 64u8 && line[1] == 64u8 && line[2] == 32u8 {
+            // Hunk header `@@ -a,b +c,d @@` -> attach context header if missing
+            let old_start = parse_hunk_old_start(line)
+            let ctx = find_hunk_context(old_bytes, old_start)
+            if color { out.push_str("\x1b[36m") }
+            out.push_bytes(line)
+            if color { out.push_str("\x1b[m") }
+            if !ctx.is_empty() {
+                out.push_byte(32u8)
+                out.push_str(ctx)
+            }
+        } else if line.len >= 4u64 && ((line[0] == 45u8 && line[1] == 45u8 && line[2] == 45u8 && line[3] == 32u8)
+            || (line[0] == 43u8 && line[1] == 43u8 && line[2] == 43u8 && line[3] == 32u8))
+        {
+            if color { out.push_str("\x1b[1m") }
+            out.push_bytes(line)
+            if color { out.push_str("\x1b[m") }
+        } else if line.len >= 1u64 && line[0] == 45u8 {
+            if color { out.push_str("\x1b[31m") }
+            out.push_bytes(line)
+            if color { out.push_str("\x1b[m") }
+        } else if line.len >= 1u64 && line[0] == 43u8 {
+            if color { out.push_str("\x1b[32m") }
+            out.push_bytes(line)
+            if color { out.push_str("\x1b[m") }
+        } else {
+            out.push_bytes(line)
+        }
+        if has_nl { out.push_byte(10u8) }
+        pos = if has_nl { nl + 1u64 } else { uni.len }
+    }
+}
+
+priv fn format_one_patch(c: FileChange, color: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if color { out.push_str("\x1b[1m") }
+    out.push_str("diff --git a/${c.path} b/${c.path}")
+    if color { out.push_str("\x1b[m") }
+    out.push_byte(10u8)
+    if c.status == "A" {
+        if color { out.push_str("\x1b[1m") }
+        out.push_str("new file mode ${bgit.object.format_mode(c.new_mode)}")
+        if color { out.push_str("\x1b[m") }
+        out.push_byte(10u8)
+    } else if c.status == "D" {
+        if color { out.push_str("\x1b[1m") }
+        out.push_str("deleted file mode ${bgit.object.format_mode(c.old_mode)}")
+        if color { out.push_str("\x1b[m") }
+        out.push_byte(10u8)
+    } else if c.old_mode != c.new_mode && c.old_mode != 0u32 && c.new_mode != 0u32 {
+        if color { out.push_str("\x1b[1m") }
+        out.push_str("old mode ${bgit.object.format_mode(c.old_mode)}\nnew mode ${bgit.object.format_mode(c.new_mode)}")
+        if color { out.push_str("\x1b[m") }
+        out.push_byte(10u8)
+    }
+    let old_s = c.old_oid.short(9)
+    let new_s = c.new_oid.short(9)
+    if color { out.push_str("\x1b[1m") }
+    if c.status == "M" && c.old_mode == c.new_mode && c.new_mode != 0u32 {
+        out.push_str("index $old_s..$new_s ${bgit.object.format_mode(c.new_mode)}")
+    } else {
+        out.push_str("index $old_s..$new_s")
+    }
+    if color { out.push_str("\x1b[m") }
+    out.push_byte(10u8)
+
+    if is_binary(c.old_bytes.view_of()) || is_binary(c.new_bytes.view_of()) {
+        let la = if c.status == "A" { "/dev/null" } else { "a/${c.path}" }
+        let lb = if c.status == "D" { "/dev/null" } else { "b/${c.path}" }
+        out.push_str("Binary files $la and $lb differ\n")
+    } else {
+        let la = if c.status == "A" { "/dev/null" } else { "a/${c.path}" }
+        let lb = if c.status == "D" { "/dev/null" } else { "b/${c.path}" }
+        let uni = diff.format_unified(c.old_bytes.view_of(), c.new_bytes.view_of(), la, lb, 3)
+        emit_unified_patch(c.old_bytes.view_of(), uni.view_of(), color, mut out)
+    }
+    move out
+}
+
+pub fn format_changes_par(changes: [FileChange], mode: DiffMode, color: bool) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    if mode == .Patch && changes.len >= 4u64 {
+        let parts = std.tasks.par_map(changes, |c| format_one_patch(c, color))
+        let total: u64 = 0u64
+        for p in parts { total = total + p.len() }
+        let out = std.bytes.Bytes.with_capacity(total)
+        for p in parts { out.push_bytes(p.view_of()) }
+        return move out
+    }
+    format_changes_styled(changes, mode, color)
+}
+
+pub fn format_changes(changes: [FileChange], mode: DiffMode) -> std.bytes.Bytes {
+    format_changes_styled(changes, mode, false)
+}
+
+pub fn format_changes_styled(changes: [FileChange], mode: DiffMode, color: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if mode == .NameOnly {
+        for c in changes {
+            out.push_str("${c.path}\n")
+        }
+        return move out
+    }
+    if mode == .NameStatus {
+        for c in changes {
+            out.push_str("${c.status}\t${c.path}\n")
+        }
+        return move out
+    }
+    if mode == .Stat {
+        let max_path: u64 = 0u64
+        for c in changes {
+            if c.path.len() > max_path { max_path = c.path.len() }
+        }
+        let total_ins: u64 = 0
+        let total_del: u64 = 0
+        for c in changes {
+            out.push_byte(32u8)
+            out.push_str(c.path)
+            let pad = max_path - c.path.len()
+            for _ in 0..pad { out.push_byte(32u8) }
+            if is_binary(c.old_bytes.view_of()) || is_binary(c.new_bytes.view_of()) {
+                out.push_str(" | Bin ${c.old_bytes.len()} -> ${c.new_bytes.len()} bytes\n")
+            } else {
+                let edits = diff.diff_lines(c.old_bytes.view_of(), c.new_bytes.view_of())
+                let st = diff.stats(edits.view_of())
+                let ins = st.added
+                let del = st.deleted
+                total_ins = total_ins + ins
+                total_del = total_del + del
+                let tot = ins + del
+                let max_bar: u64 = 40
+                let plus_n = if tot <= max_bar { ins } else { (ins * max_bar) / tot }
+                let minus_n = if tot <= max_bar { del } else { (del * max_bar) / tot }
+                out.push_str(" | $tot ")
+                if plus_n > 0 {
+                    if color { out.push_str("\x1b[32m") }
+                    for _ in 0..plus_n { out.push_byte(43u8) }
+                    if color { out.push_str("\x1b[m") }
+                }
+                if minus_n > 0 {
+                    if color { out.push_str("\x1b[31m") }
+                    for _ in 0..minus_n { out.push_byte(45u8) }
+                    if color { out.push_str("\x1b[m") }
+                }
+                out.push_byte(10u8)
+            }
+        }
+        let n = changes.len
+        if n > 0 {
+            let fword = if n == 1 { "file" } else { "files" }
+            out.push_str(" $n $fword changed")
+            if total_ins > 0 {
+                let iw = if total_ins == 1 { "insertion(+)" } else { "insertions(+)" }
+                out.push_str(", $total_ins $iw")
+            }
+            if total_del > 0 {
+                let dw = if total_del == 1 { "deletion(-)" } else { "deletions(-)" }
+                out.push_str(", $total_del $dw")
+            }
+            out.push_byte(10u8)
+        }
+        return move out
+    }
+
+    // Unified patch mode
+    for c in changes {
+        let p = format_one_patch(c, color)
+        out.push_bytes(p.view_of())
+    }
+    move out
+}
+
+priv fn load_blob_bytes(
+    mut store: bgit.object.ObjectStore,
+    mode: u32,
+    oid: bgit.oid.Oid,
+    load_blobs: bool,
+) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Error } {
+    if !load_blobs { return [] }
+    if mode == 0o160000u32 {
+        return std.bytes.of_str("Subproject commit ${oid.to_hex()}\n")
+    }
+    store.read(oid)?.data
+}
+
+priv fn diff_tree_rec(
+    mut store: bgit.object.ObjectStore,
+    old_tree: Option<bgit.oid.Oid>,
+    new_tree: Option<bgit.oid.Oid>,
+    prefix: str,
+    load_blobs: bool,
+    mut changes: Vec<FileChange>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    if old_tree == new_tree { return }
+
+    let old_map = Map.new<str, bgit.object.TreeEntry>()
+    let new_map = Map.new<str, bgit.object.TreeEntry>()
+    let name_set = Set.new<str>()
+
+    if old_tree is .Some(toid) {
+        let raw = store.read(toid)?
+        if raw.kind != .Tree {
+            fail bgit.Error.BadObject { msg: "expected tree, got ${raw.kind.name()}" }
+        }
+        let entries = bgit.object.parse_tree(raw.data.view_of())?
+        for e in move entries {
+            let _ = name_set.insert(e.name.clone())
+            old_map.insert(e.name.clone(), move e)
+        }
+    }
+    if new_tree is .Some(toid) {
+        let raw = store.read(toid)?
+        if raw.kind != .Tree {
+            fail bgit.Error.BadObject { msg: "expected tree, got ${raw.kind.name()}" }
+        }
+        let entries = bgit.object.parse_tree(raw.data.view_of())?
+        for e in move entries {
+            let _ = name_set.insert(e.name.clone())
+            new_map.insert(e.name.clone(), move e)
+        }
+    }
+
+    let ordered: Vec<(str, bool)> = []
+    for n in name_set.items_view() {
+        let is_d = match (old_map.lookup(n), new_map.lookup(n)) {
+            (.Some(oe), .Some(ne)) => oe.is_dir() && ne.is_dir()
+            (.Some(oe), .None) => oe.is_dir()
+            (.None, .Some(ne)) => ne.is_dir()
+            (.None, .None) => false
+        }
+        ordered.push((n.clone(), is_d))
+    }
+    ordered.sort_by { a, b =>
+        let (an, ad) = a
+        let (bn, bd) = b
+        let al = an.len()
+        let bl = bn.len()
+        let alen = if ad { al + 1 } else { al }
+        let blen = if bd { bl + 1 } else { bl }
+        let min_l = if alen < blen { alen } else { blen }
+        let res: std.Ordering = .Equal
+        for k in 0..min_l {
+            let ac = if k < al { an.byte(k) } else { 47u8 }
+            let bc = if k < bl { bn.byte(k) } else { 47u8 }
+            if ac < bc { res = .Less; break }
+            if ac > bc { res = .Greater; break }
+        }
+        if res == .Equal {
+            if alen < blen { .Less } else if alen > blen { .Greater } else { .Equal }
+        } else {
+            res
+        }
+    }
+
+    for pair in ordered {
+        let (name, _) = pair
+        let full = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+        let old_opt = old_map.lookup(name)
+        let new_opt = new_map.lookup(name)
+        match (old_opt, new_opt) {
+            (.Some(oe), .Some(ne)) => {
+                if oe.oid == ne.oid && oe.mode == ne.mode { continue }
+                if oe.is_dir() && ne.is_dir() {
+                    diff_tree_rec(mut store, .Some(oe.oid), .Some(ne.oid), full, load_blobs, mut changes)?
+                } else if oe.is_dir() && !ne.is_dir() {
+                    diff_tree_rec(mut store, .Some(oe.oid), .None, full.clone(), load_blobs, mut changes)?
+                    let new_bytes = load_blob_bytes(mut store, ne.mode, ne.oid, load_blobs)?
+                    changes.push(FileChange {
+                        path: move full,
+                        status: "A",
+                        old_mode: 0u32,
+                        new_mode: ne.mode,
+                        old_oid: bgit.oid.Oid.zero(),
+                        new_oid: ne.oid,
+                        old_bytes: [],
+                        new_bytes: move new_bytes,
+                    })
+                } else if !oe.is_dir() && ne.is_dir() {
+                    let old_bytes = load_blob_bytes(mut store, oe.mode, oe.oid, load_blobs)?
+                    changes.push(FileChange {
+                        path: full.clone(),
+                        status: "D",
+                        old_mode: oe.mode,
+                        new_mode: 0u32,
+                        old_oid: oe.oid,
+                        new_oid: bgit.oid.Oid.zero(),
+                        old_bytes: move old_bytes,
+                        new_bytes: [],
+                    })
+                    diff_tree_rec(mut store, .None, .Some(ne.oid), full, load_blobs, mut changes)?
+                } else {
+                    let old_bytes = load_blob_bytes(mut store, oe.mode, oe.oid, load_blobs)?
+                    let new_bytes = load_blob_bytes(mut store, ne.mode, ne.oid, load_blobs)?
+                    changes.push(FileChange {
+                        path: move full,
+                        status: "M",
+                        old_mode: oe.mode,
+                        new_mode: ne.mode,
+                        old_oid: oe.oid,
+                        new_oid: ne.oid,
+                        old_bytes: move old_bytes,
+                        new_bytes: move new_bytes,
+                    })
+                }
+            }
+            (.None, .Some(ne)) => {
+                if ne.is_dir() {
+                    diff_tree_rec(mut store, .None, .Some(ne.oid), full, load_blobs, mut changes)?
+                } else {
+                    let new_bytes = load_blob_bytes(mut store, ne.mode, ne.oid, load_blobs)?
+                    changes.push(FileChange {
+                        path: move full,
+                        status: "A",
+                        old_mode: 0u32,
+                        new_mode: ne.mode,
+                        old_oid: bgit.oid.Oid.zero(),
+                        new_oid: ne.oid,
+                        old_bytes: [],
+                        new_bytes: move new_bytes,
+                    })
+                }
+            }
+            (.Some(oe), .None) => {
+                if oe.is_dir() {
+                    diff_tree_rec(mut store, .Some(oe.oid), .None, full, load_blobs, mut changes)?
+                } else {
+                    let old_bytes = load_blob_bytes(mut store, oe.mode, oe.oid, load_blobs)?
+                    changes.push(FileChange {
+                        path: move full,
+                        status: "D",
+                        old_mode: oe.mode,
+                        new_mode: 0u32,
+                        old_oid: oe.oid,
+                        new_oid: bgit.oid.Oid.zero(),
+                        old_bytes: move old_bytes,
+                        new_bytes: [],
+                    })
+                }
+            }
+            (.None, .None) => {}
+        }
+    }
+}
+
+/// Recursively diff two tree OIDs, skipping any unchanged subtrees in O(1).
+pub fn diff_tree_oids(
+    mut store: bgit.object.ObjectStore,
+    old_tree: Option<bgit.oid.Oid>,
+    new_tree: Option<bgit.oid.Oid>,
+    load_blobs: bool,
+) -> Vec<FileChange> needs { std.sys.Fs } fails { bgit.Error } {
+    let changes: Vec<FileChange> = []
+    diff_tree_rec(mut store, old_tree, new_tree, "", load_blobs, mut changes)?
+    move changes
+}
+
+/// Diff two flattened trees (e.g. commit vs parent, or revA vs revB).
+pub fn diff_trees(
+    mut store: bgit.object.ObjectStore,
+    old_tree: Map<str, bgit.object.FlatEntry>,
+    new_tree: Map<str, bgit.object.FlatEntry>,
+) -> Vec<FileChange> needs { std.sys.Fs } fails { bgit.Error } {
+    let path_set = Set.new<str>()
+    for k in old_tree.keys_view() { let _ = path_set.insert(k.clone()) }
+    for k in new_tree.keys_view() { let _ = path_set.insert(k.clone()) }
+    let paths: Vec<str> = []
+    for p in path_set.items_view() { paths.push(p.clone()) }
+    paths.sort()
+
+    let changes: Vec<FileChange> = []
+    for path in paths {
+        let old_opt = old_tree.lookup(path)
+        let new_opt = new_tree.lookup(path)
+        match (old_opt, new_opt) {
+            (.Some(oe), .Some(ne)) => {
+                if oe.oid == ne.oid && oe.mode == ne.mode { continue }
+                let old_bytes = if oe.mode == 0o160000u32 {
+                    std.bytes.of_str("Subproject commit ${oe.oid.to_hex()}\n")
+                } else {
+                    store.read(oe.oid)?.data
+                }
+                let new_bytes = if ne.mode == 0o160000u32 {
+                    std.bytes.of_str("Subproject commit ${ne.oid.to_hex()}\n")
+                } else {
+                    store.read(ne.oid)?.data
+                }
+                changes.push(FileChange {
+                    path: path.clone(),
+                    status: "M",
+                    old_mode: oe.mode,
+                    new_mode: ne.mode,
+                    old_oid: oe.oid,
+                    new_oid: ne.oid,
+                    old_bytes: move old_bytes,
+                    new_bytes: move new_bytes,
+                })
+            }
+            (.None, .Some(ne)) => {
+                let new_bytes = if ne.mode == 0o160000u32 {
+                    std.bytes.of_str("Subproject commit ${ne.oid.to_hex()}\n")
+                } else {
+                    store.read(ne.oid)?.data
+                }
+                changes.push(FileChange {
+                    path: path.clone(),
+                    status: "A",
+                    old_mode: 0u32,
+                    new_mode: ne.mode,
+                    old_oid: bgit.oid.Oid.zero(),
+                    new_oid: ne.oid,
+                    old_bytes: [],
+                    new_bytes: move new_bytes,
+                })
+            }
+            (.Some(oe), .None) => {
+                let old_bytes = if oe.mode == 0o160000u32 {
+                    std.bytes.of_str("Subproject commit ${oe.oid.to_hex()}\n")
+                } else {
+                    store.read(oe.oid)?.data
+                }
+                changes.push(FileChange {
+                    path: path.clone(),
+                    status: "D",
+                    old_mode: oe.mode,
+                    new_mode: 0u32,
+                    old_oid: oe.oid,
+                    new_oid: bgit.oid.Oid.zero(),
+                    old_bytes: move old_bytes,
+                    new_bytes: [],
+                })
+            }
+            (.None, .None) => {}
+        }
+    }
+    move changes
+}
+
+priv fn read_worktree_entry(full_path: str) -> Option<(u32, Vec<u8>)> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(full_path)? } catch { _ => return .None }
+    if st.kind == .Symlink {
+        let target = try { std.sys.Fs.read_link(full_path)? } catch { _ => return .None }
+        return .Some((0o120000u32, std.bytes.of_str(target)))
+    }
+    if st.kind == .File {
+        let data = try { std.sys.Fs.read(full_path)? } catch { _ => return .None }
+        let is_exec = (st.mode & 0o111u16) != 0u16
+        let mode: u32 = if is_exec { 0o100755u32 } else { 0o100644u32 }
+        return .Some((mode, move data))
+    }
+    .None
+}
+
+/// Diff index against working tree (`bgit diff`) using parallel statting.
+pub fn diff_index_worktree(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    load_blobs: bool,
+) -> Vec<FileChange> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Error } {
+    let entries = bgit.index.read_index(r.git_dir)?
+    let n = entries.len()
+    // Parallel stat pass: 0 = clean/skip, 1 = deleted, 2 = needs content check
+    let flags = Vec.with_capacity<u8>(n)
+    for _ in 0..n { flags.push(0u8) }
+    if n > 0u64 {
+        let chunk_len: u64 = 64u64
+        std.tasks.par_for_chunks_mut(mut flags, chunk_len, |chunk_idx, mut chunk| {
+            let base = chunk_idx * chunk_len
+            for k in 0..chunk.len {
+                let e = entries[base + k]
+                if e.stage != 0u8 || e.mode == 0o160000u32 { continue }
+                let full = std.path.join(r.root, e.path)
+                let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full)?) } catch { _ => .None }
+                match st_opt {
+                    .None => { chunk[k] = 1u8 }
+                    .Some(st) => {
+                        if !bgit.status.stat_matches_index(e, st) {
+                            chunk[k] = 2u8
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    let changes: Vec<FileChange> = []
+    for i in 0..n {
+        let fl = flags[i]
+        if fl == 0u8 { continue }
+        let e = entries[i]
+        if fl == 1u8 {
+            let old_bytes = if load_blobs { store.read(e.oid)?.data } else { [] }
+            changes.push(FileChange {
+                path: e.path.clone(),
+                status: "D",
+                old_mode: e.mode,
+                new_mode: 0u32,
+                old_oid: e.oid,
+                new_oid: bgit.oid.Oid.zero(),
+                old_bytes: move old_bytes,
+                new_bytes: [],
+            })
+            continue
+        }
+        let full = std.path.join(r.root, e.path)
+        let wt_opt = read_worktree_entry(full)
+        match wt_opt {
+            .None => {
+                let old_bytes = if load_blobs { store.read(e.oid)?.data } else { [] }
+                changes.push(FileChange {
+                    path: e.path.clone(),
+                    status: "D",
+                    old_mode: e.mode,
+                    new_mode: 0u32,
+                    old_oid: e.oid,
+                    new_oid: bgit.oid.Oid.zero(),
+                    old_bytes: move old_bytes,
+                    new_bytes: [],
+                })
+            }
+            .Some((wt_mode, wt_bytes)) => {
+                let wt_oid = bgit.oid.hash_object("blob", wt_bytes.view_of())
+                if wt_oid == e.oid && wt_mode == e.mode { continue }
+                let old_bytes = if load_blobs { store.read(e.oid)?.data } else { [] }
+                changes.push(FileChange {
+                    path: e.path.clone(),
+                    status: "M",
+                    old_mode: e.mode,
+                    new_mode: wt_mode,
+                    old_oid: e.oid,
+                    new_oid: wt_oid,
+                    old_bytes: move old_bytes,
+                    new_bytes: if load_blobs { move wt_bytes } else { [] },
+                })
+            }
+        }
+    }
+    move changes
+}
+
+/// Diff HEAD tree against index (`bgit diff --cached`), using `.git/index` TREE cache fast path.
+pub fn diff_head_index(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+) -> Vec<FileChange> needs { std.sys.Fs } fails { bgit.Error } {
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    let has_unmerged = false
+    for e in parsed.entries {
+        if e.stage != 0u8 { has_unmerged = true; break }
+    }
+    let head_tree = match r.resolve_ref("HEAD")? {
+        .Some(head_oid) => {
+            let c = bgit.repo.peel_to_commit(mut store, head_oid)?
+            // O(1) fast path: root TREE cache matches HEAD tree -> zero staged diffs!
+            if !has_unmerged {
+                if parsed.cache_tree is .Some(ct) {
+                    if ct.entry_count >= 0 && ct.oid == .Some(c.tree) {
+                        return []
+                    }
+                }
+            }
+            bgit.object.flatten_tree(mut store, c.tree)?
+        }
+        .None => Map.new<str, bgit.object.FlatEntry>()
+    }
+    let idx_map = Map.new<str, bgit.object.FlatEntry>()
+    for e in parsed.entries {
+        if e.stage != 0u8 { continue }
+        idx_map.insert(e.path.clone(), bgit.object.FlatEntry { mode: e.mode, oid: e.oid })
+    }
+    diff_trees(mut store, head_tree, idx_map)?
+}
+
+/// Diff a revision's tree against working tree (`bgit diff <rev>`).
+pub fn diff_rev_worktree(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    rev_spec: str,
+) -> Vec<FileChange> needs { std.sys.Fs } fails { bgit.Error } {
+    let oid = r.resolve_rev(mut store, rev_spec)?
+    let c = bgit.repo.peel_to_commit(mut store, oid)?
+    let old_tree = bgit.object.flatten_tree(mut store, c.tree)?
+    let idx_entries = bgit.index.read_index(r.git_dir)?
+
+    let path_set = Set.new<str>()
+    for k in old_tree.keys_view() { let _ = path_set.insert(k.clone()) }
+    for e in idx_entries {
+        if e.stage == 0u8 { let _ = path_set.insert(e.path.clone()) }
+    }
+    let paths: Vec<str> = []
+    for p in path_set.items_view() { paths.push(p.clone()) }
+    paths.sort()
+
+    let changes: Vec<FileChange> = []
+    for path in paths {
+        let old_opt = old_tree.lookup(path)
+        let full = std.path.join(r.root, path)
+        let wt_opt = read_worktree_entry(full)
+        match (old_opt, wt_opt) {
+            (.Some(oe), .Some((wt_mode, wt_bytes))) => {
+                if oe.mode == 0o160000u32 { continue }
+                let wt_oid = bgit.oid.hash_object("blob", wt_bytes.view_of())
+                if wt_oid == oe.oid && wt_mode == oe.mode { continue }
+                let old_bytes = store.read(oe.oid)?.data
+                changes.push(FileChange {
+                    path: path.clone(),
+                    status: "M",
+                    old_mode: oe.mode,
+                    new_mode: wt_mode,
+                    old_oid: oe.oid,
+                    new_oid: wt_oid,
+                    old_bytes: move old_bytes,
+                    new_bytes: move wt_bytes,
+                })
+            }
+            (.None, .Some((wt_mode, wt_bytes))) => {
+                let wt_oid = bgit.oid.hash_object("blob", wt_bytes.view_of())
+                changes.push(FileChange {
+                    path: path.clone(),
+                    status: "A",
+                    old_mode: 0u32,
+                    new_mode: wt_mode,
+                    old_oid: bgit.oid.Oid.zero(),
+                    new_oid: wt_oid,
+                    old_bytes: [],
+                    new_bytes: move wt_bytes,
+                })
+            }
+            (.Some(oe), .None) => {
+                if oe.mode == 0o160000u32 { continue }
+                let old_bytes = store.read(oe.oid)?.data
+                changes.push(FileChange {
+                    path: path.clone(),
+                    status: "D",
+                    old_mode: oe.mode,
+                    new_mode: 0u32,
+                    old_oid: oe.oid,
+                    new_oid: bgit.oid.Oid.zero(),
+                    old_bytes: move old_bytes,
+                    new_bytes: [],
+                })
+            }
+            (.None, .None) => {}
+        }
+    }
+    move changes
+}
+
+pub fn run(r: bgit.repo.Repo, opts: DiffOpts) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+    let load_blobs = opts.mode == .Patch || opts.mode == .Stat
+    let changes: Vec<FileChange> = match (opts.cached, opts.rev_a, opts.rev_b) {
+        (true, .None, .None) => diff_head_index(r, mut store)?
+        (false, .None, .None) => diff_index_worktree(r, mut store, load_blobs)?
+        (_, .Some(a), .Some(b)) => {
+            let oid_a = r.resolve_rev(mut store, a)?
+            let oid_b = r.resolve_rev(mut store, b)?
+            let ca = bgit.repo.peel_to_commit(mut store, oid_a)?
+            let cb = bgit.repo.peel_to_commit(mut store, oid_b)?
+            diff_tree_oids(mut store, .Some(ca.tree), .Some(cb.tree), load_blobs)?
+        }
+        (_, .Some(spec), .None) => {
+            // Check for `revA..revB` syntax
+            let dots = try { spec.find("..")? } catch { _ => spec.len() }
+            if dots < spec.len() {
+                let a = if dots == 0 { "HEAD" } else { spec[0..dots].clone() }
+                let b = if dots + 2 >= spec.len() { "HEAD" } else { spec[(dots + 2)..spec.len()].clone() }
+                let oid_a = r.resolve_rev(mut store, a)?
+                let oid_b = r.resolve_rev(mut store, b)?
+                let ca = bgit.repo.peel_to_commit(mut store, oid_a)?
+                let cb = bgit.repo.peel_to_commit(mut store, oid_b)?
+                diff_tree_oids(mut store, .Some(ca.tree), .Some(cb.tree), load_blobs)?
+            } else {
+                diff_rev_worktree(r, mut store, spec)?
+            }
+        }
+        _ => diff_index_worktree(r, mut store, load_blobs)?
+    }
+    if opts.paths.len() > 0 {
+        let filtered: Vec<FileChange> = []
+        for c in move changes {
+            let keep = false
+            for p in opts.paths {
+                if p.is_empty() || c.path == p || c.path.starts_with("$p/") {
+                    keep = true
+                    break
+                }
+            }
+            if keep {
+                filtered.push(move c)
+            }
+        }
+        return format_changes_par(filtered.view_of(), opts.mode, opts.color)
+    }
+    format_changes_par(changes.view_of(), opts.mode, opts.color)
+}
