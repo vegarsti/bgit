@@ -105,18 +105,23 @@ priv fn write_stderr_str(s: str) needs { std.sys.Stdio } {
 
 priv fn is_http_remote(r: bgit.repo.Repo, remote_name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
-    let url = cfg.get("remote.$remote_name.url") ?? remote_name
+    let raw_url = cfg.get("remote.$remote_name.url") ?? remote_name
+    let url = bgit.transport.rewrite_url_with_config(cfg, raw_url)
     url.starts_with("http://") || url.starts_with("https://")
 }
 
-priv fn experimental_writes_enabled() -> bool needs { std.sys.Env } {
-    if std.sys.Env.var("BGIT_EXPERIMENTAL_WRITES") is .Some(v) {
-        if v == "1" || v == "true" { return true }
-    }
+priv fn repo_is_shallow(r: bgit.repo.Repo) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(std.path.join(r.common_dir, "shallow"))? } catch { _ => false }
+}
+
+priv fn phase34_enabled() -> bool needs { std.sys.Env } {
     if std.sys.Env.var("BGIT_NO_FALLBACK") is .Some(v) {
         if v == "1" || v == "true" { return true }
     }
-    false
+    if std.sys.Env.var("BGIT_SAFE_MODE") is .Some(v) {
+        if v == "1" || v == "true" { return false }
+    }
+    true
 }
 
 /// Detect `.gitattributes` / `info/attributes` clean/smudge filters (e.g. Git LFS)
@@ -1139,11 +1144,14 @@ priv fn dispatch_ls_remote(start_dir: str, rest: [str]) -> DispatchResult needs 
     }
     if rest.len > 1 { return .Fallback }
     let target = if rest.len == 1 { rest[0].clone() } else { "origin" }
-    let url = try {
+    let cfg = try {
         let r = bgit.repo.Repo.discover(start_dir)?
-        let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
-        cfg.get("remote.$target.url") ?? target.clone()
-    } catch { _ => target.clone() }
+        bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    } catch {
+        _ => bgit.config.GitConfig.load("", "")
+    }
+    let raw_url = cfg.get("remote.$target.url") ?? target.clone()
+    let url = bgit.transport.rewrite_url_with_config(cfg, raw_url)
     let adv = bgit.transport.ls_remote(url)?
     let out = std.bytes.Bytes.new()
     for rf in adv.refs {
@@ -1730,7 +1738,7 @@ priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sy
         return dispatch_init(start_dir, rest)?
     }
     if cmd == "clone" {
-        if !experimental_writes_enabled() { return .Fallback }
+        if !phase34_enabled() { return .Fallback }
         return dispatch_clone(start_dir, rest)?
     }
     if cmd == "ls-remote" {
@@ -1741,9 +1749,9 @@ priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sy
     }
 
     // Check if command is one we handle natively BEFORE discovering repo
-    let is_experimental = cmd == "merge" || cmd == "cherry-pick" || cmd == "rebase"
+    let is_phase34 = cmd == "merge" || cmd == "cherry-pick" || cmd == "rebase"
         || cmd == "fetch" || cmd == "pull" || cmd == "push"
-    if is_experimental && !experimental_writes_enabled() {
+    if is_phase34 && !phase34_enabled() {
         return .Fallback
     }
     let is_native = cmd == "status" || cmd == "diff" || cmd == "log" || cmd == "show"
@@ -1751,7 +1759,7 @@ priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sy
         || cmd == "cat-file" || cmd == "branch" || cmd == "tag"
         || cmd == "add" || cmd == "rm" || cmd == "commit"
         || cmd == "switch" || cmd == "checkout" || cmd == "reset" || cmd == "restore"
-        || cmd == "stash" || cmd == "remote" || is_experimental
+        || cmd == "stash" || cmd == "remote" || is_phase34
     if !is_native {
         // Expand simple non-shell `[alias]` entries from `~/.gitconfig` / `.git/config` natively!
         if depth < 4u64 {
@@ -1786,6 +1794,11 @@ priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sy
         || cmd == "switch" || cmd == "checkout" || cmd == "reset" || cmd == "restore"
         || cmd == "stash" || cmd == "merge" || cmd == "cherry-pick" || cmd == "rebase"
     if mutates_worktree_or_index && repo_has_attr_filters(r) {
+        return .Fallback
+    }
+    // Safety guard: delegate network fetch/pull/push on shallow clones (`.git/shallow`) to system git
+    let is_network_write = cmd == "fetch" || cmd == "pull" || cmd == "push"
+    if is_network_write && repo_is_shallow(r) {
         return .Fallback
     }
 

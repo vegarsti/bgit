@@ -314,7 +314,7 @@ priv fn run_fetch_with_adv(
 ) -> (str, bgit.transport.RefAdvertisement) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Error } {
     let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
     let remote_name = if opts.remote.is_empty() { "origin" } else { opts.remote.clone() }
-    let (url, is_named_remote) = match cfg.get("remote.$remote_name.url") {
+    let (raw_url, is_named_remote) = match cfg.get("remote.$remote_name.url") {
         .Some(u) => (u, true)
         .None => {
             if looks_like_url_or_path(remote_name) {
@@ -324,6 +324,7 @@ priv fn run_fetch_with_adv(
             }
         }
     }
+    let url = bgit.transport.rewrite_url_with_config(cfg, raw_url)
 
     let configured_specs: Vec<Refspec> = []
     if is_named_remote {
@@ -708,7 +709,7 @@ pub fn run_push(
         .Some(pu) => .Some(pu)
         .None => cfg.get("remote.$remote_name.url")
     }
-    let (url, is_named_remote) = match url_opt {
+    let (raw_url, is_named_remote) = match url_opt {
         .Some(u) => (u, true)
         .None => {
             if looks_like_url_or_path(remote_name) {
@@ -718,6 +719,7 @@ pub fn run_push(
             }
         }
     }
+    let url = bgit.transport.rewrite_url_with_config(cfg, raw_url)
 
     let store = r.object_store()
     defer store.close()
@@ -926,108 +928,111 @@ pub fn run_push(
         return "Everything up-to-date\n"
     }
 
-    // Query remote refs via ls_remote
-    let adv = bgit.transport.ls_remote(url)?
-    let remote_map = Map.new<str, bgit.oid.Oid>()
-    let remote_have_set = Set.new<bgit.oid.Oid>()
-    let remote_have_oids: Vec<bgit.oid.Oid> = []
-    for rref in adv.refs {
-        if !rref.oid.is_zero() {
-            remote_map.insert(rref.name.clone(), rref.oid)
-            if remote_have_set.insert(rref.oid) {
-                remote_have_oids.push(rref.oid)
-            }
-        }
-        if rref.peeled is .Some(p) && !p.is_zero() {
-            if remote_have_set.insert(p) {
-                remote_have_oids.push(p)
-            }
-        }
-    }
-
-    // Resolve bare deletes that match a remote tag if not found as a remote branch
-    for i in 0..planned.len() {
-        if planned[i].is_bare_delete && !remote_map.contains(planned[i].remote_ref) {
-            if planned[i].remote_ref.starts_with("refs/heads/") {
-                let short = planned[i].remote_ref[11..planned[i].remote_ref.len()].clone()
-                let tag_cand = "refs/tags/$short"
-                if remote_map.contains(tag_cand) {
-                    planned[i].remote_ref = tag_cand
-                }
-            }
-        }
-    }
-
+    // Single-connection push: read advertisement, plan updates & build pack while connected!
     let updates: Vec<bgit.transport.PushUpdate> = []
     let update_src_map = Map.new<str, str>()
     let update_forced_map = Map.new<str, bool>()
-    let want_oids: Vec<bgit.oid.Oid> = []
 
-    for p in planned {
-        let old_oid = remote_map.lookup(p.remote_ref) ?? bgit.oid.Oid.zero()
-        if old_oid == p.new_oid {
-            if p.new_oid.is_zero() {
-                fail bgit.Error.Usage {
-                    msg: "unable to delete '${shorten_ref(p.remote_ref)}': remote ref does not exist",
-                }
-            }
-            continue
-        }
-
-        let is_forced_non_ff = false
-        if !old_oid.is_zero() && !p.new_oid.is_zero() {
-            let is_ff = try {
-                bgit.merge_engine.is_ancestor(mut store, old_oid, p.new_oid)?
-            } catch {
-                _ => false
-            }
-            if !is_ff {
-                if !p.force {
-                    let src_lbl = shorten_ref(p.local_ref)
-                    let dst_lbl = shorten_ref(p.remote_ref)
-                    fail bgit.Error.Usage {
-                        msg: "! [rejected]        $src_lbl -> $dst_lbl (non-fast-forward)\nerror: failed to push some refs to '$url'",
+    let (statuses, _progress) = bgit.transport.push_with_planner(url) { adv =>
+        try {
+            let remote_map = Map.new<str, bgit.oid.Oid>()
+            let remote_have_set = Set.new<bgit.oid.Oid>()
+            let remote_have_oids: Vec<bgit.oid.Oid> = []
+            for rref in adv.refs {
+                if !rref.oid.is_zero() {
+                    remote_map.insert(rref.name.clone(), rref.oid)
+                    if remote_have_set.insert(rref.oid) {
+                        remote_have_oids.push(rref.oid)
                     }
                 }
-                is_forced_non_ff = true
+                if rref.peeled is .Some(p) && !p.is_zero() {
+                    if remote_have_set.insert(p) {
+                        remote_have_oids.push(p)
+                    }
+                }
+            }
+
+            // Resolve bare deletes that match a remote tag if not found as a remote branch
+            for i in 0..planned.len() {
+                if planned[i].is_bare_delete && !remote_map.contains(planned[i].remote_ref) {
+                    if planned[i].remote_ref.starts_with("refs/heads/") {
+                        let short = planned[i].remote_ref[11..planned[i].remote_ref.len()].clone()
+                        let tag_cand = "refs/tags/$short"
+                        if remote_map.contains(tag_cand) {
+                            planned[i].remote_ref = tag_cand
+                        }
+                    }
+                }
+            }
+
+            let want_oids: Vec<bgit.oid.Oid> = []
+            for p in planned {
+                let old_oid = remote_map.lookup(p.remote_ref) ?? bgit.oid.Oid.zero()
+                if old_oid == p.new_oid {
+                    if p.new_oid.is_zero() {
+                        fail bgit.Error.Usage {
+                            msg: "unable to delete '${shorten_ref(p.remote_ref)}': remote ref does not exist",
+                        }
+                    }
+                    continue
+                }
+
+                let is_forced_non_ff = false
+                if !old_oid.is_zero() && !p.new_oid.is_zero() {
+                    let is_ff = try {
+                        bgit.merge_engine.is_ancestor(mut store, old_oid, p.new_oid)?
+                    } catch {
+                        _ => false
+                    }
+                    if !is_ff {
+                        if !p.force {
+                            let src_lbl = shorten_ref(p.local_ref)
+                            let dst_lbl = shorten_ref(p.remote_ref)
+                            fail bgit.Error.Usage {
+                                msg: "! [rejected]        $src_lbl -> $dst_lbl (non-fast-forward)\nerror: failed to push some refs to '$url'",
+                            }
+                        }
+                        is_forced_non_ff = true
+                    }
+                }
+
+                update_src_map.insert(p.remote_ref.clone(), shorten_ref(p.local_ref))
+                update_forced_map.insert(p.remote_ref.clone(), is_forced_non_ff)
+                updates.push(bgit.transport.PushUpdate {
+                    ref_name: p.remote_ref.clone(),
+                    old_oid,
+                    new_oid: p.new_oid,
+                })
+                if !p.new_oid.is_zero() {
+                    want_oids.push(p.new_oid)
+                }
+            }
+
+            if updates.len() == 0u64 {
+                ([], [])
+            } else {
+                let pack_bytes: Vec<u8> = if want_oids.len() > 0u64 {
+                    let send_oids = bgit.pack_write.collect_objects_to_send(
+                        mut store,
+                        want_oids.view_of(),
+                        remote_have_oids.view_of(),
+                    )?
+                    bgit.pack_write.build_pack_v2(mut store, send_oids.view_of())?
+                } else {
+                    []
+                }
+                (updates.clone(), move pack_bytes)
             }
         }
-
-        update_src_map.insert(p.remote_ref.clone(), shorten_ref(p.local_ref))
-        update_forced_map.insert(p.remote_ref.clone(), is_forced_non_ff)
-        updates.push(bgit.transport.PushUpdate {
-            ref_name: p.remote_ref.clone(),
-            old_oid,
-            new_oid: p.new_oid,
-        })
-        if !p.new_oid.is_zero() {
-            want_oids.push(p.new_oid)
-        }
-    }
+    }?
 
     if updates.len() == 0u64 {
-        if opts.set_upstream && is_named_remote {
+        let auto_setup = cfg.get_bool("push.autosetupremote") == .Some(true)
+        if (opts.set_upstream || auto_setup) && is_named_remote {
             apply_set_upstream_for(r, remote_name, planned.view_of(), .None)?
         }
         return "Everything up-to-date\n"
     }
-
-    let pack_bytes: Vec<u8> = if want_oids.len() > 0u64 {
-        let send_oids = bgit.pack_write.collect_objects_to_send(
-            mut store,
-            want_oids.view_of(),
-            remote_have_oids.view_of(),
-        )?
-        bgit.pack_write.build_pack_v2(mut store, send_oids.view_of())?
-    } else {
-        []
-    }
-
-    let (statuses, _progress) = bgit.transport.push_pack(
-        url,
-        updates.view_of(),
-        pack_bytes.view_of(),
-    )?
 
     let status_map = Map.new<str, bgit.transport.PushRefStatus>()
     for st in statuses {
@@ -1259,8 +1264,10 @@ pub fn run_clone(
         }
     }
 
-    // Resolve relative local clone URLs against cwd so [remote "origin"] stays valid after cd
-    let clone_url = match bgit.transport.parse_remote_url(opts.url) {
+    // Apply global `[url "..."] insteadOf` rules, then resolve relative local clone URLs against cwd
+    let global_cfg = bgit.config.GitConfig.load("", "")
+    let rewritten_url = bgit.transport.rewrite_url_with_config(global_cfg, opts.url)
+    let clone_url = match bgit.transport.parse_remote_url(rewritten_url) {
         .Local { path } => {
             let abs_p = if path.starts_with("/") {
                 std.path.normalize(path)
@@ -1269,7 +1276,7 @@ pub fn run_clone(
             }
             try { std.sys.Fs.resolve(abs_p)? } catch { _ => abs_p }
         }
-        _ => opts.url.clone()
+        _ => rewritten_url
     }
 
     let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {

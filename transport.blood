@@ -67,6 +67,29 @@ priv fn parse_ssh_authority(auth: str) -> (str, Option<str>) {
     }
 }
 
+/// Rewrite a remote URL using `[url "<base>"] insteadOf = <prefix>` rules from GitConfig
+/// (longest matching prefix wins, matching Git).
+pub fn rewrite_url_with_config(cfg: bgit.config.GitConfig, raw_url: str) -> str {
+    let best_prefix_len: u64 = 0u64
+    let best_base = ""
+    for k in cfg.entries.keys_view() {
+        if k.starts_with("url.") && k.ends_with(".insteadof") && k.len() > 14u64 {
+            let base = k[4..(k.len() - 10u64)].clone()
+            if cfg.entries.lookup(k) is .Some(prefix) {
+                if !prefix.is_empty() && raw_url.starts_with(prefix) && prefix.len() > best_prefix_len {
+                    best_prefix_len = prefix.len()
+                    best_base = base
+                }
+            }
+        }
+    }
+    if best_prefix_len > 0u64 {
+        let rest = raw_url[best_prefix_len..raw_url.len()].clone()
+        return "${best_base}${rest}"
+    }
+    raw_url.clone()
+}
+
 pub fn parse_remote_url(raw: str) -> RemoteUrl {
     if raw.starts_with("http://") || raw.starts_with("https://") {
         return .Http { url: raw.clone() }
@@ -1006,6 +1029,102 @@ priv fn push_child_exchange(
         use_sideband,
     )?
     (move statuses, move progress, err_text)
+}
+
+priv fn push_child_plan_exchange(
+    mut child: std.sys.IoChild,
+    plan_fn: (RefAdvertisement) -> Result<(Vec<PushUpdate>, Vec<u8>), bgit.Error>,
+) -> (Vec<PushRefStatus>, str, str) needs { std.sys.Process } fails { bgit.Error } {
+    let (adv, leftover) = read_adv_from_child(mut child, "git-receive-pack")?
+    let (updates, pack_bytes) = match plan_fn(adv) {
+        .Ok(pair) => move pair
+        .Err(e) => fail e
+    }
+    if updates.len() == 0u64 {
+        let flush_buf = std.bytes.Bytes.with_capacity(4)
+        bgit.pktline.push_flush(mut flush_buf)
+        let _ = try child.write_all(flush_buf.view_of())
+        child.close_stdin()
+        let err_text = drain_child_stderr(mut child)
+        return ([], "", err_text)
+    }
+    let (req_bytes, want_report, use_sideband) = build_receive_pack_request(adv, updates.view_of(), pack_bytes.view_of())
+    write_child_all(mut child, req_bytes.view_of(), "git-receive-pack")?
+    child.close_stdin()
+
+    let resp_buf = std.bytes.Bytes.with_capacity(leftover.len() + 1024u64)
+    if leftover.len() > 0u64 {
+        resp_buf.push_bytes(leftover.view_of())
+    }
+    drain_child_stdout(mut child, mut resp_buf, "git-receive-pack")?
+    let err_text = drain_child_stderr(mut child)
+
+    let (statuses, progress) = parse_receive_pack_response(
+        resp_buf.view_of(),
+        updates.view_of(),
+        want_report,
+        use_sideband,
+    )?
+    (move statuses, move progress, err_text)
+}
+
+/// Single-connection push: advertises refs, invokes `plan_fn(adv)` while connected,
+/// and sends the pack over the SAME SSH/local pipe (halving GitHub SSH push latency!).
+pub fn push_with_planner(
+    url: str,
+    plan_fn: (RefAdvertisement) -> Result<(Vec<PushUpdate>, Vec<u8>), bgit.Error>,
+) -> (Vec<PushRefStatus>, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bgit.Error } {
+    let parsed = parse_remote_url(url)
+    match parsed {
+        .Http { url: http_url } => {
+            let adv = http_get_adv(http_url, "git-receive-pack")?
+            let (updates, pack_bytes) = match plan_fn(adv) {
+                .Ok(pair) => move pair
+                .Err(e) => fail e
+            }
+            if updates.len() == 0u64 {
+                return ([], "")
+            }
+            let (req_bytes, want_report, use_sideband) = build_receive_pack_request(adv, updates.view_of(), pack_bytes.view_of())
+            let base = clean_http_url(http_url)
+            let resp = curl_post_bytes(
+                "${base}/git-receive-pack",
+                "application/x-git-receive-pack-request",
+                "application/x-git-receive-pack-result",
+                req_bytes.view_of(),
+            )?
+            parse_receive_pack_response(resp.view_of(), updates.view_of(), want_report, use_sideband)?
+        }
+        _ => {
+            let cmd = build_service_command(parsed, "git-receive-pack")?
+            let child = spawn_service(cmd, "git-receive-pack")?
+            let res = try push_child_plan_exchange(mut child, plan_fn)
+            match move res {
+                .Ok((statuses, progress, err_text)) => {
+                    let exit = try {
+                        std.sys.IoChild.close_exit(move child)?
+                    } catch {
+                        e => fail bgit.Error.Io { msg: "wait git-receive-pack: $e" }
+                    }
+                    let any_ng = false
+                    for s in statuses {
+                        if !s.ok {
+                            any_ng = true
+                            break
+                        }
+                    }
+                    if !any_ng {
+                        check_exit_ok(exit, "git-receive-pack", err_text)?
+                    }
+                    (move statuses, move progress)
+                }
+                .Err(e) => {
+                    std.sys.IoChild.abort(move child)
+                    fail e
+                }
+            }
+        }
+    }
 }
 
 pub fn push_pack(

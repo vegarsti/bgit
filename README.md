@@ -22,10 +22,11 @@ A fast Git implementation written in [Blood](https://github.com/anomalyco/blood)
 
 ## Safety Defaults & Environment Variables
 
-By default, read-only commands and local write commands (`init`, `add`, `rm`, `commit`, `switch`, `checkout`, `restore`, `reset`, `branch`, `tag`, `stash`, `remote`, `ls-remote`) run natively, while `merge`, `rebase`, `cherry-pick`, `fetch`, `pull`, `push`, and `clone` delegate to system `git` until opted in:
+All 30 native commands across Phases 1–4 run natively by default, with automatic fallback to system `git` for repos using `.gitattributes` filters (Git LFS), SHA-256 object format, `reftable`, shallow network negotiation (`.git/shallow`), or unsupported flags/commands:
 
-- `BGIT_EXPERIMENTAL_WRITES=1` — enable native Phase 3 & Phase 4 (`merge`, `rebase`, `cherry-pick`, `fetch`, `pull`, `push`, `clone`).
-- `BGIT_NO_FALLBACK=1` — disable fallback and fail if a command/flag isn't handled natively (also enables Phase 3 & 4).
+- `BGIT_SAFE_MODE=1` — delegate `merge`, `rebase`, `cherry-pick`, `fetch`, `pull`, `push`, and `clone` to system `git`.
+- `BGIT_NO_FALLBACK=1` — disable fallback and fail if a command/flag isn't handled natively.
+- `BGIT_LOG_FALLBACKS=0` — disable appending fallback commands to `~/.cache/bgit/fallbacks.log`.
 - `BGIT_REAL_GIT=/path/to/git` — override which system `git` binary fallback invokes.
 
 ## Build & Test
