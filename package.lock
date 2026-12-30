@@ -11,5 +11,14 @@ Lock {
       allow_ffi: true
       allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"]
     }
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4e403bb44039226f861fe18384b2f20dc3f049853fe9547b1a1c4ae54596886c"
+      path: "pkg/regex"
+    }
   ]
 }

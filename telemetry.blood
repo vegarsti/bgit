@@ -1,0 +1,364 @@
+namespace bgit.telemetry
+
+priv const MAX_LOG_BYTES: u64 = 2_000_000u64
+priv const TOP_LIMIT: u64 = 20u64
+
+priv struct CountRow {
+    key: str
+    count: u64
+}
+
+pub fn log_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return .Some(std.path.join(xdg, "bgit/fallbacks.log"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return .Some(std.path.join(home, ".cache/bgit/fallbacks.log"))
+        }
+    }
+    .None
+}
+
+priv fn sanitize_field(s: str) -> str {
+    let needs_clean = for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 9u8 || c == 10u8 || c == 13u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_clean {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 9u8 || c == 10u8 || c == 13u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn join_sanitized_args(args: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..args.len {
+        if i > 0u64 {
+            out.push_byte(32u8)
+        }
+        out.push_str(sanitize_field(args[i]))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn extract_cmd_and_flag(args: [str]) -> Option<(str, str)> {
+    let idx: u64 = 0u64
+    loop () {
+        if idx >= args.len { break }
+        let a = args[idx]
+        if a == "-C" || a == "-c" {
+            idx = idx + 2u64
+            continue()
+        }
+        if a == "--no-pager" || a == "-P" {
+            idx = idx + 1u64
+            continue()
+        }
+        if (a.starts_with("-C") || a.starts_with("-c")) && a.len() > 2u64 {
+            idx = idx + 1u64
+            continue()
+        }
+        break
+    }
+    if idx >= args.len {
+        return .None
+    }
+    let cmd = sanitize_field(args[idx])
+    let flag = ""
+    for k in (idx + 1u64)..args.len {
+        let a = args[k]
+        if a == "--" {
+            break
+        }
+        if a.starts_with("-") && a.len() > 1u64 {
+            if a.starts_with("--") {
+                let eq = try { a.find("=")? } catch { _ => a.len() }
+                if eq > 2u64 && eq < a.len() {
+                    flag = sanitize_field(a[0..eq].clone())
+                } else {
+                    flag = sanitize_field(a)
+                }
+            } else {
+                flag = sanitize_field(a)
+            }
+            break
+        }
+    }
+    .Some((move cmd, move flag))
+}
+
+pub fn record_fallback(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if std.sys.Env.var("BGIT_LOG_FALLBACKS") is .Some(v) {
+        if v == "0" || v == "false" {
+            return
+        }
+    }
+    if args.len == 0u64 {
+        return
+    }
+    let .Some(path) = log_path() else { return }
+    let .Some((cmd, flag)) = extract_cmd_and_flag(args) else { return }
+
+    let over_limit = try {
+        let st = std.sys.Fs.stat(path)?
+        st.len > MAX_LOG_BYTES
+    } catch { _ => false }
+    if over_limit {
+        let _ = try std.sys.Fs.remove(path)
+    }
+
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() && dir != "/" {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+    }
+
+    let now = std.sys.Clock.wall()
+    let epoch_s: i64 = now.ns / 1_000_000_000i64
+    let joined = join_sanitized_args(args)
+
+    let line = std.bytes.Bytes.with_capacity(64u64 + joined.len())
+    line.push_i64(epoch_s)
+    line.push_byte(9u8)
+    line.push_str(cmd)
+    line.push_byte(9u8)
+    line.push_str(flag)
+    line.push_byte(9u8)
+    line.push_str(joined)
+    line.push_byte(10u8)
+
+    let fd = try {
+        std.sys.Fs.open(path, .Append)?
+    } catch { _ => return }
+    let _ = try std.sys.Fs.write_all(fd, line.view_of())
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn sorted_rows(m: Map<str, u64>) -> Vec<CountRow> {
+    let rows = Vec.with_capacity<CountRow>(m.len())
+    m.for_each(|k, v| {
+        rows.push(CountRow { key: k.clone(), count: v })
+    })
+    rows.sort_by(|a, b| {
+        if a.count > b.count {
+            .Less
+        } else if a.count < b.count {
+            .Greater
+        } else if a.key < b.key {
+            .Less
+        } else if a.key > b.key {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    move rows
+}
+
+priv fn push_padded_u64(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let tmp = std.bytes.Bytes.with_capacity(20u64)
+    tmp.push_u64(v)
+    let len = tmp.len()
+    if len < width {
+        for _ in 0..(width - len) {
+            out.push_byte(32u8)
+        }
+    }
+    out.push_bytes(tmp.view_of())
+}
+
+pub fn format_fallback_stats() -> str needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = log_path() else {
+        return "No fallbacks recorded yet.\n"
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch { _ => return "No fallbacks recorded yet.\n" }
+
+    let total: u64 = 0u64
+    let cmd_counts = Map.new<str, u64>()
+    let pair_counts = Map.new<str, u64>()
+
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() < 2u64 { continue }
+        let cmd = parts[1]
+        if cmd.is_empty() { continue }
+        total = total + 1u64
+        let prev_cmd = cmd_counts.lookup(cmd) ?? 0u64
+        cmd_counts.insert(cmd.clone(), prev_cmd + 1u64)
+        if parts.len() >= 3u64 {
+            let flag = parts[2]
+            if !flag.is_empty() {
+                let pair_key = "$cmd $flag"
+                let prev_pair = pair_counts.lookup(pair_key) ?? 0u64
+                pair_counts.insert(move pair_key, prev_pair + 1u64)
+            }
+        }
+    }
+
+    if total == 0u64 {
+        return "No fallbacks recorded yet.\n"
+    }
+
+    let cmds = sorted_rows(cmd_counts)
+    let pairs = sorted_rows(pair_counts)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("Total fallbacks: ")
+    out.push_u64(total)
+    out.push_str("\n\nTop fallback commands:\n")
+    let cmd_cap = if cmds.len() < TOP_LIMIT { cmds.len() } else { TOP_LIMIT }
+    for i in 0..cmd_cap {
+        let row = cmds[i]
+        push_padded_u64(mut out, row.count, 6u64)
+        out.push_str("  ")
+        out.push_str(row.key)
+        out.push_byte(10u8)
+    }
+
+    if pairs.len() > 0u64 {
+        out.push_str("\nTop command + flag pairs:\n")
+        let pair_cap = if pairs.len() < TOP_LIMIT { pairs.len() } else { TOP_LIMIT }
+        for i in 0..pair_cap {
+            let row = pairs[i]
+            push_padded_u64(mut out, row.count, 6u64)
+            out.push_str("  ")
+            out.push_str(row.key)
+            out.push_byte(10u8)
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+pub fn clear_fallbacks() -> str needs { std.sys.Fs, std.sys.Env } {
+    if log_path() is .Some(path) {
+        let _ = try std.sys.Fs.remove(path)
+    }
+    "Cleared fallback log.\n"
+}
+
+test "telemetry log path resolution with XDG and HOME" {
+    provide { std.sys.Env.Test } {
+        assert log_path() == .None
+
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        assert log_path() == .Some("/home/ada/.cache/bgit/fallbacks.log")
+
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/var/cache/ada")
+        assert log_path() == .Some("/var/cache/ada/bgit/fallbacks.log")
+
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "")
+        assert log_path() == .Some("/home/ada/.cache/bgit/fallbacks.log")
+    }
+}
+
+test "telemetry record, parse, stats, and clear" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+
+        assert format_fallback_stats() == "No fallbacks recorded yet.\n"
+
+        // Empty args are skipped
+        let empty: Vec<str> = []
+        record_fallback(empty.view_of())
+        assert format_fallback_stats() == "No fallbacks recorded yet.\n"
+
+        // Leading global flags skipped; subcommand and first flag extracted
+        let a1: Vec<str> = ["-C", "/repo", "--no-pager", "-c", "color.ui=always", "log", "--graph", "--oneline"]
+        record_fallback(a1.view_of())
+
+        let a2: Vec<str> = ["-P", "log", "--graph", "-n", "10"]
+        record_fallback(a2.view_of())
+
+        let a3: Vec<str> = ["add", "--patch", "foo\tbar\nbaz"]
+        record_fallback(a3.view_of())
+
+        let a4: Vec<str> = ["blame", "main.blood"]
+        record_fallback(a4.view_of())
+
+        // Disabled via BGIT_LOG_FALLBACKS
+        std.sys.Env.Test.set("BGIT_LOG_FALLBACKS", "0")
+        let a5: Vec<str> = ["bisect", "start"]
+        record_fallback(a5.view_of())
+        std.sys.Env.Test.set("BGIT_LOG_FALLBACKS", "false")
+        record_fallback(a5.view_of())
+        std.sys.Env.Test.unset("BGIT_LOG_FALLBACKS")
+
+        // Verify raw sanitized log lines
+        let raw = std.sys.Fs.read_text("/cache/bgit/fallbacks.log")?
+        let lines = raw.lines()
+        assert lines.len() == 4u64
+        assert lines[0] == "0\tlog\t--graph\t-C /repo --no-pager -c color.ui=always log --graph --oneline"
+        assert lines[1] == "0\tlog\t--graph\t-P log --graph -n 10"
+        assert lines[2] == "0\tadd\t--patch\tadd --patch foo bar baz"
+        assert lines[3] == "0\tblame\t\tblame main.blood"
+
+        let report = format_fallback_stats()
+        assert report.contains("Total fallbacks: 4\n")
+        assert report.contains("     2  log\n")
+        assert report.contains("     1  add\n")
+        assert report.contains("     1  blame\n")
+        assert report.contains("     2  log --graph\n")
+        assert report.contains("     1  add --patch\n")
+        assert !report.contains("bisect")
+
+        assert clear_fallbacks() == "Cleared fallback log.\n"
+        assert format_fallback_stats() == "No fallbacks recorded yet.\n"
+    }
+}
+
+test "telemetry log rotation above 2MB" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        std.sys.Fs.make_dir_all("/home/ada/.cache/bgit")?
+        let big = Vec.filled<u8>(2_000_001u64, 65u8)
+        std.sys.Fs.write("/home/ada/.cache/bgit/fallbacks.log", big)?
+
+        let a: Vec<str> = ["rebase", "-i", "HEAD~3"]
+        record_fallback(a.view_of())
+
+        let raw = std.sys.Fs.read_text("/home/ada/.cache/bgit/fallbacks.log")?
+        assert raw == "0\trebase\t-i\trebase -i HEAD~3\n"
+    }
+}
+
+test "telemetry stats top 20 cap and ordering" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+
+        for i in 0..25u64 {
+            let cmd = if i < 10u64 { "cmd0$i" } else { "cmd$i" }
+            let a: Vec<str> = [cmd, "--flag=val"]
+            record_fallback(a.view_of())
+        }
+        // Bump cmd24 to count 3 so it must rank #1
+        let top_a: Vec<str> = ["cmd24", "--flag=other"]
+        record_fallback(top_a.view_of())
+        record_fallback(top_a.view_of())
+
+        let report = format_fallback_stats()
+        assert report.contains("Total fallbacks: 27\n")
+        assert report.contains("     3  cmd24\n")
+        assert report.contains("     3  cmd24 --flag\n")
+        // cmd23 should be excluded by the top-20 cap (25 distinct commands, cmd24 is #1, cmd00..cmd18 are #2..#20)
+        assert !report.contains("cmd23")
+    }
+}

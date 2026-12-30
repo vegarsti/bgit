@@ -1,0 +1,532 @@
+namespace bgit.grep_cmd
+
+pub struct GrepOpts {
+    pub pattern: str
+    pub fixed: bool
+    pub ignore_case: bool
+    pub word_regexp: bool
+    pub extended: bool
+    pub line_number: bool
+    pub files_with_matches: bool
+    pub count: bool
+    pub rev: Option<str>
+    pub paths: Vec<str>
+    pub color: bool
+}
+
+pub struct GrepResult {
+    pub output: std.bytes.Bytes
+    pub matched: bool
+}
+
+@derive(Copy)
+priv struct FormatOpts {
+    pub line_number: bool
+    pub files_with_matches: bool
+    pub count: bool
+    pub color: bool
+}
+
+priv struct TreeBlob {
+    pub path: str
+    pub data: Vec<u8>
+}
+
+priv struct FileGrepOut {
+    pub matched: bool
+    pub output: std.bytes.Bytes
+}
+
+priv fn is_regex_meta(b: u8) -> bool {
+    // . ^ $ * + ? ( ) [ ] { } | \
+    b == 46u8 || b == 94u8 || b == 36u8 || b == 42u8 || b == 43u8 || b == 63u8
+        || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8
+        || b == 125u8 || b == 124u8 || b == 92u8
+}
+
+priv fn escape_regex_literal(pat: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(pat.len() + 8u64)
+    for i in 0..pat.len() {
+        let b = pat.byte(i)
+        if is_regex_meta(b) {
+            out.push_byte(92u8) // '\\'
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? pat.clone()
+}
+
+priv fn compile_pattern(opts: GrepOpts) -> regex.Matcher fails { bgit.Error } {
+    let body = if opts.fixed {
+        escape_regex_literal(opts.pattern)
+    } else {
+        opts.pattern.clone()
+    }
+    // Always enable multiline `(?m)` so `^`/`$` match line boundaries consistently in both the
+    // whole-file pre-check and per-line scan (zero overhead when the pattern has no `^`/`$`).
+    let pat = if opts.ignore_case {
+        "(?im)$body"
+    } else {
+        "(?m)$body"
+    }
+    let compile_opts = regex.CompileOptions {
+        unicode: true,
+        ucp: false,
+        word: opts.word_regexp,
+        budget: .Runtime,
+        longest: false,
+        dialect: .Default,
+    }
+    try {
+        regex.Matcher.compile(pat, compile_opts)?
+    } catch {
+        regex.Refused { why, .. } => fail bgit.Error.Usage {
+            msg: "invalid grep pattern '${opts.pattern}': $why",
+        }
+    }
+}
+
+priv fn normalize_path_filter(p: str) -> str {
+    let cur = p.clone()
+    while cur.starts_with("./") {
+        cur = cur[2..cur.len()].clone()
+    }
+    while cur.ends_with("/") {
+        cur = cur[0..(cur.len() - 1u64)].clone()
+    }
+    if cur == "." { return "" }
+    cur
+}
+
+priv fn path_matches_filters(path: str, filters: [str]) -> bool {
+    if filters.len == 0u64 { return true }
+    for f in filters {
+        if f.is_empty() || path == f || path.starts_with("$f/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn emit_colored_line(
+    m: regex.Matcher,
+    mut scratch: regex.Scratch,
+    display_path: str,
+    lineno: u64,
+    show_lineno: bool,
+    line: [u8],
+    first_sp: regex.Span,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("\x1b[35m")
+    out.push_str(display_path)
+    out.push_str("\x1b[m\x1b[36m:\x1b[m")
+    if show_lineno {
+        out.push_str("\x1b[32m")
+        out.push_u64(lineno)
+        out.push_str("\x1b[m\x1b[36m:\x1b[m")
+    }
+    let cursor: u64 = 0u64
+    let cur_sp: Option<regex.Span> = .Some(first_sp)
+    loop () {
+        let .Some(sp) = cur_sp else { break }
+        if sp.lo > cursor {
+            out.push_bytes(line[cursor..sp.lo])
+        }
+        if sp.hi > sp.lo {
+            out.push_str("\x1b[1;31m")
+            out.push_bytes(line[sp.lo..sp.hi])
+            out.push_str("\x1b[m")
+            cursor = sp.hi
+            if cursor >= line.len {
+                break
+            }
+            cur_sp = m.find_bytes_at_scratch(line, cursor, mut scratch)
+        } else if sp.lo < line.len {
+            // Zero-length match: emit one byte and advance to prevent infinite loop
+            out.push_byte(line[sp.lo])
+            cursor = sp.lo + 1u64
+            if cursor >= line.len {
+                break
+            }
+            cur_sp = m.find_bytes_at_scratch(line, cursor, mut scratch)
+        } else {
+            cursor = line.len
+            break
+        }
+        continue()
+    }
+    if cursor < line.len {
+        out.push_bytes(line[cursor..line.len])
+    }
+    out.push_byte(10u8)
+}
+
+priv fn search_file_bytes(
+    m: regex.Matcher,
+    data: [u8],
+    display_path: str,
+    fmt: FormatOpts,
+) -> FileGrepOut {
+    if data.len == 0u64 || bgit.diff_cmd.is_binary(data) {
+        return FileGrepOut { matched: false, output: std.bytes.Bytes.new() }
+    }
+    let scratch = m.scratch()
+    // Fast whole-file pre-check: skip line splitting entirely when the file has no match
+    if !m.is_match_bytes_at_scratch(data, 0u64, mut scratch) {
+        return FileGrepOut { matched: false, output: std.bytes.Bytes.new() }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let match_count: u64 = 0u64
+    let lineno: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while pos < data.len {
+        let nl = std.bytes.find_byte(data, pos, data.len, 10u8)
+        let line = data[pos..nl]
+        lineno = lineno + 1u64
+
+        if fmt.files_with_matches {
+            if m.is_match_bytes_at_scratch(line, 0u64, mut scratch) {
+                if fmt.color {
+                    out.push_str("\x1b[35m")
+                    out.push_str(display_path)
+                    out.push_str("\x1b[m\n")
+                } else {
+                    out.push_str(display_path)
+                    out.push_byte(10u8)
+                }
+                return FileGrepOut { matched: true, output: move out }
+            }
+        } else if fmt.count {
+            if m.is_match_bytes_at_scratch(line, 0u64, mut scratch) {
+                match_count = match_count + 1u64
+            }
+        } else if fmt.color {
+            if m.find_bytes_at_scratch(line, 0u64, mut scratch) is .Some(first_sp) {
+                match_count = match_count + 1u64
+                emit_colored_line(
+                    m,
+                    mut scratch,
+                    display_path,
+                    lineno,
+                    fmt.line_number,
+                    line,
+                    first_sp,
+                    mut out,
+                )
+            }
+        } else {
+            if m.is_match_bytes_at_scratch(line, 0u64, mut scratch) {
+                match_count = match_count + 1u64
+                out.push_str(display_path)
+                out.push_byte(58u8) // ':'
+                if fmt.line_number {
+                    out.push_u64(lineno)
+                    out.push_byte(58u8)
+                }
+                out.push_bytes(line)
+                out.push_byte(10u8)
+            }
+        }
+
+        pos = if nl < data.len { nl + 1u64 } else { data.len }
+    }
+
+    if fmt.count && match_count > 0u64 {
+        if fmt.color {
+            out.push_str("\x1b[35m")
+            out.push_str(display_path)
+            out.push_str("\x1b[m\x1b[36m:\x1b[m")
+            out.push_u64(match_count)
+            out.push_byte(10u8)
+        } else {
+            out.push_str(display_path)
+            out.push_byte(58u8)
+            out.push_u64(match_count)
+            out.push_byte(10u8)
+        }
+    }
+
+    FileGrepOut { matched: match_count > 0u64, output: move out }
+}
+
+priv fn merge_parts(move parts: Vec<FileGrepOut>) -> GrepResult {
+    let total: u64 = 0u64
+    let matched = false
+    for p in parts {
+        if p.matched { matched = true }
+        total = total + p.output.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for p in parts {
+        if p.output.len() > 0u64 {
+            out.push_bytes(p.output.view_of())
+        }
+    }
+    GrepResult { output: move out, matched }
+}
+
+pub fn run(r: bgit.repo.Repo, opts: GrepOpts) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Error } {
+    let m = compile_pattern(opts)?
+    let fmt = FormatOpts {
+        line_number: opts.line_number,
+        files_with_matches: opts.files_with_matches,
+        count: opts.count,
+        color: opts.color,
+    }
+
+    let filters: Vec<str> = []
+    for p in opts.paths {
+        filters.push(normalize_path_filter(p))
+    }
+
+    if opts.rev is .Some(rev_spec) {
+        let rev_label = rev_spec.clone()
+        let store = r.object_store()
+        defer store.close()
+
+        let oid = r.resolve_rev(mut store, rev_label)?
+        let raw = store.read(oid)?
+        let tree_oid = match raw.kind {
+            .Commit => bgit.object.parse_commit(oid, raw.data.view_of())?.tree
+            .Tree => oid
+            .Tag => bgit.repo.peel_to_commit(mut store, oid)?.tree
+            .Blob => fail bgit.Error.BadRev { spec: rev_label.clone() }
+        }
+        let flat = bgit.object.flatten_tree(mut store, tree_oid)?
+        let paths: Vec<str> = []
+        for k in flat.keys_view() {
+            if path_matches_filters(k, filters.view_of()) {
+                paths.push(k.clone())
+            }
+        }
+        paths.sort()
+        if paths.len() == 0u64 {
+            return GrepResult { output: std.bytes.Bytes.new(), matched: false }
+        }
+
+        let blobs = Vec.with_capacity<TreeBlob>(paths.len())
+        for p in paths {
+            let .Some(fe) = flat.lookup(p) else { continue }
+            if fe.mode == 0o160000u32 { continue }
+            let blob_raw = store.read(fe.oid)?
+            let bgit.object.RawObject { kind: _, data: blob_data } = move blob_raw
+            blobs.push(TreeBlob { path: p.clone(), data: move blob_data })
+        }
+        if blobs.len() == 0u64 {
+            return GrepResult { output: std.bytes.Bytes.new(), matched: false }
+        }
+
+        let parts = std.tasks.par_map(blobs.view_of(), |b| {
+            let display_path = "$rev_label:${b.path}"
+            search_file_bytes(m, b.data.view_of(), display_path, fmt)
+        })
+        return merge_parts(move parts)
+    }
+
+    // Worktree grep: tracked stage-0 paths from `.git/index`
+    let entries = bgit.index.read_index(r.git_dir)?
+    let paths: Vec<str> = []
+    for e in entries {
+        if e.stage != 0u8 || e.mode == 0o160000u32 { continue }
+        if path_matches_filters(e.path, filters.view_of()) {
+            paths.push(e.path.clone())
+        }
+    }
+    paths.sort()
+    if paths.len() == 0u64 {
+        return GrepResult { output: std.bytes.Bytes.new(), matched: false }
+    }
+
+    let root = r.root.clone()
+    let parts = std.tasks.par_map(paths.view_of(), |rel_path| {
+        let full = std.path.join(root, rel_path)
+        let data_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full)?) } catch { _ => .None }
+        match move data_opt {
+            .Some(data) => search_file_bytes(m, data.view_of(), rel_path, fmt)
+            .None => FileGrepOut { matched: false, output: std.bytes.Bytes.new() }
+        }
+    })
+    merge_parts(move parts)
+}
+
+// --- Unit tests ---
+
+priv fn make_grep_repo(root: str) -> bgit.repo.Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = std.path.join(root, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    bgit.repo.Repo {
+        root: root.clone(),
+        git_dir: git_dir.clone(),
+        common_dir: git_dir,
+    }
+}
+
+priv fn default_grep_opts(pattern: str) -> GrepOpts {
+    GrepOpts {
+        pattern: pattern.clone(),
+        fixed: false,
+        ignore_case: false,
+        word_regexp: false,
+        extended: false,
+        line_number: false,
+        files_with_matches: false,
+        count: false,
+        rev: .None,
+        paths: [],
+        color: false,
+    }
+}
+
+priv fn commit_files_and_stage(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    files: [(str, Vec<u8>)],
+    parents: [bgit.oid.Oid],
+    ts: i64,
+    msg: str,
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let entries: Vec<bgit.index.IndexEntry> = []
+    for i in 0..files.len {
+        let rel = files[i].0
+        let data = files[i].1.view_of()
+        let blob_oid = store.write(.Blob, data)?
+        let st = bgit.worktree_ops.write_worktree_entry(r.root, rel, 0o100644u32, data)?
+        entries.push(bgit.worktree_ops.index_entry_from_stat(rel, 0o100644u32, blob_oid, st, data.len))
+    }
+    bgit.index.sort_index_entries(mut entries)
+    let (tree_oid, ct) = bgit.index.build_tree_from_index(mut store, entries.view_of(), .None)?
+    bgit.index.write_index(r.git_dir, entries.view_of(), .Some(move ct))?
+    let id = bgit.object.Identity { name: "Ada", email: "ada@ex.org", timestamp: ts, tz: "+0000" }
+    let commit_raw = bgit.object.format_commit_bytes(tree_oid, parents, id, id, msg)
+    store.write(.Commit, commit_raw.view_of())?
+}
+
+test "grep worktree basic, -n, -i, -F, -w, -l, -c, binary skip, and color" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let r = make_grep_repo("/grep_wt")?
+        let store = r.object_store()
+        defer store.close()
+
+        let bin_buf = std.bytes.Bytes.new()
+        bin_buf.push_str("foo")
+        bin_buf.push_byte(0u8)
+        bin_buf.push_str("foo\n")
+        let bin_vec = std.bytes.Bytes.into_vec(move bin_buf)
+
+        let files: Vec<(str, Vec<u8>)> = [
+            ("README.md", std.bytes.of_str("Hello World\nfoobar line\n")),
+            ("bin.dat", move bin_vec),
+            ("src/app.txt", std.bytes.of_str("foo bar foo\nFOO baz\na.b[0]+(c)\n")),
+        ]
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c1 = commit_files_and_stage(r, mut store, files.view_of(), no_p.view_of(), 100i64, "c1\n")?
+        std.sys.write_text("/grep_wt/.git/refs/heads/main", "${c1.to_hex()}\n")?
+
+        // Basic grep skips binary file bin.dat
+        let res1 = run(r, default_grep_opts("foo"))?
+        assert res1.matched
+        assert res1.output.to_str()? == "README.md:foobar line\nsrc/app.txt:foo bar foo\n"
+
+        // No matches -> matched == false
+        let res_none = run(r, default_grep_opts("does_not_exist"))?
+        assert !res_none.matched
+        assert res_none.output.to_str()? == ""
+
+        // -n line numbers
+        let o_n = default_grep_opts("foo")
+        o_n.line_number = true
+        assert run(r, o_n)?.output.to_str()? == "README.md:2:foobar line\nsrc/app.txt:1:foo bar foo\n"
+
+        // -i case-insensitive
+        let o_i = default_grep_opts("foo")
+        o_i.ignore_case = true
+        o_i.line_number = true
+        assert run(r, o_i)?.output.to_str()? == "README.md:2:foobar line\nsrc/app.txt:1:foo bar foo\nsrc/app.txt:2:FOO baz\n"
+
+        // -w word boundary excludes "foobar"
+        let o_w = default_grep_opts("foo")
+        o_w.word_regexp = true
+        assert run(r, o_w)?.output.to_str()? == "src/app.txt:foo bar foo\n"
+
+        // -F fixed string escapes regex metacharacters
+        let o_f = default_grep_opts("a.b[0]+(c)")
+        o_f.fixed = true
+        assert run(r, o_f)?.output.to_str()? == "src/app.txt:a.b[0]+(c)\n"
+
+        // -l files with matches
+        let o_l = default_grep_opts("foo")
+        o_l.files_with_matches = true
+        assert run(r, o_l)?.output.to_str()? == "README.md\nsrc/app.txt\n"
+
+        // -c count matching lines per file
+        let o_c = default_grep_opts("foo")
+        o_c.ignore_case = true
+        o_c.count = true
+        assert run(r, o_c)?.output.to_str()? == "README.md:1\nsrc/app.txt:2\n"
+
+        // Path filter restricts to src/
+        let o_p = default_grep_opts("foo")
+        o_p.paths = ["src"]
+        assert run(r, o_p)?.output.to_str()? == "src/app.txt:foo bar foo\n"
+
+        // Color output highlights path (magenta), lineno (green), and both matched spans (bold red)
+        let o_col = default_grep_opts("foo")
+        o_col.line_number = true
+        o_col.color = true
+        o_col.paths = ["src/app.txt"]
+        assert run(r, o_col)?.output.to_str()? == "\x1b[35msrc/app.txt\x1b[m\x1b[36m:\x1b[m\x1b[32m1\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo\x1b[m bar \x1b[1;31mfoo\x1b[m\n"
+    }
+}
+
+test "grep <rev> searches historical commit tree with rev prefix" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let r = make_grep_repo("/grep_rev")?
+        let store = r.object_store()
+        defer store.close()
+
+        let no_p: Vec<bgit.oid.Oid> = []
+        let f1: Vec<(str, Vec<u8>)> = [
+            ("notes.txt", std.bytes.of_str("alpha old_token\nbeta\n")),
+            ("dir/sub.txt", std.bytes.of_str("old_token here\n")),
+        ]
+        let c1 = commit_files_and_stage(r, mut store, f1.view_of(), no_p.view_of(), 100i64, "c1\n")?
+
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let f2: Vec<(str, Vec<u8>)> = [
+            ("notes.txt", std.bytes.of_str("alpha new_token\nbeta\n")),
+            ("dir/sub.txt", std.bytes.of_str("nothing\n")),
+        ]
+        let c2 = commit_files_and_stage(r, mut store, f2.view_of(), p1.view_of(), 200i64, "c2\n")?
+        std.sys.write_text("/grep_rev/.git/refs/heads/main", "${c2.to_hex()}\n")?
+
+        // Worktree no longer has old_token
+        let wt_res = run(r, default_grep_opts("old_token"))?
+        assert !wt_res.matched
+
+        // Searching HEAD~1 finds both files with "HEAD~1:" prefix
+        let o_rev = default_grep_opts("old_token")
+        o_rev.rev = .Some("HEAD~1")
+        o_rev.line_number = true
+        let r1 = run(r, o_rev)?
+        assert r1.matched
+        assert r1.output.to_str()? == "HEAD~1:dir/sub.txt:1:old_token here\nHEAD~1:notes.txt:1:alpha old_token\n"
+
+        // -l with <rev>
+        let o_rev_l = default_grep_opts("old_token")
+        o_rev_l.rev = .Some("HEAD~1")
+        o_rev_l.files_with_matches = true
+        o_rev_l.paths = ["dir"]
+        assert run(r, o_rev_l)?.output.to_str()? == "HEAD~1:dir/sub.txt\n"
+
+        // -c with <rev>
+        let o_rev_c = default_grep_opts("old_token")
+        o_rev_c.rev = .Some("HEAD~1")
+        o_rev_c.count = true
+        assert run(r, o_rev_c)?.output.to_str()? == "HEAD~1:dir/sub.txt:1\nHEAD~1:notes.txt:1\n"
+    }
+}

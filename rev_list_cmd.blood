@@ -1,0 +1,629 @@
+namespace bgit.rev_list_cmd
+
+pub struct RevListOpts {
+    pub revs: Vec<str>
+    pub count: bool
+    pub limit: Option<u64>
+    pub first_parent: bool
+    pub reverse: bool
+    pub parents: bool
+    pub no_merges: bool
+    pub left_right: bool
+}
+
+priv const SIDE_LEFT: u8 = 1u8
+priv const SIDE_RIGHT: u8 = 2u8
+
+priv struct FrontierItem {
+    pub commit: bgit.object.CommitLight
+    pub seq: u64
+}
+
+priv struct CollectedCommit {
+    pub oid: bgit.oid.Oid
+    pub parents: Vec<bgit.oid.Oid>
+    pub commit_ts: i64
+    pub side: u8
+}
+
+priv fn peel_commit_light(
+    mut store: bgit.object.ObjectStore,
+    oid: bgit.oid.Oid,
+) -> bgit.object.CommitLight needs { std.sys.Fs } fails { bgit.Error } {
+    loop (cur: bgit.oid.Oid = oid, depth: u64 = 0u64) {
+        if depth > 16u64 {
+            fail bgit.Error.BadObject { msg: "tag peel depth exceeded" }
+        }
+        let raw = store.read(cur)?
+        match raw.kind {
+            .Commit => return bgit.object.parse_commit_light(cur, raw.data.view_of())?
+            .Tag => {
+                let tag = bgit.object.parse_tag(cur, raw.data.view_of())?
+                continue(tag.target, depth + 1u64)
+            }
+            _ => fail bgit.Error.BadObject {
+                msg: "expected commit, got ${raw.kind.name()} for ${cur.to_hex()}",
+            }
+        }
+    }
+}
+
+/// O(distance) bidirectional paint-down finding all lowest common ancestors (merge bases)
+/// of `a_oid` and `b_oid`, used for `A...B` symmetric difference exclusion.
+priv fn find_merge_bases(
+    mut store: bgit.object.ObjectStore,
+    a_oid: bgit.oid.Oid,
+    b_oid: bgit.oid.Oid,
+) -> Vec<bgit.oid.Oid> needs { std.sys.Fs } fails { bgit.Error } {
+    let a_commit = peel_commit_light(mut store, a_oid)?
+    let b_commit = peel_commit_light(mut store, b_oid)?
+    if a_commit.oid == b_commit.oid {
+        return [a_commit.oid]
+    }
+
+    // Bitmask: 1 = reachable from a, 2 = reachable from b, 4 = STALE
+    let flags = Map.new<bgit.oid.Oid, u8>()
+    let in_frontier = Set.new<bgit.oid.Oid>()
+    let frontier: Vec<FrontierItem> = []
+    let candidates: Vec<bgit.oid.Oid> = []
+    let next_seq: u64 = 0u64
+
+    flags.insert(a_commit.oid, 1u8)
+    flags.insert(b_commit.oid, 2u8)
+    let _ = in_frontier.insert(a_commit.oid)
+    let _ = in_frontier.insert(b_commit.oid)
+    frontier.push(FrontierItem { commit: move a_commit, seq: next_seq })
+    next_seq = next_seq + 1u64
+    frontier.push(FrontierItem { commit: move b_commit, seq: next_seq })
+    next_seq = next_seq + 1u64
+
+    while frontier.len() > 0u64 {
+        let has_non_stale = false
+        let best_idx: u64 = 0u64
+        let best_ts: i64 = frontier[0].commit.commit_ts
+        let best_seq: u64 = frontier[0].seq
+        for i in 0..frontier.len() {
+            let item = frontier[i]
+            let f = flags.lookup(item.commit.oid) ?? 0u8
+            if (f & 4u8) == 0u8 {
+                has_non_stale = true
+            }
+            if item.commit.commit_ts > best_ts || (item.commit.commit_ts == best_ts && item.seq < best_seq) {
+                best_ts = item.commit.commit_ts
+                best_seq = item.seq
+                best_idx = i
+            }
+        }
+        if !has_non_stale { break }
+
+        let last_idx = frontier.len() - 1u64
+        let cur = if best_idx == last_idx {
+            try { frontier.pop()? } catch { _ => break }
+        } else {
+            let last = try { frontier.pop()? } catch { _ => break }
+            let picked = frontier[best_idx].clone()
+            frontier[best_idx] = move last
+            move picked
+        }
+        let cur_oid = cur.commit.oid
+        let _ = in_frontier.remove(cur_oid)
+
+        let f = flags.lookup(cur_oid) ?? 0u8
+        let prop_f = f
+        if (f & 3u8) == 3u8 && (f & 4u8) == 0u8 {
+            candidates.push(cur_oid)
+            prop_f = f | 4u8
+        }
+
+        for p_oid in cur.commit.parents {
+            let old_pf = flags.lookup(p_oid) ?? 0u8
+            let new_pf = old_pf | prop_f
+            if new_pf != old_pf {
+                flags.insert(p_oid, new_pf)
+                if !in_frontier.contains(p_oid) {
+                    let _ = in_frontier.insert(p_oid)
+                    let pc = peel_commit_light(mut store, p_oid)?
+                    frontier.push(FrontierItem { commit: move pc, seq: next_seq })
+                    next_seq = next_seq + 1u64
+                }
+            }
+        }
+    }
+
+    let out: Vec<bgit.oid.Oid> = []
+    for c_oid in candidates {
+        let cf = flags.lookup(c_oid) ?? 0u8
+        if (cf & 4u8) == 0u8 {
+            out.push(c_oid)
+        }
+    }
+    move out
+}
+
+priv fn format_count(count: u64, left_count: u64, right_count: u64, left_right: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    if left_right {
+        out.push_u64(left_count)
+        out.push_byte(9u8) // '\t'
+        out.push_u64(right_count)
+        out.push_byte(10u8)
+    } else {
+        out.push_u64(count)
+        out.push_byte(10u8)
+    }
+    move out
+}
+
+priv fn load_shallow_commits(common_dir: str) -> Set<bgit.oid.Oid> needs { std.sys.Fs } {
+    let out = Set.new<bgit.oid.Oid>()
+    let path = std.path.join(common_dir, "shallow")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return move out }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return move out }
+    for line in text.lines() {
+        let t = line.trim()
+        if t.len() == 40u64 {
+            let oid_opt: Option<bgit.oid.Oid> = try { .Some(bgit.oid.Oid.from_hex(t)?) } catch { _ => .None }
+            if oid_opt is .Some(oid) {
+                let _ = out.insert(oid)
+            }
+        }
+    }
+    move out
+}
+
+pub fn run(r: bgit.repo.Repo, opts: RevListOpts) -> std.bytes.Bytes needs { std.sys.Fs } fails { bgit.Error } {
+    if opts.revs.len() == 0u64 {
+        fail bgit.Error.Usage { msg: "rev-list: missing revision argument" }
+    }
+
+    let shallow = load_shallow_commits(r.common_dir)
+    let store = r.object_store()
+    defer store.close()
+
+    let includes: Vec<(bgit.oid.Oid, u8)> = []
+    let excludes: Vec<bgit.oid.Oid> = []
+
+    for spec in opts.revs {
+        if spec.is_empty() {
+            fail bgit.Error.BadRev { spec: spec.clone() }
+        }
+        if spec.starts_with("^") {
+            let inner = spec[1..spec.len()].clone()
+            if inner.is_empty() {
+                fail bgit.Error.BadRev { spec: spec.clone() }
+            }
+            let oid = r.resolve_rev(mut store, inner)?
+            let c = peel_commit_light(mut store, oid)?
+            excludes.push(c.oid)
+            continue
+        }
+        // Check symmetric difference `<A>...<B>` BEFORE `<A>..<B>`
+        let dots3 = try { spec.find("...")? } catch { _ => spec.len() }
+        if dots3 < spec.len() {
+            let left_spec = if dots3 == 0u64 { "HEAD" } else { spec[0..dots3].clone() }
+            let right_spec = if dots3 + 3u64 >= spec.len() { "HEAD" } else { spec[(dots3 + 3u64)..spec.len()].clone() }
+            let a_oid = r.resolve_rev(mut store, left_spec)?
+            let b_oid = r.resolve_rev(mut store, right_spec)?
+            let a_c = peel_commit_light(mut store, a_oid)?
+            let b_c = peel_commit_light(mut store, b_oid)?
+            includes.push((a_c.oid, SIDE_LEFT))
+            includes.push((b_c.oid, SIDE_RIGHT))
+            let bases = find_merge_bases(mut store, a_c.oid, b_c.oid)?
+            for base_oid in bases {
+                excludes.push(base_oid)
+            }
+            continue
+        }
+        let dots2 = try { spec.find("..")? } catch { _ => spec.len() }
+        if dots2 < spec.len() {
+            let left_spec = if dots2 == 0u64 { "HEAD" } else { spec[0..dots2].clone() }
+            let right_spec = if dots2 + 2u64 >= spec.len() { "HEAD" } else { spec[(dots2 + 2u64)..spec.len()].clone() }
+            let excl_oid = r.resolve_rev(mut store, left_spec)?
+            let incl_oid = r.resolve_rev(mut store, right_spec)?
+            let excl_c = peel_commit_light(mut store, excl_oid)?
+            let incl_c = peel_commit_light(mut store, incl_oid)?
+            excludes.push(excl_c.oid)
+            includes.push((incl_c.oid, SIDE_RIGHT))
+            continue
+        }
+        let oid = r.resolve_rev(mut store, spec)?
+        let c = peel_commit_light(mut store, oid)?
+        includes.push((c.oid, SIDE_RIGHT))
+    }
+
+    if opts.limit == .Some(0u64) {
+        if opts.count {
+            return format_count(0u64, 0u64, 0u64, opts.left_right)
+        }
+        return std.bytes.Bytes.new()
+    }
+
+    let frontier: Vec<FrontierItem> = []
+    let seen = Set.new<bgit.oid.Oid>()
+    let in_frontier = Set.new<bgit.oid.Oid>()
+    let unint = Set.new<bgit.oid.Oid>()
+    let side_map = Map.new<bgit.oid.Oid, u8>()
+    let next_seq: u64 = 0u64
+    let has_excludes = excludes.len() > 0u64
+
+    // Seed UNINTERESTING excludes first so excluded includes are immediately marked UNINT
+    for excl_oid in excludes {
+        let _ = unint.insert(excl_oid)
+        if !seen.contains(excl_oid) {
+            let _ = seen.insert(excl_oid)
+            let _ = in_frontier.insert(excl_oid)
+            let c = peel_commit_light(mut store, excl_oid)?
+            frontier.push(FrontierItem { commit: move c, seq: next_seq })
+            next_seq = next_seq + 1u64
+        }
+    }
+
+    for inc in includes {
+        let (inc_oid, side) = inc
+        let prev_side = side_map.lookup(inc_oid) ?? 0u8
+        side_map.insert(inc_oid, prev_side | side)
+        if !seen.contains(inc_oid) {
+            let _ = seen.insert(inc_oid)
+            let _ = in_frontier.insert(inc_oid)
+            let c = peel_commit_light(mut store, inc_oid)?
+            frontier.push(FrontierItem { commit: move c, seq: next_seq })
+            next_seq = next_seq + 1u64
+        }
+    }
+
+    let collected: Vec<CollectedCommit> = []
+
+    while frontier.len() > 0u64 {
+        let has_interesting = false
+        let has_unint = false
+        let max_unint_ts: i64 = 0i64
+        let best_idx: u64 = 0u64
+        let best_ts: i64 = frontier[0].commit.commit_ts
+        let best_seq: u64 = frontier[0].seq
+
+        for i in 0..frontier.len() {
+            let item = frontier[i]
+            let is_u = unint.contains(item.commit.oid)
+            if !is_u {
+                has_interesting = true
+            } else {
+                if !has_unint || item.commit.commit_ts > max_unint_ts {
+                    max_unint_ts = item.commit.commit_ts
+                    has_unint = true
+                }
+            }
+            if item.commit.commit_ts > best_ts || (item.commit.commit_ts == best_ts && item.seq < best_seq) {
+                best_ts = item.commit.commit_ts
+                best_seq = item.seq
+                best_idx = i
+            }
+        }
+        if !has_interesting { break }
+
+        if opts.limit is .Some(max_n) {
+            if !has_excludes {
+                if collected.len() >= max_n { break }
+            } else if collected.len() >= max_n {
+                let live: u64 = 0u64
+                let oldest_live_ts: i64 = 0i64
+                for ci in 0..collected.len() {
+                    if !unint.contains(collected[ci].oid) {
+                        if live == 0u64 || collected[ci].commit_ts < oldest_live_ts {
+                            oldest_live_ts = collected[ci].commit_ts
+                        }
+                        live = live + 1u64
+                        if live >= max_n { break }
+                    }
+                }
+                if live >= max_n && (!has_unint || max_unint_ts < oldest_live_ts) {
+                    break
+                }
+            }
+        }
+
+        let last_idx = frontier.len() - 1u64
+        let picked = if best_idx == last_idx {
+            try { frontier.pop()? } catch { _ => break }
+        } else {
+            let last = try { frontier.pop()? } catch { _ => break }
+            let chosen = frontier[best_idx].clone()
+            frontier[best_idx] = move last
+            move chosen
+        }
+        let FrontierItem { commit: cur, seq: _ } = move picked
+        let cur_oid = cur.oid
+        let cur_ts = cur.commit_ts
+        let _ = in_frontier.remove(cur_oid)
+
+        let is_unint = unint.contains(cur_oid)
+        let is_shallow = shallow.contains(cur_oid)
+        if is_unint {
+            if !is_shallow {
+                // Propagate UNINTERESTING through all parents (re-enqueueing if newly marked)
+                for p_oid in cur.parents {
+                    if !unint.contains(p_oid) {
+                        let _ = unint.insert(p_oid)
+                        let _ = seen.insert(p_oid)
+                        if !in_frontier.contains(p_oid) {
+                            let _ = in_frontier.insert(p_oid)
+                            let pc = peel_commit_light(mut store, p_oid)?
+                            frontier.push(FrontierItem { commit: move pc, seq: next_seq })
+                            next_seq = next_seq + 1u64
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        let cur_side = side_map.lookup(cur_oid) ?? SIDE_RIGHT
+        let walk_n = if is_shallow {
+            0u64
+        } else if opts.first_parent && cur.parents.len() > 1u64 {
+            1u64
+        } else {
+            cur.parents.len()
+        }
+        for pi in 0..walk_n {
+            let p_oid = cur.parents[pi]
+            let prev_s = side_map.lookup(p_oid) ?? 0u8
+            side_map.insert(p_oid, prev_s | cur_side)
+            if !seen.contains(p_oid) {
+                let _ = seen.insert(p_oid)
+                let _ = in_frontier.insert(p_oid)
+                let pc = peel_commit_light(mut store, p_oid)?
+                frontier.push(FrontierItem { commit: move pc, seq: next_seq })
+                next_seq = next_seq + 1u64
+            }
+        }
+
+        if opts.no_merges && cur.parents.len() > 1u64 {
+            continue
+        }
+
+        let bgit.object.CommitLight { oid: _, parents: cur_parents, commit_ts: _, subject: _ } = move cur
+        collected.push(CollectedCommit {
+            oid: cur_oid,
+            parents: move cur_parents,
+            commit_ts: cur_ts,
+            side: cur_side,
+        })
+    }
+
+    // Filter out any commits that became UNINTERESTING late (e.g. under clock skew or equal timestamps)
+    let final_list: Vec<CollectedCommit> = []
+    for c in move collected {
+        if unint.contains(c.oid) { continue }
+        if opts.limit is .Some(max_n) {
+            if final_list.len() >= max_n { break }
+        }
+        final_list.push(move c)
+    }
+
+    if opts.count {
+        let left_n: u64 = 0u64
+        let right_n: u64 = 0u64
+        for c in final_list {
+            if (c.side & SIDE_LEFT) != 0u8 && (c.side & SIDE_RIGHT) == 0u8 {
+                left_n = left_n + 1u64
+            } else {
+                right_n = right_n + 1u64
+            }
+        }
+        return format_count(final_list.len(), left_n, right_n, opts.left_right)
+    }
+
+    let n = final_list.len()
+    let out = std.bytes.Bytes.with_capacity(n * 42u64)
+    for i in 0..n {
+        let idx = if opts.reverse { n - 1u64 - i } else { i }
+        let c = final_list[idx]
+        if opts.left_right {
+            if (c.side & SIDE_LEFT) != 0u8 && (c.side & SIDE_RIGHT) == 0u8 {
+                out.push_byte(60u8) // '<'
+            } else {
+                out.push_byte(62u8) // '>'
+            }
+        }
+        out.push_str(c.oid.to_hex())
+        if opts.parents {
+            for p_oid in c.parents {
+                out.push_byte(32u8)
+                out.push_str(p_oid.to_hex())
+            }
+        }
+        out.push_byte(10u8)
+    }
+    move out
+}
+
+// --- Unit tests ---
+
+priv fn make_rl_repo(root: str) -> bgit.repo.Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = std.path.join(root, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    bgit.repo.Repo {
+        root: root.clone(),
+        git_dir: git_dir.clone(),
+        common_dir: git_dir,
+    }
+}
+
+priv fn write_rl_commit(
+    mut store: bgit.object.ObjectStore,
+    tree_oid: bgit.oid.Oid,
+    parents: [bgit.oid.Oid],
+    ts: i64,
+    msg: str,
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let id = bgit.object.Identity {
+        name: "Ada",
+        email: "ada@ex.org",
+        timestamp: ts,
+        tz: "+0000",
+    }
+    let raw = bgit.object.format_commit_bytes(tree_oid, parents, id, id, msg)
+    store.write(.Commit, raw.view_of())?
+}
+
+priv fn empty_tree(mut store: bgit.object.ObjectStore) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let entries: Vec<bgit.object.TreeEntry> = []
+    let raw = bgit.object.format_tree_bytes(entries.view_of())
+    store.write(.Tree, raw.view_of())?
+}
+
+priv fn default_opts(revs: Vec<str>) -> RevListOpts {
+    RevListOpts {
+        revs: revs.clone(),
+        count: false,
+        limit: .None,
+        first_parent: false,
+        reverse: false,
+        parents: false,
+        no_merges: false,
+        left_right: false,
+    }
+}
+
+test "rev_list HEAD, count, reverse, limit, and parents" {
+    provide { std.sys.MemFs } {
+        let r = make_rl_repo("/rl_linear")?
+        let store = r.object_store()
+        defer store.close()
+
+        let t = empty_tree(mut store)?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c1 = write_rl_commit(mut store, t, no_p.view_of(), 100i64, "c1\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = write_rl_commit(mut store, t, p1.view_of(), 200i64, "c2\n")?
+        let p2: Vec<bgit.oid.Oid> = [c2]
+        let c3 = write_rl_commit(mut store, t, p2.view_of(), 300i64, "c3\n")?
+        std.sys.write_text("/rl_linear/.git/refs/heads/main", "${c3.to_hex()}\n")?
+
+        // Plain HEAD
+        let all = run(r, default_opts(["HEAD"]))?.to_str()?
+        assert all == "${c3.to_hex()}\n${c2.to_hex()}\n${c1.to_hex()}\n"
+
+        // --count
+        let cnt_opts = default_opts(["HEAD"])
+        cnt_opts.count = true
+        assert run(r, cnt_opts)?.to_str()? == "3\n"
+
+        // -n 2
+        let lim_opts = default_opts(["HEAD"])
+        lim_opts.limit = .Some(2u64)
+        assert run(r, lim_opts)?.to_str()? == "${c3.to_hex()}\n${c2.to_hex()}\n"
+
+        // --reverse (with -n 2: limits before reversing, matching Git)
+        let rev_opts = default_opts(["HEAD"])
+        rev_opts.limit = .Some(2u64)
+        rev_opts.reverse = true
+        assert run(r, rev_opts)?.to_str()? == "${c2.to_hex()}\n${c3.to_hex()}\n"
+
+        // --reverse full history
+        let rev_all = default_opts(["HEAD"])
+        rev_all.reverse = true
+        assert run(r, rev_all)?.to_str()? == "${c1.to_hex()}\n${c2.to_hex()}\n${c3.to_hex()}\n"
+
+        // --parents
+        let par_opts = default_opts(["HEAD"])
+        par_opts.parents = true
+        let par_out = run(r, par_opts)?.to_str()?
+        assert par_out == "${c3.to_hex()} ${c2.to_hex()}\n${c2.to_hex()} ${c1.to_hex()}\n${c1.to_hex()}\n"
+    }
+}
+
+test "rev_list A..B, ^A B, and A...B with --left-right --count" {
+    provide { std.sys.MemFs } {
+        let r = make_rl_repo("/rl_range")?
+        let store = r.object_store()
+        defer store.close()
+
+        // DAG:
+        //   c0 -> c1 -> c2  (main)
+        //      \-> f1       (feat)
+        let t = empty_tree(mut store)?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c0 = write_rl_commit(mut store, t, no_p.view_of(), 100i64, "c0\n")?
+        let p0: Vec<bgit.oid.Oid> = [c0]
+        let c1 = write_rl_commit(mut store, t, p0.view_of(), 200i64, "c1\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = write_rl_commit(mut store, t, p1.view_of(), 300i64, "c2\n")?
+        let f1 = write_rl_commit(mut store, t, p0.view_of(), 250i64, "f1\n")?
+
+        std.sys.write_text("/rl_range/.git/refs/heads/main", "${c2.to_hex()}\n")?
+        std.sys.write_text("/rl_range/.git/refs/heads/feat", "${f1.to_hex()}\n")?
+
+        // A..B: feat..main -> c2, c1
+        assert run(r, default_opts(["feat..main"]))?.to_str()? == "${c2.to_hex()}\n${c1.to_hex()}\n"
+
+        // ^feat main -> same as feat..main
+        assert run(r, default_opts(["^feat", "main"]))?.to_str()? == "${c2.to_hex()}\n${c1.to_hex()}\n"
+
+        // main..main -> empty
+        assert run(r, default_opts(["main..main"]))?.to_str()? == ""
+
+        // A...B --left-right: main...feat -> <c2 (300), >f1 (250), <c1 (200)
+        let lr_opts = default_opts(["main...feat"])
+        lr_opts.left_right = true
+        let lr_out = run(r, lr_opts)?.to_str()?
+        assert lr_out == "<${c2.to_hex()}\n>${f1.to_hex()}\n<${c1.to_hex()}\n"
+
+        // A...B --left-right --count -> "2\t1\n"
+        let lrc_opts = default_opts(["main...feat"])
+        lrc_opts.left_right = true
+        lrc_opts.count = true
+        assert run(r, lrc_opts)?.to_str()? == "2\t1\n"
+
+        // A..B --left-right --count -> "0\t2\n"
+        let range_lrc = default_opts(["feat..main"])
+        range_lrc.left_right = true
+        range_lrc.count = true
+        assert run(r, range_lrc)?.to_str()? == "0\t2\n"
+    }
+}
+
+test "rev_list --first-parent, --no-merges, and merge --parents" {
+    provide { std.sys.MemFs } {
+        let r = make_rl_repo("/rl_merge")?
+        let store = r.object_store()
+        defer store.close()
+
+        // DAG:
+        //   c0 -> c1 ---------> m (parents: [c1, f1])
+        //      \-> f1 --------/
+        let t = empty_tree(mut store)?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c0 = write_rl_commit(mut store, t, no_p.view_of(), 100i64, "c0\n")?
+        let p0: Vec<bgit.oid.Oid> = [c0]
+        let c1 = write_rl_commit(mut store, t, p0.view_of(), 200i64, "c1\n")?
+        let f1 = write_rl_commit(mut store, t, p0.view_of(), 250i64, "f1\n")?
+        let pm: Vec<bgit.oid.Oid> = [c1, f1]
+        let m = write_rl_commit(mut store, t, pm.view_of(), 300i64, "merge\n")?
+        std.sys.write_text("/rl_merge/.git/refs/heads/main", "${m.to_hex()}\n")?
+
+        // Default walk sees all 4 commits
+        let cnt_all = default_opts(["HEAD"])
+        cnt_all.count = true
+        assert run(r, cnt_all)?.to_str()? == "4\n"
+
+        // --first-parent skips side branch f1
+        let fp_opts = default_opts(["HEAD"])
+        fp_opts.first_parent = true
+        assert run(r, fp_opts)?.to_str()? == "${m.to_hex()}\n${c1.to_hex()}\n${c0.to_hex()}\n"
+
+        // --no-merges skips merge commit m but includes both branches
+        let nm_opts = default_opts(["HEAD"])
+        nm_opts.no_merges = true
+        assert run(r, nm_opts)?.to_str()? == "${f1.to_hex()}\n${c1.to_hex()}\n${c0.to_hex()}\n"
+
+        // --parents on merge commit lists both parents
+        let mp_opts = default_opts(["HEAD"])
+        mp_opts.parents = true
+        mp_opts.limit = .Some(1u64)
+        assert run(r, mp_opts)?.to_str()? == "${m.to_hex()} ${c1.to_hex()} ${f1.to_hex()}\n"
+    }
+}

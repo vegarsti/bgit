@@ -654,7 +654,199 @@ priv fn merge_tree_rec(
     }
 }
 
-/// Recursive subtree-skipping 3-way tree merge returning only deltas relative to `ours_tree`.
+priv fn collect_added_entries(
+    mut store: bgit.object.ObjectStore,
+    base_tree: bgit.oid.Oid,
+    side_tree: bgit.oid.Oid,
+) -> Vec<(str, bgit.object.FlatEntry)> needs { std.sys.Fs } fails { bgit.Error } {
+    let diffs = bgit.diff_cmd.diff_tree_oids(mut store, .Some(base_tree), .Some(side_tree), false)?
+    let out: Vec<(str, bgit.object.FlatEntry)> = []
+    for c in move diffs {
+        if c.status == "A" {
+            out.push((move c.path, bgit.object.FlatEntry { mode: c.new_mode, oid: c.new_oid }))
+        }
+    }
+    move out
+}
+
+priv fn merge_renamed_file(
+    mut store: bgit.object.ObjectStore,
+    target_path: str,
+    be: bgit.object.FlatEntry,
+    oe: bgit.object.FlatEntry,
+    te: bgit.object.FlatEntry,
+    ours_label: str,
+    theirs_label: str,
+    mut merged_files: Map<str, bgit.object.FlatEntry>,
+    mut worktree_writes: Map<str, (u32, Vec<u8>)>,
+    mut out_conflicts: Vec<MergeConflict>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    if is_regular_mode(be.mode) && is_regular_mode(oe.mode) && is_regular_mode(te.mode) {
+        let base_bytes = read_flat_bytes(mut store, be)?
+        let ours_bytes = read_flat_bytes(mut store, oe)?
+        let theirs_bytes = read_flat_bytes(mut store, te)?
+        if !bgit.diff_cmd.is_binary(base_bytes.view_of())
+            && !bgit.diff_cmd.is_binary(ours_bytes.view_of())
+            && !bgit.diff_cmd.is_binary(theirs_bytes.view_of())
+        {
+            let mres = diff.merge_lines_3way(
+                base_bytes.view_of(),
+                ours_bytes.view_of(),
+                theirs_bytes.view_of(),
+                make_merge_opts(ours_label, theirs_label),
+            )
+            let merged_bytes = std.bytes.Bytes.into_vec(move mres.bytes)
+            let eff_mode = match resolve_mode(be.mode, oe.mode, te.mode) {
+                .Some(m) => m
+                .None => oe.mode
+            }
+            if mres.conflicts == 0u64 {
+                let blob_oid = store.write(.Blob, merged_bytes.view_of())?
+                merged_files.insert(target_path.clone(), bgit.object.FlatEntry { mode: eff_mode, oid: blob_oid })
+                worktree_writes.insert(target_path.clone(), (eff_mode, move merged_bytes))
+                return
+            }
+            worktree_writes.insert(target_path.clone(), (eff_mode, move merged_bytes))
+            out_conflicts.push(MergeConflict {
+                path: target_path.clone(),
+                reason: "content",
+                base: .Some(be),
+                ours: .Some(oe),
+                theirs: .Some(te),
+            })
+            return
+        }
+    }
+    out_conflicts.push(MergeConflict {
+        path: target_path.clone(),
+        reason: "rename/modify",
+        base: .Some(be),
+        ours: .Some(oe),
+        theirs: .Some(te),
+    })
+}
+
+/// Resolve modify/delete conflicts caused by renames on either side (Git ORT rename merge).
+priv fn resolve_rename_conflicts(
+    mut store: bgit.object.ObjectStore,
+    base_tree: bgit.oid.Oid,
+    ours_tree: bgit.oid.Oid,
+    theirs_tree: bgit.oid.Oid,
+    ours_label: str,
+    theirs_label: str,
+    mut merged_files: Map<str, bgit.object.FlatEntry>,
+    mut worktree_writes: Map<str, (u32, Vec<u8>)>,
+    mut worktree_deletes: Vec<str>,
+    move conflicts: Vec<MergeConflict>,
+) -> Vec<MergeConflict> needs { std.sys.Fs } fails { bgit.Error } {
+    let theirs_del: Vec<(str, bgit.object.FlatEntry)> = []
+    let ours_del: Vec<(str, bgit.object.FlatEntry)> = []
+    let conf_by_path = Map.new<str, MergeConflict>()
+
+    for c in conflicts {
+        if c.reason == "modify/delete" {
+            if c.base is .Some(be) {
+                if c.theirs is .None && c.ours is .Some(_) {
+                    theirs_del.push((c.path.clone(), be))
+                } else if c.ours is .None && c.theirs is .Some(_) {
+                    ours_del.push((c.path.clone(), be))
+                }
+            }
+        }
+        conf_by_path.insert(c.path.clone(), c.clone())
+    }
+
+    if theirs_del.len() == 0u64 && ours_del.len() == 0u64 {
+        return move conflicts
+    }
+
+    let resolved_paths = Set.new<str>()
+    let extra_conflicts: Vec<MergeConflict> = []
+
+    // Case A: theirs renamed old_path -> new_path while ours edited old_path
+    if theirs_del.len() > 0u64 {
+        let theirs_add = collect_added_entries(mut store, base_tree, theirs_tree)?
+        if theirs_add.len() > 0u64 {
+            let add_map = Map.new<str, bgit.object.FlatEntry>()
+            for pair in theirs_add {
+                let (p, fe) = pair
+                add_map.insert(p.clone(), fe)
+            }
+            let renames = bgit.rename.detect_tree_renames(mut store, theirs_del.view_of(), theirs_add.view_of(), 50u8)?
+            for rn in renames {
+                if conf_by_path.lookup(rn.old_path) is .Some(mc) {
+                    if mc.base is .Some(be) && mc.ours is .Some(oe) {
+                        if add_map.lookup(rn.new_path) is .Some(te) {
+                            let _ = resolved_paths.insert(rn.old_path.clone())
+                            worktree_deletes.push(rn.old_path.clone())
+                            merge_renamed_file(
+                                mut store,
+                                rn.new_path,
+                                be,
+                                oe,
+                                te,
+                                ours_label,
+                                theirs_label,
+                                mut merged_files,
+                                mut worktree_writes,
+                                mut extra_conflicts,
+                            )?
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: ours renamed old_path -> new_path while theirs edited old_path
+    if ours_del.len() > 0u64 {
+        let ours_add = collect_added_entries(mut store, base_tree, ours_tree)?
+        if ours_add.len() > 0u64 {
+            let add_map = Map.new<str, bgit.object.FlatEntry>()
+            for pair in ours_add {
+                let (p, fe) = pair
+                add_map.insert(p.clone(), fe)
+            }
+            let renames = bgit.rename.detect_tree_renames(mut store, ours_del.view_of(), ours_add.view_of(), 50u8)?
+            for rn in renames {
+                if conf_by_path.lookup(rn.old_path) is .Some(mc) {
+                    if mc.base is .Some(be) && mc.theirs is .Some(te) {
+                        if add_map.lookup(rn.new_path) is .Some(oe) {
+                            let _ = resolved_paths.insert(rn.old_path.clone())
+                            let _ = worktree_writes.remove(rn.old_path)
+                            merge_renamed_file(
+                                mut store,
+                                rn.new_path,
+                                be,
+                                oe,
+                                te,
+                                ours_label,
+                                theirs_label,
+                                mut merged_files,
+                                mut worktree_writes,
+                                mut extra_conflicts,
+                            )?
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let remaining: Vec<MergeConflict> = []
+    for c in move conflicts {
+        if !resolved_paths.contains(c.path) {
+            remaining.push(move c)
+        }
+    }
+    for ec in move extra_conflicts {
+        remaining.push(move ec)
+    }
+    move remaining
+}
+
+/// Recursive subtree-skipping 3-way tree merge returning only deltas relative to `ours_tree`,
+/// with rename-aware resolution of modify/delete conflicts.
 pub fn merge_trees_3way(
     mut store: bgit.object.ObjectStore,
     base_tree: Option<bgit.oid.Oid>,
@@ -681,6 +873,23 @@ pub fn merge_trees_3way(
         mut worktree_deletes,
         mut conflicts,
     )?
+
+    if conflicts.len() > 0u64 {
+        if base_tree is .Some(bt) {
+            conflicts = resolve_rename_conflicts(
+                mut store,
+                bt,
+                ours_tree,
+                theirs_tree,
+                ours_label,
+                theirs_label,
+                mut merged_files,
+                mut worktree_writes,
+                mut worktree_deletes,
+                move conflicts,
+            )?
+        }
+    }
 
     TreeMergeResult {
         merged_files: move merged_files,

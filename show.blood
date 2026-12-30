@@ -6,6 +6,8 @@ pub struct ShowOpts {
     pub no_patch: bool
     pub color: bool = false
     pub decorate: bool = false
+    pub first_parent_diff: bool = false
+    pub detect_renames: bool = true
 }
 
 priv fn format_tree_listing(data: [u8]) -> std.bytes.Bytes fails { bgit.Error } {
@@ -90,7 +92,9 @@ pub fn run(r: bgit.repo.Repo, opts: ShowOpts) -> std.bytes.Bytes needs { std.sys
                 .None
             }
             bgit.log.format_commit_header_styled(c, decos, opts.color, mut out)
-            if !opts.no_patch {
+            // Match real `git show`: skip patch diff on merge commits unless `-m` is explicitly passed
+            let show_diff = !opts.no_patch && (c.parents.len() <= 1 || opts.first_parent_diff)
+            if show_diff {
                 let parent_tree: Option<bgit.oid.Oid> = if c.parents.len() > 0 {
                     let p = bgit.repo.peel_to_commit(mut store, c.parents[0])?
                     .Some(p.tree)
@@ -98,10 +102,18 @@ pub fn run(r: bgit.repo.Repo, opts: ShowOpts) -> std.bytes.Bytes needs { std.sys
                     .None
                 }
                 let changes = bgit.diff_cmd.diff_tree_oids(mut store, parent_tree, .Some(c.tree), true)?
-                out.push_byte(10u8)
                 let mode: bgit.diff_cmd.DiffMode = if opts.stat { .Stat } else { .Patch }
-                let formatted = bgit.diff_cmd.format_changes_par(changes.view_of(), mode, opts.color)
-                out.push_bytes(formatted.view_of())
+                if changes.len() > 0 {
+                    out.push_byte(10u8)
+                    if opts.detect_renames {
+                        let rres = bgit.rename.detect_renames(changes, 50u8)
+                        let formatted = bgit.diff_cmd.format_changes_with_renames_par(rres.changes.view_of(), rres.rename_from, mode, opts.color)
+                        out.push_bytes(formatted.view_of())
+                    } else {
+                        let formatted = bgit.diff_cmd.format_changes_par(changes.view_of(), mode, opts.color)
+                        out.push_bytes(formatted.view_of())
+                    }
+                }
             }
         }
     }

@@ -1,0 +1,769 @@
+namespace bgit.fsmonitor
+
+priv const MAX_EVENTS: u64 = 8192u64
+priv const KEEP_EVENTS: u64 = 4096u64
+priv const MAX_REPLY_BYTES: u64 = 16_777_216u64
+
+@derive(Eq)
+pub enum QueryReply {
+    Dirty { seq: u64, paths: Vec<str>, has_dir_event: bool }
+    Rescan { seq: u64 }
+    Unavailable
+}
+
+@derive(Eq)
+pub struct CachedStatus {
+    pub seq: u64
+    pub index_mtime_ns: i64
+    pub index_size: u64
+    pub head_hex: str
+    pub dirty_tracked: Vec<str>
+    pub untracked: Vec<str>
+}
+
+priv struct DaemonState {
+    seq: u64
+    rescan_floor: u64
+    events: Vec<(u64, str, bool)>
+    stopping: bool
+}
+
+priv fn cache_root() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return .Some(std.path.join(xdg, "bgit"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return .Some(std.path.join(home, ".cache/bgit"))
+        }
+    }
+    .None
+}
+
+pub fn repo_cache_key(root: str) -> str {
+    let h = std.crypto.Sha1.new()
+    h.update(std.bytes.of_str(root).view_of())
+    let digest = h.finish()
+    let hex = std.enc.hex_str(digest)
+    hex[0..16].clone()
+}
+
+pub fn socket_path(root: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(base) = cache_root() else { return .None }
+    let key = repo_cache_key(root)
+    .Some(std.path.join(base, "fsm-$key.sock"))
+}
+
+pub fn status_cache_path(root: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(base) = cache_root() else { return .None }
+    let key = repo_cache_key(root)
+    .Some(std.path.join(base, "status-$key.cache"))
+}
+
+pub fn parse_query_reply(raw: str) -> QueryReply {
+    let lines = raw.lines()
+    if lines.len() == 0u64 {
+        return .Unavailable
+    }
+    let hdr = lines[0].trim()
+    if hdr.starts_with("RESCAN ") {
+        let seq_s = hdr[7..hdr.len()].trim()
+        let seq = try { std.num.parse_u64(seq_s)? } catch { _ => return .Unavailable }
+        return .Rescan { seq }
+    }
+    if hdr.starts_with("OK ") {
+        let rest = hdr[3..hdr.len()].trim()
+        let sp = try { rest.find(" ")? } catch { _ => return .Unavailable }
+        let seq_s = rest[0..sp].trim()
+        let dir_s = rest[(sp + 1u64)..rest.len()].trim()
+        let seq = try { std.num.parse_u64(seq_s)? } catch { _ => return .Unavailable }
+        let dir_flag = try { std.num.parse_u64(dir_s)? } catch { _ => return .Unavailable }
+        if dir_flag != 0u64 && dir_flag != 1u64 {
+            return .Unavailable
+        }
+        let paths: Vec<str> = []
+        for i in 1u64..lines.len() {
+            if !lines[i].is_empty() {
+                paths.push(lines[i].clone())
+            }
+        }
+        return .Dirty { seq, paths: move paths, has_dir_event: dir_flag == 1u64 }
+    }
+    .Unavailable
+}
+
+priv fn send_daemon_cmd(root: str, req: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Unix } {
+    let .Some(sock) = socket_path(root) else { return .None }
+    let fd = try {
+        std.sys.Unix.connect(sock)?
+    } catch { _ => return .None }
+
+    let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(req).view_of())
+    if write_res.is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    loop () {
+        let n = try {
+            std.sys.Fs.read_some(fd, mut buf)?
+        } catch { _ => break }
+        if n == 0u64 { break }
+        if buf.len() >= MAX_REPLY_BYTES { break }
+        continue()
+    }
+    std.sys.Fs.close_quiet(move fd)
+    try { .Some(buf.to_str()?) } catch { _ => .None }
+}
+
+pub fn query_daemon(root: str, since_seq: u64) -> QueryReply needs { std.sys.Fs, std.sys.Env, std.sys.Unix } {
+    let .Some(raw) = send_daemon_cmd(root, "QUERY $since_seq\n") else {
+        return .Unavailable
+    }
+    parse_query_reply(raw)
+}
+
+priv fn push_len_str(mut out: std.bytes.Bytes, s: str) {
+    let bytes = std.bytes.of_str(s)
+    out.push_u32_be(bytes.len().to_u32())
+    out.push_bytes(bytes.view_of())
+}
+
+priv fn read_len_str(data: [u8], pos: u64) -> Option<(str, u64)> {
+    if pos + 4u64 > data.len { return .None }
+    let len = bgit.oid.read_u32_be(data, pos).to_u64()
+    let start = pos + 4u64
+    if start + len > data.len { return .None }
+    let s = try { std.text.from_utf8_slice(data[start..(start + len)])? } catch { _ => return .None }
+    .Some((move s, start + len))
+}
+
+priv fn encode_status_cache(cache: CachedStatus) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    // Magic "BGS1"
+    out.push_byte(66u8)
+    out.push_byte(71u8)
+    out.push_byte(83u8)
+    out.push_byte(49u8)
+    out.push_u64_be(cache.seq)
+    out.push_u64_be(cache.index_mtime_ns.to_u64())
+    out.push_u64_be(cache.index_size)
+    push_len_str(mut out, cache.head_hex)
+    out.push_u32_be(cache.dirty_tracked.len().to_u32())
+    for p in cache.dirty_tracked {
+        push_len_str(mut out, p)
+    }
+    out.push_u32_be(cache.untracked.len().to_u32())
+    for p in cache.untracked {
+        push_len_str(mut out, p)
+    }
+    move out
+}
+
+priv fn decode_status_cache(data: [u8]) -> Option<CachedStatus> {
+    if data.len < 28u64 { return .None }
+    if data[0] != 66u8 || data[1] != 71u8 || data[2] != 83u8 || data[3] != 49u8 {
+        return .None
+    }
+    let seq = bgit.oid.read_u64_be(data, 4u64)
+    let index_mtime_ns = bgit.oid.read_u64_be(data, 12u64).to_i64()
+    let index_size = bgit.oid.read_u64_be(data, 20u64)
+    let .Some((head_hex, p1)) = read_len_str(data, 28u64) else { return .None }
+    let pos = p1
+
+    if pos + 4u64 > data.len { return .None }
+    let dirty_n = bgit.oid.read_u32_be(data, pos).to_u64()
+    pos = pos + 4u64
+    let dirty_tracked = Vec.with_capacity<str>(dirty_n)
+    for _ in 0..dirty_n {
+        let .Some((s, next_p)) = read_len_str(data, pos) else { return .None }
+        dirty_tracked.push(move s)
+        pos = next_p
+    }
+
+    if pos + 4u64 > data.len { return .None }
+    let untracked_n = bgit.oid.read_u32_be(data, pos).to_u64()
+    pos = pos + 4u64
+    let untracked = Vec.with_capacity<str>(untracked_n)
+    for _ in 0..untracked_n {
+        let .Some((s, next_p)) = read_len_str(data, pos) else { return .None }
+        untracked.push(move s)
+        pos = next_p
+    }
+
+    if pos != data.len { return .None }
+
+    .Some(CachedStatus {
+        seq,
+        index_mtime_ns,
+        index_size,
+        head_hex,
+        dirty_tracked: move dirty_tracked,
+        untracked: move untracked,
+    })
+}
+
+pub fn read_status_cache(root: str) -> Option<CachedStatus> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = status_cache_path(root) else { return .None }
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch { _ => return .None }
+    decode_status_cache(data.view_of())
+}
+
+pub fn write_status_cache(root: str, cache: CachedStatus) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = status_cache_path(root) else { return }
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() && dir != "/" {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+    }
+    let encoded = encode_status_cache(cache)
+    let _ = try std.sys.Fs.write_atomic(path, encoded.view_of())
+}
+
+priv fn strip_trailing_slash(p: str) -> str {
+    let end = p.len()
+    loop () {
+        if end > 1u64 && p.byte(end - 1u64) == 47u8 {
+            end = end - 1u64
+            continue()
+        }
+        break
+    }
+    if end == p.len() { p.clone() } else { p[0..end].clone() }
+}
+
+priv fn trigger_rescan(mut st: DaemonState) {
+    st.seq = st.seq + 1u64
+    st.rescan_floor = st.seq
+    st.events.clear()
+}
+
+priv fn apply_fsevent(
+    mut st: DaemonState,
+    canonical_root: str,
+    root_prefix: str,
+    raw_path: str,
+    flags: u32,
+) {
+    if (flags & std.sys.PAL_WATCH_DARWIN_LOST) != 0u32 {
+        trigger_rescan(mut st)
+        return
+    }
+    let rescan_mask = std.sys.PAL_WATCH_DARWIN_MUST_SCAN_SUBDIRS | std.sys.PAL_WATCH_DARWIN_ROOT_CHANGED
+    let clean_path = strip_trailing_slash(raw_path)
+
+    if clean_path == canonical_root {
+        if (flags & rescan_mask) != 0u32 {
+            trigger_rescan(mut st)
+        }
+        return
+    }
+    if !clean_path.starts_with(root_prefix) {
+        return
+    }
+    let rel = clean_path[root_prefix.len()..clean_path.len()].clone()
+    if rel.is_empty() {
+        if (flags & rescan_mask) != 0u32 {
+            trigger_rescan(mut st)
+        }
+        return
+    }
+
+    // Ignore internal `.git/...` events EXCEPT `.git/info/exclude`
+    if rel == ".git/info/exclude" {
+        trigger_rescan(mut st)
+        return
+    }
+    if rel == ".git" || rel.starts_with(".git/") {
+        return
+    }
+
+    if (flags & rescan_mask) != 0u32 || rel == ".gitignore" || rel.ends_with("/.gitignore") {
+        trigger_rescan(mut st)
+        return
+    }
+
+    let is_dir = (flags & std.sys.PAL_WATCH_DARWIN_ITEM_IS_DIR) != 0u32
+    st.seq = st.seq + 1u64
+    st.events.push((st.seq, move rel, is_dir))
+
+    if st.events.len() > MAX_EVENTS {
+        let drop_n = st.events.len() - KEEP_EVENTS
+        let (last_dropped_seq, _, _) = st.events[drop_n - 1u64]
+        if last_dropped_seq > st.rescan_floor {
+            st.rescan_floor = last_dropped_seq
+        }
+        let kept = Vec.with_capacity<(u64, str, bool)>(KEEP_EVENTS)
+        for k in drop_n..st.events.len() {
+            let (ev_seq, ev_path, ev_is_dir) = st.events[k]
+            kept.push((ev_seq, ev_path.clone(), ev_is_dir))
+        }
+        st.events = move kept
+    }
+}
+
+priv fn format_query_reply(st: DaemonState, since: u64) -> str {
+    if since == 0u64 || since < st.rescan_floor {
+        return "RESCAN ${st.seq}\n"
+    }
+    let seen = Set.new<str>()
+    let dirty: Vec<str> = []
+    let has_dir = false
+    for ev in st.events {
+        let (ev_seq, ev_path, ev_is_dir) = ev
+        if ev_seq > since {
+            if ev_is_dir {
+                has_dir = true
+            }
+            if seen.insert(ev_path.clone()) {
+                dirty.push(ev_path.clone())
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("OK ")
+    out.push_u64(st.seq)
+    out.push_str(if has_dir { " 1\n" } else { " 0\n" })
+    for p in dirty {
+        out.push_str(p)
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn stop_darwin_watch(move h: std.sys.DarwinWatchHandles, move ctx: std.sys.DarwinWatchCtx) needs { std.sys.Fs } {
+    std.sys.pal_watch_darwin_stream_stop(h, ctx)
+    std.sys.pal_watch_darwin_queue_barrier(h)
+    std.sys.pal_watch_darwin_ctx_free(move ctx)
+    std.sys.pal_watch_darwin_close(move h)
+}
+
+priv fn drain_fsevents(
+    ctx: std.sys.DarwinWatchCtx,
+    canonical_root: str,
+    root_prefix: str,
+    mut pbuf: std.bytes.Bytes,
+    state: view std.sync.Mutex<DaemonState>,
+) needs { std.sys.Fs } {
+    let batch: Vec<(str, u32)> = []
+    loop () {
+        match std.sys.pal_watch_darwin_next(ctx, mut pbuf) {
+            .Some(rec) => {
+                let path_s = pbuf.to_str() ?? ""
+                batch.push((move path_s, rec.flags))
+                continue()
+            }
+            .None => break
+        }
+    }
+    let overrun = std.sys.pal_watch_darwin_take_overrun(ctx)
+    if batch.len() > 0u64 || overrun > 0u64 {
+        state.with(|mut st| {
+            if overrun > 0u64 {
+                trigger_rescan(mut st)
+            }
+            for item in move batch {
+                let (raw_path, flags) = move item
+                apply_fsevent(mut st, canonical_root, root_prefix, raw_path, flags)
+            }
+        })
+    }
+}
+
+priv fn read_request_line(client: std.os.Fd) -> Option<str> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    loop () {
+        let prev_len = buf.len()
+        let n = try {
+            std.sys.Fs.read_some(client, mut buf)?
+        } catch { _ => return .None }
+        if n == 0u64 { break }
+        let view = buf.view_of()
+        let found_nl = for i in prev_len..view.len {
+            if view[i] == 10u8 {
+                break true
+            }
+        } else {
+            false
+        }
+        if found_nl || buf.len() >= 4096u64 { break }
+        continue()
+    }
+    if buf.is_empty() { return .None }
+    let raw = try { buf.to_str()? } catch { _ => return .None }
+    let nl = try { raw.find("\n")? } catch { _ => raw.len() }
+    .Some(raw[0..nl].trim())
+}
+
+priv fn handle_client(
+    client: std.os.Fd,
+    state: view std.sync.Mutex<DaemonState>,
+    stop_flag: std.sync.Atomic<bool>,
+    canonical_root: str,
+) -> bool needs { std.sys.Fs } {
+    let .Some(line) = read_request_line(client) else { return false }
+    if line == "STOP" {
+        state.with(|mut st| {
+            st.stopping = true
+        })
+        stop_flag.store(true, .Release)
+        let _ = try std.sys.Fs.write_all(client, std.bytes.of_str("STOPPING\n").view_of())
+        return true
+    }
+    if line == "STATUS" {
+        let seq = state.with(|mut st| { st.seq })
+        let resp = "RUNNING seq=$seq root=$canonical_root\n"
+        let _ = try std.sys.Fs.write_all(client, std.bytes.of_str(resp).view_of())
+        return false
+    }
+    if line.starts_with("QUERY ") {
+        let since_s = line[6..line.len()].trim()
+        let since_opt: Option<u64> = try { .Some(std.num.parse_u64(since_s)?) } catch { _ => .None }
+        match since_opt {
+            .Some(since) => {
+                let resp = state.with(|mut st| { format_query_reply(st, since) })
+                let _ = try std.sys.Fs.write_all(client, std.bytes.of_str(resp).view_of())
+            }
+            .None => {
+                let _ = try std.sys.Fs.write_all(client, std.bytes.of_str("ERR bad query\n").view_of())
+            }
+        }
+        return false
+    }
+    let _ = try std.sys.Fs.write_all(client, std.bytes.of_str("ERR unknown command\n").view_of())
+    false
+}
+
+pub fn serve(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.tasks.Tasks } fails { bgit.Error } {
+    let .Some(sock_path) = socket_path(root) else {
+        fail bgit.Error.Io { msg: "fsmonitor: neither XDG_CACHE_HOME nor HOME is set" }
+    }
+
+    let raw_canon = match std.sys.pal_watch_darwin_canonical(root) {
+        .Some(c) => c
+        .None => try { std.sys.Fs.resolve(root)? } catch { _ => root.clone() }
+    }
+    let canonical_root = strip_trailing_slash(raw_canon)
+    let root_prefix = if canonical_root == "/" { "/" } else { "$canonical_root/" }
+
+    let h = try {
+        std.sys.pal_watch_darwin_open()?
+    } catch {
+        e => fail bgit.Error.Io { msg: "fsmonitor open FSEvents: $e" }
+    }
+    let stream_opt = std.sys.pal_watch_darwin_stream_open(h, canonical_root)
+    let .Some(ctx) = move stream_opt else {
+        std.sys.pal_watch_darwin_close(move h)
+        fail bgit.Error.Io { msg: "fsmonitor failed to start FSEvents stream on $canonical_root" }
+    }
+
+    let sock_dir = std.path.parent(sock_path) ?? ""
+    if !sock_dir.is_empty() && sock_dir != "/" {
+        let mk_res = try std.sys.Fs.make_dir_all(sock_dir)
+        if mk_res is .Err(e) {
+            stop_darwin_watch(move h, move ctx)
+            fail bgit.Error.Io { msg: "fsmonitor mkdir $sock_dir: $e" }
+        }
+    }
+
+    let _ = try std.sys.Fs.remove(sock_path)
+
+    let listener = try {
+        std.sys.Unix.listen(sock_path, 32i32)?
+    } catch {
+        e => {
+            stop_darwin_watch(move h, move ctx)
+            fail bgit.Error.Io { msg: "fsmonitor listen $sock_path: $e" }
+        }
+    }
+
+    let state = std.sync.Mutex.new(DaemonState {
+        seq: 1u64,
+        rescan_floor: 1u64,
+        events: [],
+        stopping: false,
+    })
+    let stop_flag = std.sync.Atomic.new(false)
+    let watch_ch = std.sync.Channel.new<(std.sys.DarwinWatchHandles, std.sys.DarwinWatchCtx)>(1u64)
+    let _ = watch_ch.try_send((move h, move ctx))
+
+    scope {
+        let w = fork {
+            if watch_ch.try_recv() is .Ok(pair) {
+                let (wh, wctx) = move pair
+                let pbuf = std.bytes.Bytes.with_capacity(512u64)
+                loop () {
+                    if stop_flag.load(.Acquire) { break }
+                    let _ = try std.sys.pal_watch_darwin_wait(wh, 200i32)
+                    if stop_flag.load(.Acquire) { break }
+                    drain_fsevents(wctx, canonical_root, root_prefix, mut pbuf, state)
+                    continue()
+                }
+                stop_darwin_watch(move wh, move wctx)
+            }
+        }
+
+        let accept_errs: u64 = 0u64
+        loop () {
+            if stop_flag.load(.Acquire) { break }
+            let accept_res = try std.sys.Unix.accept(listener)
+            match move accept_res {
+                .Ok(client) => {
+                    accept_errs = 0u64
+                    let should_stop = handle_client(client, state, stop_flag, canonical_root)
+                    std.sys.Fs.close_quiet(move client)
+                    if should_stop { break }
+                }
+                .Err(e) => {
+                    if stop_flag.load(.Acquire) { break }
+                    if e.kind == .Invalid { break }
+                    accept_errs = accept_errs + 1u64
+                    if accept_errs > 64u64 { break }
+                }
+            }
+            continue()
+        }
+
+        stop_flag.store(true, .Release)
+        let _ = try std.sys.Fs.remove(sock_path)
+        std.sys.Fs.close_quiet(move listener)
+        std.tasks.Task.join_ok(move w)
+    }
+
+    std.sync.Channel.close_drain(move watch_ch, |move pair| {
+        let (rh, rctx) = move pair
+        stop_darwin_watch(move rh, move rctx)
+    })
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn cmd_start(r: bgit.repo.Repo) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Process, std.sys.Clock } fails { bgit.Error } {
+    if send_daemon_cmd(r.root, "STATUS\n") is .Some(reply) {
+        if reply.starts_with("RUNNING") {
+            return "bgit fsmonitor already running for ${r.root}\n"
+        }
+    }
+
+    let self_path = try {
+        std.sys.Process.self_path()?
+    } catch {
+        e => fail bgit.Error.Io { msg: "fsmonitor self_path: $e" }
+    }
+
+    let cmd = std.sys.Command {
+        program: self_path,
+        args: ["fsmonitor", "--serve", r.root.clone()],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "spawn fsmonitor daemon: $e" }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => ()
+        .Err(derr) => {
+            let std.sys.IoDetachError { child: ch, error } = move derr
+            std.sys.IoChild.abort(move ch)
+            fail bgit.Error.Io { msg: "detach fsmonitor daemon: $error" }
+        }
+    }
+
+    for _ in 0..20u64 {
+        std.sys.Clock.sleep(std.time.millis(25i64))
+        if send_daemon_cmd(r.root, "STATUS\n") is .Some(reply) {
+            if reply.starts_with("RUNNING") {
+                return "Started bgit fsmonitor for ${r.root}\n"
+            }
+        }
+    }
+
+    "Started bgit fsmonitor for ${r.root}\n"
+}
+
+pub fn cmd_stop(r: bgit.repo.Repo) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Unix } {
+    if status_cache_path(r.root) is .Some(cp) {
+        let _ = try std.sys.Fs.remove(cp)
+    }
+    if send_daemon_cmd(r.root, "STOP\n") is .Some(_) {
+        return "Stopped bgit fsmonitor for ${r.root}\n"
+    }
+    if socket_path(r.root) is .Some(sp) {
+        let _ = try std.sys.Fs.remove(sp)
+    }
+    "bgit fsmonitor is not running for ${r.root}\n"
+}
+
+pub fn cmd_status(r: bgit.repo.Repo) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Unix } {
+    if send_daemon_cmd(r.root, "STATUS\n") is .Some(reply) {
+        if !reply.trim().is_empty() {
+            if reply.ends_with("\n") {
+                return reply
+            }
+            return "$reply\n"
+        }
+    }
+    "bgit fsmonitor is not running for ${r.root}\n"
+}
+
+test "fsmonitor cache key and socket/cache paths" {
+    provide { std.sys.Env.Test } {
+        let k1 = repo_cache_key("/Users/vegard/dev/bgit")
+        assert k1.len() == 16u64
+        assert std.enc.is_lower_hex(k1)
+        assert k1 == repo_cache_key("/Users/vegard/dev/bgit")
+        assert k1 != repo_cache_key("/Users/vegard/dev/other")
+
+        assert socket_path("/repo") == .None
+        assert status_cache_path("/repo") == .None
+
+        std.sys.Env.Test.set("HOME", "/Users/ada")
+        let rk = repo_cache_key("/repo")
+        let .Some(sp) = socket_path("/repo") else { assert false; return }
+        assert sp == "/Users/ada/.cache/bgit/fsm-$rk.sock"
+        assert sp.len() < 80u64
+
+        let .Some(cp) = status_cache_path("/repo") else { assert false; return }
+        assert cp == "/Users/ada/.cache/bgit/status-$rk.cache"
+
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/tmp/c")
+        assert socket_path("/repo") == .Some("/tmp/c/bgit/fsm-$rk.sock")
+        assert status_cache_path("/repo") == .Some("/tmp/c/bgit/status-$rk.cache")
+    }
+}
+
+test "fsmonitor parse query reply variants" {
+    assert parse_query_reply("") == .Unavailable
+    assert parse_query_reply("GARBAGE\n") == .Unavailable
+    assert parse_query_reply("OK bad 0\n") == .Unavailable
+    assert parse_query_reply("OK 5 2\n") == .Unavailable
+
+    assert parse_query_reply("RESCAN 42\n") == .Rescan { seq: 42u64 }
+
+    let empty_dirty = parse_query_reply("OK 7 0\n")
+    assert empty_dirty == .Dirty { seq: 7u64, paths: [], has_dir_event: false }
+
+    let with_paths = parse_query_reply("OK 19 1\nsrc/main.blood\ndocs/readme.md\n")
+    assert with_paths == .Dirty {
+        seq: 19u64,
+        paths: ["src/main.blood", "docs/readme.md"],
+        has_dir_event: true,
+    }
+}
+
+test "fsmonitor status cache read/write roundtrip" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+        let root = "/Users/ada/work/repo"
+
+        assert read_status_cache(root) == .None
+
+        let orig = CachedStatus {
+            seq: 123u64,
+            index_mtime_ns: 1_700_000_123_456_789_000i64,
+            index_size: 4096u64,
+            head_hex: "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+            dirty_tracked: ["src/a.blood", "dir with space/b.txt"],
+            untracked: ["new_file.txt"],
+        }
+        write_status_cache(root, orig)
+        let loaded = read_status_cache(root)
+        assert loaded == .Some(orig)
+
+        // Overwrite with empty head/lists and negative mtime
+        let orig2 = CachedStatus {
+            seq: 1u64,
+            index_mtime_ns: -500i64,
+            index_size: 0u64,
+            head_hex: "",
+            dirty_tracked: [],
+            untracked: [],
+        }
+        write_status_cache(root, orig2)
+        assert read_status_cache(root) == .Some(orig2)
+
+        // Corrupt cache file returns None
+        let .Some(cp) = status_cache_path(root) else { assert false; return }
+        std.sys.Fs.write(cp, std.bytes.of_str("bad"))?
+        assert read_status_cache(root) == .None
+    }
+}
+
+test "fsmonitor daemon state event filtering, dedup, and rescan floor" {
+    let st = DaemonState { seq: 1u64, rescan_floor: 1u64, events: [], stopping: false }
+    let root = "/repo"
+    let prefix = "/repo/"
+
+    // since == 0 always rescans
+    assert parse_query_reply(format_query_reply(st, 0u64)) == .Rescan { seq: 1u64 }
+    assert parse_query_reply(format_query_reply(st, 1u64)) == .Dirty { seq: 1u64, paths: [], has_dir_event: false }
+
+    // Internal .git paths are ignored
+    apply_fsevent(mut st, root, prefix, "/repo/.git/index", 0u32)
+    apply_fsevent(mut st, root, prefix, "/repo/.git/objects/ab/cd", 0u32)
+    assert st.seq == 1u64
+
+    // Normal file + duplicate + dir event
+    apply_fsevent(mut st, root, prefix, "/repo/a.txt", 0u32)
+    apply_fsevent(mut st, root, prefix, "/repo/a.txt", 0u32)
+    apply_fsevent(mut st, root, prefix, "/repo/sub", std.sys.PAL_WATCH_DARWIN_ITEM_IS_DIR)
+    let r1 = parse_query_reply(format_query_reply(st, 1u64))
+    assert r1 == .Dirty { seq: 4u64, paths: ["a.txt", "sub"], has_dir_event: true }
+
+    // .gitignore triggers rescan_floor bump
+    apply_fsevent(mut st, root, prefix, "/repo/sub/.gitignore", 0u32)
+    assert parse_query_reply(format_query_reply(st, 4u64)) == .Rescan { seq: 5u64 }
+    assert parse_query_reply(format_query_reply(st, 5u64)) == .Dirty { seq: 5u64, paths: [], has_dir_event: false }
+
+    // .git/info/exclude triggers rescan_floor bump
+    apply_fsevent(mut st, root, prefix, "/repo/.git/info/exclude", 0u32)
+    assert parse_query_reply(format_query_reply(st, 5u64)) == .Rescan { seq: 6u64 }
+
+    // LOST / MUST_SCAN_SUBDIRS triggers rescan_floor bump
+    apply_fsevent(mut st, root, prefix, "/repo", std.sys.PAL_WATCH_DARWIN_MUST_SCAN_SUBDIRS)
+    assert parse_query_reply(format_query_reply(st, 6u64)) == .Rescan { seq: 7u64 }
+}
+
+test "fsmonitor daemon state event trim advances rescan floor" {
+    let st = DaemonState { seq: 1u64, rescan_floor: 1u64, events: [], stopping: false }
+    let root = "/repo"
+    let prefix = "/repo/"
+
+    // Push 8195 events to trigger trim (> 8192)
+    for i in 0..8195u64 {
+        apply_fsevent(mut st, root, prefix, "/repo/f$i.txt", 0u32)
+    }
+    assert st.seq == 8196u64
+    assert st.events.len() <= MAX_EVENTS
+    assert st.rescan_floor > 1u64
+
+    // Queries older than rescan_floor must rescan
+    assert parse_query_reply(format_query_reply(st, st.rescan_floor - 1u64)) == .Rescan { seq: st.seq }
+
+    // Query at rescan_floor succeeds with newer paths
+    match parse_query_reply(format_query_reply(st, st.rescan_floor)) {
+        .Dirty { seq, paths, has_dir_event } => {
+            assert seq == st.seq
+            assert !has_dir_event
+            assert paths.len() == st.events.len()
+        }
+        _ => assert false
+    }
+}

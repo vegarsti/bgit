@@ -1,0 +1,819 @@
+namespace bgit.rename
+
+@derive(Eq, Show)
+pub struct RenameInfo {
+    pub old_path: str
+    pub score: u8
+}
+
+pub struct RenameResult {
+    pub changes: Vec<bgit.diff_cmd.FileChange>
+    pub rename_from: Map<str, RenameInfo>
+}
+
+@derive(Eq, Show)
+pub struct TreeRename {
+    pub old_path: str
+    pub new_path: str
+    pub score: u8
+}
+
+@derive(Eq, Hash)
+priv struct OidBaseKey {
+    pub oid: bgit.oid.Oid
+    pub base: str
+}
+
+@derive(Copy)
+priv struct RenameCand {
+    pub score: u8
+    pub same_base: bool
+    pub d_idx: u64
+    pub a_idx: u64
+}
+
+@overflow(wrap)
+priv fn fnv1a_chunk(data: [u8], start: u64, end: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in start..end {
+        h = (h ^ data[i].to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+priv fn basename_start(b: [u8]) -> u64 {
+    let i = b.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if b[i] == 47u8 {
+            return i + 1u64
+        }
+    }
+    0u64
+}
+
+priv fn path_basename(path: str) -> str {
+    let b: [u8] = path
+    let start = basename_start(b)
+    if start == 0u64 {
+        path.clone()
+    } else {
+        path[start..path.len()].clone()
+    }
+}
+
+priv fn same_basename(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let a_start = basename_start(ab)
+    let b_start = basename_start(bb)
+    let a_len = ab.len() - a_start
+    let b_len = bb.len() - b_start
+    if a_len != b_len { return false }
+    for k in 0..a_len {
+        if ab[a_start + k] != bb[b_start + k] { return false }
+    }
+    true
+}
+
+/// Compute Git `-M`-style similarity percentage (`0..=100`) between two file buffers.
+/// Returns `100u8` only when both buffers are empty or byte-identical; non-identical
+/// buffers are clamped to at most `99u8`.
+pub fn similarity_score(old_data: [u8], new_data: [u8]) -> u8 {
+    let old_len = old_data.len()
+    let new_len = new_data.len()
+    if old_len == 0u64 && new_len == 0u64 { return 100u8 }
+    if old_len == 0u64 || new_len == 0u64 { return 0u8 }
+    if old_len == new_len && std.bytes.cmp(old_data, new_data) == .Equal {
+        return 100u8
+    }
+
+    let max_len = if old_len > new_len { old_len } else { new_len }
+    let min_len = if old_len < new_len { old_len } else { new_len }
+    if min_len * 100u64 < max_len * 20u64 {
+        return 0u8
+    }
+
+    // Build chunk fingerprint table for `old_data` (split at '\n' or max 64 bytes).
+    let table = Map.new<u64, u64>()
+    let pos: u64 = 0u64
+    while pos < old_len {
+        let limit = if old_len - pos < 64u64 { old_len } else { pos + 64u64 }
+        let end = pos
+        while end < limit {
+            let b = old_data[end]
+            end = end + 1u64
+            if b == 10u8 { break }
+        }
+        let chunk_len = end - pos
+        let h = fnv1a_chunk(old_data, pos, end)
+        let prev = table.lookup(h) ?? 0u64
+        table.insert(h, prev + chunk_len)
+        pos = end
+    }
+
+    // Consume matching chunk weights while scanning `new_data`.
+    let matched_bytes: u64 = 0u64
+    pos = 0u64
+    while pos < new_len {
+        let limit = if new_len - pos < 64u64 { new_len } else { pos + 64u64 }
+        let end = pos
+        while end < limit {
+            let b = new_data[end]
+            end = end + 1u64
+            if b == 10u8 { break }
+        }
+        let chunk_len = end - pos
+        let h = fnv1a_chunk(new_data, pos, end)
+        let avail = table.lookup(h) ?? 0u64
+        if avail > 0u64 {
+            let take = if chunk_len < avail { chunk_len } else { avail }
+            matched_bytes = matched_bytes + take
+            table.insert(h, avail - take)
+        }
+        pos = end
+    }
+
+    let raw_score = (matched_bytes * 100u64) / max_len
+    if raw_score >= 100u64 {
+        99u8
+    } else {
+        raw_score.to_u8()
+    }
+}
+
+/// Detect exact (OID-based) and inexact (similarity-based) renames among file changes.
+/// `threshold` is typically `50u8` (Git's default `-M50%`).
+pub fn detect_renames(changes: Vec<bgit.diff_cmd.FileChange>, threshold: u8) -> RenameResult {
+    let n = changes.len()
+    let rename_from = Map.new<str, RenameInfo>()
+
+    let del_indices: Vec<u64> = []
+    let add_indices: Vec<u64> = []
+    for i in 0..n {
+        let st = changes[i].status
+        if st == "D" {
+            del_indices.push(i)
+        } else if st == "A" {
+            add_indices.push(i)
+        }
+    }
+
+    if del_indices.len() == 0u64 || add_indices.len() == 0u64 || threshold > 100u8 {
+        let out_changes = Vec.with_capacity<bgit.diff_cmd.FileChange>(n)
+        for i in 0..n {
+            out_changes.push(changes[i].clone())
+        }
+        out_changes.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+        return RenameResult { changes: move out_changes, rename_from }
+    }
+
+    // Sort D/A indices by path ascending so tie-breaking is deterministic.
+    del_indices.sort_by { a, b => std.bytes.cmp(changes[a].path, changes[b].path) }
+    add_indices.sort_by { a, b => std.bytes.cmp(changes[a].path, changes[b].path) }
+
+    let matched = Vec.with_capacity<bool>(n)
+    for _ in 0..n { matched.push(false) }
+    let pairs: Vec<(u64, u64, u8)> = []
+
+    // Pass 1a: O(N) exact non-zero OID match preferring identical basename.
+    let base_key_to_bucket = Map.new<OidBaseKey, u64>()
+    let base_buckets: Vec<Vec<u64>> = []
+    let base_cursors: Vec<u64> = []
+    for di in del_indices {
+        let oid = changes[di].old_oid
+        if oid.is_zero() { continue }
+        let key = OidBaseKey { oid, base: path_basename(changes[di].path) }
+        if base_key_to_bucket.lookup(key) is .Some(bi) {
+            base_buckets[bi].push(di)
+        } else {
+            let bi = base_buckets.len()
+            base_key_to_bucket.insert(move key, bi)
+            base_buckets.push([di])
+            base_cursors.push(0u64)
+        }
+    }
+    for ai in add_indices {
+        let oid = changes[ai].new_oid
+        if oid.is_zero() { continue }
+        let key = OidBaseKey { oid, base: path_basename(changes[ai].path) }
+        if base_key_to_bucket.lookup(key) is .Some(bi) {
+            let cur = base_cursors[bi]
+            if cur < base_buckets[bi].len() {
+                let di = base_buckets[bi][cur]
+                base_cursors[bi] = cur + 1u64
+                matched[di] = true
+                matched[ai] = true
+                pairs.push((di, ai, 100u8))
+            }
+        }
+    }
+
+    // Pass 1b: O(N) exact non-zero OID match for remaining unmatched D/A entries.
+    let oid_to_bucket = Map.new<bgit.oid.Oid, u64>()
+    let oid_buckets: Vec<Vec<u64>> = []
+    let oid_cursors: Vec<u64> = []
+    for di in del_indices {
+        if matched[di] { continue }
+        let oid = changes[di].old_oid
+        if oid.is_zero() { continue }
+        if oid_to_bucket.lookup(oid) is .Some(bi) {
+            oid_buckets[bi].push(di)
+        } else {
+            let bi = oid_buckets.len()
+            oid_to_bucket.insert(oid, bi)
+            oid_buckets.push([di])
+            oid_cursors.push(0u64)
+        }
+    }
+    for ai in add_indices {
+        if matched[ai] { continue }
+        let oid = changes[ai].new_oid
+        if oid.is_zero() { continue }
+        if oid_to_bucket.lookup(oid) is .Some(bi) {
+            let cur = oid_cursors[bi]
+            if cur < oid_buckets[bi].len() {
+                let di = oid_buckets[bi][cur]
+                oid_cursors[bi] = cur + 1u64
+                matched[di] = true
+                matched[ai] = true
+                pairs.push((di, ai, 100u8))
+            }
+        }
+    }
+
+    // Pass 2: inexact similarity renames (capped at nd * na <= 160000).
+    let rem_del: Vec<u64> = []
+    for di in del_indices {
+        if !matched[di] { rem_del.push(di) }
+    }
+    let rem_add: Vec<u64> = []
+    for ai in add_indices {
+        if !matched[ai] { rem_add.push(ai) }
+    }
+    let nd = rem_del.len()
+    let na = rem_add.len()
+    if nd > 0u64 && na > 0u64 && nd <= 160000u64 / na {
+        let thresh64 = threshold.to_u64()
+        let cands: Vec<RenameCand> = []
+        for di in rem_del {
+            let d_len = changes[di].old_bytes.len()
+            let d_oid = changes[di].old_oid
+            for ai in rem_add {
+                let a_len = changes[ai].new_bytes.len()
+                let a_oid = changes[ai].new_oid
+                // Skip unloaded blob pairs with distinct non-zero OIDs.
+                if d_len == 0u64 && a_len == 0u64 && !d_oid.is_zero() && !a_oid.is_zero() && d_oid != a_oid {
+                    continue
+                }
+                let min_len = if d_len < a_len { d_len } else { a_len }
+                let max_len = if d_len > a_len { d_len } else { a_len }
+                if min_len * 100u64 < max_len * thresh64 {
+                    continue
+                }
+                let score = similarity_score(changes[di].old_bytes.view_of(), changes[ai].new_bytes.view_of())
+                if score >= threshold {
+                    let sb = same_basename(changes[di].path, changes[ai].path)
+                    cands.push(RenameCand { score, same_base: sb, d_idx: di, a_idx: ai })
+                }
+            }
+        }
+        cands.sort_by { a, b =>
+            if a.score > b.score { return .Less }
+            if a.score < b.score { return .Greater }
+            if a.same_base && !b.same_base { return .Less }
+            if !a.same_base && b.same_base { return .Greater }
+            let dp = std.bytes.cmp(changes[a.d_idx].path, changes[b.d_idx].path)
+            if dp != .Equal { return dp }
+            std.bytes.cmp(changes[a.a_idx].path, changes[b.a_idx].path)
+        }
+        for cand in cands {
+            if !matched[cand.d_idx] && !matched[cand.a_idx] {
+                matched[cand.d_idx] = true
+                matched[cand.a_idx] = true
+                pairs.push((cand.d_idx, cand.a_idx, cand.score))
+            }
+        }
+    }
+
+    // Rebuild output list: unmatched D/A and all M entries as-is, plus paired R<score> entries.
+    let out_changes = Vec.with_capacity<bgit.diff_cmd.FileChange>(n)
+    for i in 0..n {
+        if !matched[i] {
+            out_changes.push(changes[i].clone())
+        }
+    }
+    for pair in pairs {
+        let (di, ai, score) = pair
+        let d = changes[di]
+        let a = changes[ai]
+        out_changes.push(bgit.diff_cmd.FileChange {
+            path: a.path.clone(),
+            status: "R$score",
+            old_mode: d.old_mode,
+            new_mode: a.new_mode,
+            old_oid: d.old_oid,
+            new_oid: a.new_oid,
+            old_bytes: d.old_bytes.clone(),
+            new_bytes: a.new_bytes.clone(),
+        })
+        rename_from.insert(a.path.clone(), RenameInfo {
+            old_path: d.path.clone(),
+            score,
+        })
+    }
+
+    out_changes.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    RenameResult { changes: move out_changes, rename_from }
+}
+
+priv fn read_flat_entry_bytes(
+    mut store: bgit.object.ObjectStore,
+    entry: bgit.object.FlatEntry,
+) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Error } {
+    if entry.mode == 0o160000u32 {
+        return std.bytes.of_str("Subproject commit ${entry.oid.to_hex()}\n")
+    }
+    store.read(entry.oid)?.data
+}
+
+/// Detect renames between deleted and added tree entries for 3-way merge rename handling.
+/// Pass 1 matches exact OIDs with zero blob reads; Pass 2 reads remaining blobs (when
+/// `nd * na <= 40000`) and greedily pairs candidates meeting `threshold`.
+pub fn detect_tree_renames(
+    mut store: bgit.object.ObjectStore,
+    deleted: [(str, bgit.object.FlatEntry)],
+    added: [(str, bgit.object.FlatEntry)],
+    threshold: u8,
+) -> Vec<TreeRename> needs { std.sys.Fs } fails { bgit.Error } {
+    let nd_all = deleted.len()
+    let na_all = added.len()
+    if nd_all == 0u64 || na_all == 0u64 || threshold > 100u8 {
+        return []
+    }
+
+    let del_order = Vec.with_capacity<u64>(nd_all)
+    for i in 0..nd_all { del_order.push(i) }
+    del_order.sort_by { a, b => std.bytes.cmp(deleted[a].0, deleted[b].0) }
+
+    let add_order = Vec.with_capacity<u64>(na_all)
+    for j in 0..na_all { add_order.push(j) }
+    add_order.sort_by { a, b => std.bytes.cmp(added[a].0, added[b].0) }
+
+    let used_del = Vec.with_capacity<bool>(nd_all)
+    for _ in 0..nd_all { used_del.push(false) }
+    let used_add = Vec.with_capacity<bool>(na_all)
+    for _ in 0..na_all { used_add.push(false) }
+
+    let out: Vec<TreeRename> = []
+
+    // Pass 1a: exact non-zero OID match preferring same basename (0 blob reads).
+    let base_key_to_bucket = Map.new<OidBaseKey, u64>()
+    let base_buckets: Vec<Vec<u64>> = []
+    let base_cursors: Vec<u64> = []
+    for di in del_order {
+        let oid = deleted[di].1.oid
+        if oid.is_zero() { continue }
+        let key = OidBaseKey { oid, base: path_basename(deleted[di].0) }
+        if base_key_to_bucket.lookup(key) is .Some(bi) {
+            base_buckets[bi].push(di)
+        } else {
+            let bi = base_buckets.len()
+            base_key_to_bucket.insert(move key, bi)
+            base_buckets.push([di])
+            base_cursors.push(0u64)
+        }
+    }
+    for ai in add_order {
+        let oid = added[ai].1.oid
+        if oid.is_zero() { continue }
+        let key = OidBaseKey { oid, base: path_basename(added[ai].0) }
+        if base_key_to_bucket.lookup(key) is .Some(bi) {
+            let cur = base_cursors[bi]
+            if cur < base_buckets[bi].len() {
+                let di = base_buckets[bi][cur]
+                base_cursors[bi] = cur + 1u64
+                used_del[di] = true
+                used_add[ai] = true
+                out.push(TreeRename {
+                    old_path: deleted[di].0.clone(),
+                    new_path: added[ai].0.clone(),
+                    score: 100u8,
+                })
+            }
+        }
+    }
+
+    // Pass 1b: remaining exact non-zero OID matches (0 blob reads).
+    let oid_to_bucket = Map.new<bgit.oid.Oid, u64>()
+    let oid_buckets: Vec<Vec<u64>> = []
+    let oid_cursors: Vec<u64> = []
+    for di in del_order {
+        if used_del[di] { continue }
+        let oid = deleted[di].1.oid
+        if oid.is_zero() { continue }
+        if oid_to_bucket.lookup(oid) is .Some(bi) {
+            oid_buckets[bi].push(di)
+        } else {
+            let bi = oid_buckets.len()
+            oid_to_bucket.insert(oid, bi)
+            oid_buckets.push([di])
+            oid_cursors.push(0u64)
+        }
+    }
+    for ai in add_order {
+        if used_add[ai] { continue }
+        let oid = added[ai].1.oid
+        if oid.is_zero() { continue }
+        if oid_to_bucket.lookup(oid) is .Some(bi) {
+            let cur = oid_cursors[bi]
+            if cur < oid_buckets[bi].len() {
+                let di = oid_buckets[bi][cur]
+                oid_cursors[bi] = cur + 1u64
+                used_del[di] = true
+                used_add[ai] = true
+                out.push(TreeRename {
+                    old_path: deleted[di].0.clone(),
+                    new_path: added[ai].0.clone(),
+                    score: 100u8,
+                })
+            }
+        }
+    }
+
+    // Pass 2: inexact similarity matching on remaining entries (capped at nd * na <= 40000).
+    let rem_del: Vec<u64> = []
+    for di in del_order {
+        if !used_del[di] { rem_del.push(di) }
+    }
+    let rem_add: Vec<u64> = []
+    for ai in add_order {
+        if !used_add[ai] { rem_add.push(ai) }
+    }
+    let nd = rem_del.len()
+    let na = rem_add.len()
+    if threshold < 100u8 && nd > 0u64 && na > 0u64 && nd <= 40000u64 / na {
+        let del_blobs = Vec.with_capacity<Vec<u8>>(nd)
+        for di in rem_del {
+            let bytes = read_flat_entry_bytes(mut store, deleted[di].1)?
+            del_blobs.push(move bytes)
+        }
+        let add_blobs = Vec.with_capacity<Vec<u8>>(na)
+        for ai in rem_add {
+            let bytes = read_flat_entry_bytes(mut store, added[ai].1)?
+            add_blobs.push(move bytes)
+        }
+
+        let thresh64 = threshold.to_u64()
+        let cands: Vec<RenameCand> = []
+        for d_pos in 0..nd {
+            let di = rem_del[d_pos]
+            let d_len = del_blobs[d_pos].len()
+            for a_pos in 0..na {
+                let ai = rem_add[a_pos]
+                let a_len = add_blobs[a_pos].len()
+                let min_len = if d_len < a_len { d_len } else { a_len }
+                let max_len = if d_len > a_len { d_len } else { a_len }
+                if min_len * 100u64 < max_len * thresh64 {
+                    continue
+                }
+                let score = similarity_score(del_blobs[d_pos].view_of(), add_blobs[a_pos].view_of())
+                if score >= threshold {
+                    let sb = same_basename(deleted[di].0, added[ai].0)
+                    cands.push(RenameCand { score, same_base: sb, d_idx: di, a_idx: ai })
+                }
+            }
+        }
+        cands.sort_by { a, b =>
+            if a.score > b.score { return .Less }
+            if a.score < b.score { return .Greater }
+            if a.same_base && !b.same_base { return .Less }
+            if !a.same_base && b.same_base { return .Greater }
+            let dp = std.bytes.cmp(deleted[a.d_idx].0, deleted[b.d_idx].0)
+            if dp != .Equal { return dp }
+            std.bytes.cmp(added[a.a_idx].0, added[b.a_idx].0)
+        }
+        for cand in cands {
+            if !used_del[cand.d_idx] && !used_add[cand.a_idx] {
+                used_del[cand.d_idx] = true
+                used_add[cand.a_idx] = true
+                out.push(TreeRename {
+                    old_path: deleted[cand.d_idx].0.clone(),
+                    new_path: added[cand.a_idx].0.clone(),
+                    score: cand.score,
+                })
+            }
+        }
+    }
+
+    out.sort_by { a, b =>
+        let c = std.bytes.cmp(a.old_path, b.old_path)
+        if c != .Equal { return c }
+        std.bytes.cmp(a.new_path, b.new_path)
+    }
+    move out
+}
+
+// --- Unit tests ---
+
+priv fn make_deleted(path: str, content: str) -> bgit.diff_cmd.FileChange {
+    let bytes = std.bytes.of_str(content)
+    let oid = bgit.oid.hash_object("blob", bytes.view_of())
+    bgit.diff_cmd.FileChange {
+        path: path.clone(),
+        status: "D",
+        old_mode: 0o100644u32,
+        new_mode: 0u32,
+        old_oid: oid,
+        new_oid: bgit.oid.Oid.zero(),
+        old_bytes: move bytes,
+        new_bytes: [],
+    }
+}
+
+priv fn make_added(path: str, content: str) -> bgit.diff_cmd.FileChange {
+    let bytes = std.bytes.of_str(content)
+    let oid = bgit.oid.hash_object("blob", bytes.view_of())
+    bgit.diff_cmd.FileChange {
+        path: path.clone(),
+        status: "A",
+        old_mode: 0u32,
+        new_mode: 0o100644u32,
+        old_oid: bgit.oid.Oid.zero(),
+        new_oid: oid,
+        old_bytes: [],
+        new_bytes: move bytes,
+    }
+}
+
+priv fn make_modified(path: str, old_content: str, new_content: str) -> bgit.diff_cmd.FileChange {
+    let ob = std.bytes.of_str(old_content)
+    let nb = std.bytes.of_str(new_content)
+    let ooid = bgit.oid.hash_object("blob", ob.view_of())
+    let noid = bgit.oid.hash_object("blob", nb.view_of())
+    bgit.diff_cmd.FileChange {
+        path: path.clone(),
+        status: "M",
+        old_mode: 0o100644u32,
+        new_mode: 0o100644u32,
+        old_oid: ooid,
+        new_oid: noid,
+        old_bytes: move ob,
+        new_bytes: move nb,
+    }
+}
+
+test "similarity score handles empty, exact, edited, reordered, binary, and size bounds" {
+    let empty: Vec<u8> = []
+    let hello = std.bytes.of_str("hello\nworld\n")
+    assert similarity_score(empty.view_of(), empty.view_of()) == 100u8
+    assert similarity_score(empty.view_of(), hello.view_of()) == 0u8
+    assert similarity_score(hello.view_of(), empty.view_of()) == 0u8
+    assert similarity_score(hello.view_of(), hello.view_of()) == 100u8
+
+    // Reordered identical lines must clamp to 99u8 (100u8 is only for exact byte equality).
+    let ab = std.bytes.of_str("alpha line\nbeta line\n")
+    let ba = std.bytes.of_str("beta line\nalpha line\n")
+    assert similarity_score(ab.view_of(), ba.view_of()) == 99u8
+
+    // Repeated lines consume weights without double-counting.
+    let rep2 = std.bytes.of_str("dup\ndup\n")
+    let rep4 = std.bytes.of_str("dup\ndup\ndup\ndup\n")
+    assert similarity_score(rep2.view_of(), rep4.view_of()) == 50u8
+
+    // Size ratio below 20% immediately scores 0.
+    let small = std.bytes.of_str("0123456789")
+    let huge = std.bytes.of_str("012345678901234567890123456789012345678901234567890123456789")
+    assert similarity_score(small.view_of(), huge.view_of()) == 0u8
+
+    // 80% edited file: 8 of 10 equal-length lines preserved.
+    let old_txt = std.bytes.of_str(
+        "line_0000\nline_0001\nline_0002\nline_0003\nline_0004\nline_0005\nline_0006\nline_0007\nline_0008\nline_0009\n"
+    )
+    let new_txt = std.bytes.of_str(
+        "line_0000\nline_0001\nline_0002\nline_0003\nline_0004\nline_0005\nline_0006\nline_0007\nEDIT_0008\nEDIT_0009\n"
+    )
+    assert similarity_score(old_txt.view_of(), new_txt.view_of()) == 80u8
+
+    // Binary data without newlines uses 64-byte chunks: 3 of 4 chunks identical => 75%.
+    let bin_a: Vec<u8> = []
+    let bin_b: Vec<u8> = []
+    for i in 0..256u64 {
+        let v = ((i * 7u64 + 3u64) % 251u64).to_u8()
+        bin_a.push(v)
+        bin_b.push(if i == 100u64 { v ^ 0xffu8 } else { v })
+    }
+    assert similarity_score(bin_a.view_of(), bin_b.view_of()) == 75u8
+}
+
+test "detect exact 100 percent rename and same basename preference" {
+    let body = "fn main() {\n    print(\"hello\")\n}\n"
+    let added = make_added("src/main.blood", body)
+    added.new_mode = 0o100755u32
+    let changes: Vec<bgit.diff_cmd.FileChange> = [
+        make_deleted("old/main.blood", body),
+        move added,
+        make_modified("README.md", "v1\n", "v2\n"),
+    ]
+    let res = detect_renames(changes, 50u8)
+    assert res.changes.len() == 2u64
+    assert res.changes[0].path == "README.md"
+    assert res.changes[0].status == "M"
+    assert res.changes[1].path == "src/main.blood"
+    assert res.changes[1].status == "R100"
+    assert res.changes[1].old_mode == 0o100644u32
+    assert res.changes[1].new_mode == 0o100755u32
+    assert res.changes[1].old_oid == res.changes[1].new_oid
+    assert res.rename_from.lookup("src/main.blood") == .Some(RenameInfo {
+        old_path: "old/main.blood",
+        score: 100u8,
+    })
+
+    // Multiple identical-OID candidates prefer matching the same basename first.
+    let dup = "shared boilerplate content\nline 2\n"
+    let multi: Vec<bgit.diff_cmd.FileChange> = [
+        make_deleted("a/alpha.txt", dup),
+        make_deleted("b/beta.txt", dup),
+        make_added("out/beta.txt", dup),
+        make_added("out/gamma.txt", dup),
+    ]
+    let mres = detect_renames(multi, 50u8)
+    assert mres.changes.len() == 2u64
+    assert mres.rename_from.lookup("out/beta.txt") == .Some(RenameInfo {
+        old_path: "b/beta.txt",
+        score: 100u8,
+    })
+    assert mres.rename_from.lookup("out/gamma.txt") == .Some(RenameInfo {
+        old_path: "a/alpha.txt",
+        score: 100u8,
+    })
+}
+
+test "detect inexact 80 percent edited rename" {
+    let old_text = "line_0000\nline_0001\nline_0002\nline_0003\nline_0004\nline_0005\nline_0006\nline_0007\nline_0008\nline_0009\n"
+    let new_text = "line_0000\nline_0001\nline_0002\nline_0003\nline_0004\nline_0005\nline_0006\nline_0007\nCHANGED_8\nCHANGED_9\n"
+    let changes: Vec<bgit.diff_cmd.FileChange> = [
+        make_deleted("pkg/old_name.blood", old_text),
+        make_added("pkg/new_name.blood", new_text),
+    ]
+    let res = detect_renames(changes, 50u8)
+    assert res.changes.len() == 1u64
+    assert res.changes[0].path == "pkg/new_name.blood"
+    assert res.changes[0].status == "R80"
+    assert res.changes[0].old_oid != res.changes[0].new_oid
+    assert res.rename_from.lookup("pkg/new_name.blood") == .Some(RenameInfo {
+        old_path: "pkg/old_name.blood",
+        score: 80u8,
+    })
+}
+
+test "unrelated delete and add below 50 percent threshold are not paired" {
+    let old_text = "alpha one\nalpha two\nalpha three\nalpha four\nalpha five\n"
+    let new_text = "omega 1\nomega 2\nomega 3\nomega 4\nomega 5\n"
+    let changes: Vec<bgit.diff_cmd.FileChange> = [
+        make_deleted("old/alpha.txt", old_text),
+        make_added("new/omega.txt", new_text),
+    ]
+    let res = detect_renames(changes, 50u8)
+    assert res.changes.len() == 2u64
+    assert res.rename_from.len() == 0u64
+    assert res.changes[0].path == "new/omega.txt" && res.changes[0].status == "A"
+    assert res.changes[1].path == "old/alpha.txt" && res.changes[1].status == "D"
+
+    // Unloaded blobs (empty bytes) with distinct non-zero OIDs must not false-match.
+    let o1 = bgit.oid.Oid.from_hex("1111111111111111111111111111111111111111")?
+    let o2 = bgit.oid.Oid.from_hex("2222222222222222222222222222222222222222")?
+    let unloaded: Vec<bgit.diff_cmd.FileChange> = [
+        bgit.diff_cmd.FileChange {
+            path: "a.txt", status: "D", old_mode: 0o100644u32, new_mode: 0u32,
+            old_oid: o1, new_oid: bgit.oid.Oid.zero(), old_bytes: [], new_bytes: [],
+        },
+        bgit.diff_cmd.FileChange {
+            path: "b.txt", status: "A", old_mode: 0u32, new_mode: 0o100644u32,
+            old_oid: bgit.oid.Oid.zero(), new_oid: o2, old_bytes: [], new_bytes: [],
+        },
+    ]
+    let ures = detect_renames(unloaded, 50u8)
+    assert ures.changes.len() == 2u64
+    assert ures.rename_from.len() == 0u64
+}
+
+test "greedy highest score selection and basename tie-break across multiple candidates" {
+    let src = "line_0000\nline_0001\nline_0002\nline_0003\nline_0004\nline_0005\nline_0006\nline_0007\nline_0008\nline_0009\n"
+    // 60% match, alphabetically earlier
+    let cand60 = "line_0000\nline_0001\nline_0002\nline_0003\nline_0004\nline_0005\nxxxx_0006\nxxxx_0007\nxxxx_0008\nxxxx_0009\n"
+    // 90% match, alphabetically later
+    let cand90 = "line_0000\nline_0001\nline_0002\nline_0003\nline_0004\nline_0005\nline_0006\nline_0007\nline_0008\nyyyy_0009\n"
+
+    let changes: Vec<bgit.diff_cmd.FileChange> = [
+        make_deleted("old/source.txt", src),
+        make_added("new/aaa_worse.txt", cand60),
+        make_added("new/zzz_best.txt", cand90),
+    ]
+    let res = detect_renames(changes, 50u8)
+    assert res.changes.len() == 2u64
+    assert res.changes[0].path == "new/aaa_worse.txt" && res.changes[0].status == "A"
+    assert res.changes[1].path == "new/zzz_best.txt" && res.changes[1].status == "R90"
+    assert res.rename_from.lookup("new/zzz_best.txt") == .Some(RenameInfo {
+        old_path: "old/source.txt",
+        score: 90u8,
+    })
+
+    // 2-to-2 competition: greedy picks the higher-scoring pairs first.
+    let d1 = "a_0000000\na_0000001\na_0000002\na_0000003\na_0000004\na_0000005\na_0000006\na_0000007\na_0000008\na_0000009\n"
+    let d2 = "a_0000000\na_0000001\na_0000002\na_0000003\na_0000004\na_0000005\nb_0000006\nb_0000007\nb_0000008\nb_0000009\n"
+    // a1 matches d1 at 90%, d2 at 60%
+    let a1 = "a_0000000\na_0000001\na_0000002\na_0000003\na_0000004\na_0000005\na_0000006\na_0000007\na_0000008\nc_0000009\n"
+    // a2 matches d2 at 90%, d1 at 60%
+    let a2 = "a_0000000\na_0000001\na_0000002\na_0000003\na_0000004\na_0000005\nb_0000006\nb_0000007\nb_0000008\nd_0000009\n"
+    let comp: Vec<bgit.diff_cmd.FileChange> = [
+        make_deleted("old/d1.txt", d1),
+        make_deleted("old/d2.txt", d2),
+        make_added("new/a2.txt", a2),
+        make_added("new/a1.txt", a1),
+    ]
+    let cres = detect_renames(comp, 50u8)
+    assert cres.changes.len() == 2u64
+    assert cres.rename_from.lookup("new/a1.txt") == .Some(RenameInfo {
+        old_path: "old/d1.txt",
+        score: 90u8,
+    })
+    assert cres.rename_from.lookup("new/a2.txt") == .Some(RenameInfo {
+        old_path: "old/d2.txt",
+        score: 90u8,
+    })
+
+    // Equal-score tie-break prefers matching same basename even if alphabetically later.
+    let edited_a = "line_0000\nline_0001\nline_0002\nline_0003\nline_0004\nline_0005\nline_0006\nline_0007\nline_0008\nedit_AAAA\n"
+    let edited_b = "line_0000\nline_0001\nline_0002\nline_0003\nline_0004\nline_0005\nline_0006\nline_0007\nline_0008\nedit_BBBB\n"
+    let tie: Vec<bgit.diff_cmd.FileChange> = [
+        make_deleted("dir1/target.txt", src),
+        make_added("dir2/aaa_other.txt", edited_a),
+        make_added("dir2/target.txt", edited_b),
+    ]
+    let tres = detect_renames(tie, 50u8)
+    assert tres.rename_from.lookup("dir2/target.txt") == .Some(RenameInfo {
+        old_path: "dir1/target.txt",
+        score: 90u8,
+    })
+}
+
+test "detect tree renames exact zero-read and inexact via MemFs" {
+    provide { std.sys.MemFs } {
+        let objects_dir = "/repo/.git/objects"
+        std.sys.Fs.make_dir_all(objects_dir)?
+
+        let edit_old = std.bytes.of_str(
+            "line_0000\nline_0001\nline_0002\nline_0003\nline_0004\nline_0005\nline_0006\nline_0007\nline_0008\nline_0009\n"
+        )
+        let edit_new = std.bytes.of_str(
+            "line_0000\nline_0001\nline_0002\nline_0003\nline_0004\nline_0005\nline_0006\nline_0007\nEDITED_08\nEDITED_09\n"
+        )
+        let unrel_old = std.bytes.of_str("totally different deleted content\nwith unique text\n")
+        let unrel_new = std.bytes.of_str("completely unrelated added file\nnothing shared here\n")
+
+        let oid_edit_old = bgit.object.write_loose_object(objects_dir, .Blob, edit_old.view_of())?
+        let oid_edit_new = bgit.object.write_loose_object(objects_dir, .Blob, edit_new.view_of())?
+        let oid_unrel_old = bgit.object.write_loose_object(objects_dir, .Blob, unrel_old.view_of())?
+        let oid_unrel_new = bgit.object.write_loose_object(objects_dir, .Blob, unrel_new.view_of())?
+
+        // Intentionally NOT written to MemFs to prove Pass 1 performs 0 blob reads!
+        let oid_exact = bgit.oid.Oid.from_hex("1234567890abcdef1234567890abcdef12345678")?
+
+        let deleted: Vec<(str, bgit.object.FlatEntry)> = [
+            ("old/exact.txt", bgit.object.FlatEntry { mode: 0o100644u32, oid: oid_exact }),
+            ("old/edited.txt", bgit.object.FlatEntry { mode: 0o100644u32, oid: oid_edit_old }),
+            ("old/gone.txt", bgit.object.FlatEntry { mode: 0o100644u32, oid: oid_unrel_old }),
+        ]
+        let added: Vec<(str, bgit.object.FlatEntry)> = [
+            ("new/exact.txt", bgit.object.FlatEntry { mode: 0o100644u32, oid: oid_exact }),
+            ("new/edited.txt", bgit.object.FlatEntry { mode: 0o100644u32, oid: oid_edit_new }),
+            ("new/fresh.txt", bgit.object.FlatEntry { mode: 0o100644u32, oid: oid_unrel_new }),
+        ]
+
+        let store = bgit.object.ObjectStore.new(objects_dir)
+        defer store.close()
+
+        let renames = detect_tree_renames(mut store, deleted.view_of(), added.view_of(), 50u8)?
+        assert renames.len() == 2u64
+        assert renames[0] == TreeRename {
+            old_path: "old/edited.txt",
+            new_path: "new/edited.txt",
+            score: 80u8,
+        }
+        assert renames[1] == TreeRename {
+            old_path: "old/exact.txt",
+            new_path: "new/exact.txt",
+            score: 100u8,
+        }
+
+        // At threshold 100, only exact OID matches are returned with zero blob reads.
+        let exact_only = detect_tree_renames(mut store, deleted.view_of(), added.view_of(), 100u8)?
+        assert exact_only.len() == 1u64
+        assert exact_only[0] == TreeRename {
+            old_path: "old/exact.txt",
+            new_path: "new/exact.txt",
+            score: 100u8,
+        }
+    }
+}

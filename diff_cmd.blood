@@ -15,6 +15,8 @@ pub struct DiffOpts {
     pub rev_b: Option<str>
     pub paths: Vec<str> = []
     pub color: bool = false
+    pub detect_renames: bool = true
+    pub rename_threshold: u8 = 50u8
 }
 
 pub struct FileChange {
@@ -140,13 +142,26 @@ priv fn emit_unified_patch(
     }
 }
 
-priv fn format_one_patch(c: FileChange, color: bool) -> std.bytes.Bytes {
+priv fn format_one_patch_renamed(c: FileChange, rename_opt: Option<bgit.rename.RenameInfo>, color: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
+    let a_path = match rename_opt { .Some(ri) => ri.old_path.clone(), .None => c.path.clone() }
     if color { out.push_str("\x1b[1m") }
-    out.push_str("diff --git a/${c.path} b/${c.path}")
+    out.push_str("diff --git a/$a_path b/${c.path}")
     if color { out.push_str("\x1b[m") }
     out.push_byte(10u8)
-    if c.status == "A" {
+
+    if rename_opt is .Some(ri) {
+        if color { out.push_str("\x1b[1m") }
+        out.push_str("similarity index ${ri.score}%\nrename from ${ri.old_path}\nrename to ${c.path}")
+        if c.old_mode != c.new_mode && c.old_mode != 0u32 && c.new_mode != 0u32 {
+            out.push_str("\nold mode ${bgit.object.format_mode(c.old_mode)}\nnew mode ${bgit.object.format_mode(c.new_mode)}")
+        }
+        if color { out.push_str("\x1b[m") }
+        out.push_byte(10u8)
+        if ri.score == 100u8 {
+            return move out
+        }
+    } else if c.status == "A" {
         if color { out.push_str("\x1b[1m") }
         out.push_str("new file mode ${bgit.object.format_mode(c.new_mode)}")
         if color { out.push_str("\x1b[m") }
@@ -162,10 +177,11 @@ priv fn format_one_patch(c: FileChange, color: bool) -> std.bytes.Bytes {
         if color { out.push_str("\x1b[m") }
         out.push_byte(10u8)
     }
+
     let old_s = c.old_oid.short(9)
     let new_s = c.new_oid.short(9)
     if color { out.push_str("\x1b[1m") }
-    if c.status == "M" && c.old_mode == c.new_mode && c.new_mode != 0u32 {
+    if (c.status == "M" || rename_opt.is_some()) && c.old_mode == c.new_mode && c.new_mode != 0u32 {
         out.push_str("index $old_s..$new_s ${bgit.object.format_mode(c.new_mode)}")
     } else {
         out.push_str("index $old_s..$new_s")
@@ -174,11 +190,11 @@ priv fn format_one_patch(c: FileChange, color: bool) -> std.bytes.Bytes {
     out.push_byte(10u8)
 
     if is_binary(c.old_bytes.view_of()) || is_binary(c.new_bytes.view_of()) {
-        let la = if c.status == "A" { "/dev/null" } else { "a/${c.path}" }
+        let la = if c.status == "A" { "/dev/null" } else { "a/$a_path" }
         let lb = if c.status == "D" { "/dev/null" } else { "b/${c.path}" }
         out.push_str("Binary files $la and $lb differ\n")
     } else {
-        let la = if c.status == "A" { "/dev/null" } else { "a/${c.path}" }
+        let la = if c.status == "A" { "/dev/null" } else { "a/$a_path" }
         let lb = if c.status == "D" { "/dev/null" } else { "b/${c.path}" }
         let uni = diff.format_unified(c.old_bytes.view_of(), c.new_bytes.view_of(), la, lb, 3)
         emit_unified_patch(c.old_bytes.view_of(), uni.view_of(), color, mut out)
@@ -186,16 +202,25 @@ priv fn format_one_patch(c: FileChange, color: bool) -> std.bytes.Bytes {
     move out
 }
 
-pub fn format_changes_par(changes: [FileChange], mode: DiffMode, color: bool) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+pub fn format_changes_with_renames_par(
+    changes: [FileChange],
+    rename_from: Map<str, bgit.rename.RenameInfo>,
+    mode: DiffMode,
+    color: bool,
+) -> std.bytes.Bytes needs { std.tasks.Tasks } {
     if mode == .Patch && changes.len >= 4u64 {
-        let parts = std.tasks.par_map(changes, |c| format_one_patch(c, color))
+        let parts = std.tasks.par_map(changes, |c| format_one_patch_renamed(c, rename_from.lookup(c.path), color))
         let total: u64 = 0u64
         for p in parts { total = total + p.len() }
         let out = std.bytes.Bytes.with_capacity(total)
         for p in parts { out.push_bytes(p.view_of()) }
         return move out
     }
-    format_changes_styled(changes, mode, color)
+    format_changes_with_renames(changes, rename_from, mode, color)
+}
+
+pub fn format_changes_par(changes: [FileChange], mode: DiffMode, color: bool) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    format_changes_with_renames_par(changes, Map.new<str, bgit.rename.RenameInfo>(), mode, color)
 }
 
 pub fn format_changes(changes: [FileChange], mode: DiffMode) -> std.bytes.Bytes {
@@ -203,6 +228,15 @@ pub fn format_changes(changes: [FileChange], mode: DiffMode) -> std.bytes.Bytes 
 }
 
 pub fn format_changes_styled(changes: [FileChange], mode: DiffMode, color: bool) -> std.bytes.Bytes {
+    format_changes_with_renames(changes, Map.new<str, bgit.rename.RenameInfo>(), mode, color)
+}
+
+pub fn format_changes_with_renames(
+    changes: [FileChange],
+    rename_from: Map<str, bgit.rename.RenameInfo>,
+    mode: DiffMode,
+    color: bool,
+) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     if mode == .NameOnly {
         for c in changes {
@@ -212,21 +246,32 @@ pub fn format_changes_styled(changes: [FileChange], mode: DiffMode, color: bool)
     }
     if mode == .NameStatus {
         for c in changes {
-            out.push_str("${c.status}\t${c.path}\n")
+            match rename_from.lookup(c.path) {
+                .Some(ri) => out.push_str("${c.status}\t${ri.old_path}\t${c.path}\n")
+                .None => out.push_str("${c.status}\t${c.path}\n")
+            }
         }
         return move out
     }
     if mode == .Stat {
+        let labels: Vec<str> = []
         let max_path: u64 = 0u64
         for c in changes {
-            if c.path.len() > max_path { max_path = c.path.len() }
+            let lbl = match rename_from.lookup(c.path) {
+                .Some(ri) => "${ri.old_path} => ${c.path}"
+                .None => c.path.clone()
+            }
+            if lbl.len() > max_path { max_path = lbl.len() }
+            labels.push(move lbl)
         }
         let total_ins: u64 = 0
         let total_del: u64 = 0
-        for c in changes {
+        for idx in 0..changes.len {
+            let c = changes[idx]
+            let lbl = labels[idx]
             out.push_byte(32u8)
-            out.push_str(c.path)
-            let pad = max_path - c.path.len()
+            out.push_str(lbl)
+            let pad = max_path - lbl.len()
             for _ in 0..pad { out.push_byte(32u8) }
             if is_binary(c.old_bytes.view_of()) || is_binary(c.new_bytes.view_of()) {
                 out.push_str(" | Bin ${c.old_bytes.len()} -> ${c.new_bytes.len()} bytes\n")
@@ -274,7 +319,7 @@ pub fn format_changes_styled(changes: [FileChange], mode: DiffMode, color: bool)
 
     // Unified patch mode
     for c in changes {
-        let p = format_one_patch(c, color)
+        let p = format_one_patch_renamed(c, rename_from.lookup(c.path), color)
         out.push_bytes(p.view_of())
     }
     move out
@@ -786,9 +831,34 @@ pub fn run(r: bgit.repo.Repo, opts: DiffOpts) -> std.bytes.Bytes needs { std.sys
         }
         _ => diff_index_worktree(r, mut store, load_blobs)?
     }
+    let final_changes = move changes
+    let rename_map = Map.new<str, bgit.rename.RenameInfo>()
+    if opts.detect_renames {
+        // Hydrate blob bytes for D/A candidates when needed for inexact similarity scoring
+        let has_d = false
+        let has_a = false
+        for c in final_changes {
+            if c.status == "D" { has_d = true }
+            if c.status == "A" { has_a = true }
+        }
+        if has_d && has_a {
+            if !load_blobs {
+                for i in 0..final_changes.len() {
+                    if final_changes[i].status == "D" && final_changes[i].old_bytes.len() == 0 && !final_changes[i].old_oid.is_zero() && final_changes[i].old_mode != 0o160000u32 {
+                        final_changes[i].old_bytes = try { store.read(final_changes[i].old_oid)?.data } catch { _ => [] }
+                    } else if final_changes[i].status == "A" && final_changes[i].new_bytes.len() == 0 && !final_changes[i].new_oid.is_zero() && final_changes[i].new_mode != 0o160000u32 {
+                        final_changes[i].new_bytes = try { store.read(final_changes[i].new_oid)?.data } catch { _ => [] }
+                    }
+                }
+            }
+            let rres = bgit.rename.detect_renames(final_changes, opts.rename_threshold)
+            final_changes = move rres.changes
+            rename_map = move rres.rename_from
+        }
+    }
     if opts.paths.len() > 0 {
         let filtered: Vec<FileChange> = []
-        for c in move changes {
+        for c in move final_changes {
             let keep = false
             for p in opts.paths {
                 if p.is_empty() || c.path == p || c.path.starts_with("$p/") {
@@ -800,7 +870,7 @@ pub fn run(r: bgit.repo.Repo, opts: DiffOpts) -> std.bytes.Bytes needs { std.sys
                 filtered.push(move c)
             }
         }
-        return format_changes_par(filtered.view_of(), opts.mode, opts.color)
+        return format_changes_with_renames_par(filtered.view_of(), rename_map, opts.mode, opts.color)
     }
-    format_changes_par(changes.view_of(), opts.mode, opts.color)
+    format_changes_with_renames_par(final_changes.view_of(), rename_map, opts.mode, opts.color)
 }

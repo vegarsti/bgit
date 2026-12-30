@@ -1,0 +1,490 @@
+namespace bgit.blame_cmd
+
+pub struct BlameOpts {
+    pub rev: str
+    pub path: str
+    pub start_line: Option<u64>
+    pub end_line: Option<u64>
+    pub porcelain: bool
+}
+
+priv struct CommitMeta {
+    pub oid: bgit.oid.Oid
+    pub is_root: bool
+    pub orig_lineno: u64
+    pub author: bgit.object.Identity
+    pub committer: bgit.object.Identity
+    pub summary: str
+}
+
+priv fn make_meta(c: bgit.object.Commit, orig_lineno: u64, is_root: bool) -> CommitMeta {
+    CommitMeta {
+        oid: c.oid,
+        is_root,
+        orig_lineno,
+        author: c.author.clone(),
+        committer: c.committer.clone(),
+        summary: c.subject(),
+    }
+}
+
+priv fn normalize_rel_path(path: str) -> str {
+    let cur = path.clone()
+    while cur.starts_with("./") || cur.starts_with("/") {
+        if cur.starts_with("./") {
+            cur = cur[2..cur.len()].clone()
+        } else {
+            cur = cur[1..cur.len()].clone()
+        }
+    }
+    cur
+}
+
+priv fn split_line_spans(data: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let pos: u64 = 0u64
+    while pos < data.len {
+        let nl = std.bytes.find_byte(data, pos, data.len, 10u8)
+        out.push((pos, nl))
+        pos = if nl < data.len { nl + 1u64 } else { data.len }
+    }
+    move out
+}
+
+priv fn utf8_char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+priv fn decimal_digits(n: u64) -> u64 {
+    if n < 10u64 { return 1u64 }
+    let d: u64 = 0u64
+    let v = n
+    while v > 0u64 {
+        d = d + 1u64
+        v = v / 10u64
+    }
+    d
+}
+
+priv fn attribute_all_remaining(
+    cur_map: [(u64, u64)],
+    c: bgit.object.Commit,
+    is_root: bool,
+    mut owners: Vec<Option<CommitMeta>>,
+) {
+    for i in 0..cur_map.len {
+        let (cur_ln, slot) = cur_map[i]
+        owners[slot] = .Some(make_meta(c, cur_ln + 1u64, is_root))
+    }
+}
+
+pub fn run(r: bgit.repo.Repo, opts: BlameOpts) -> std.bytes.Bytes needs { std.sys.Fs } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+
+    let rev_spec = if opts.rev.is_empty() { "HEAD" } else { opts.rev.clone() }
+    let rel_path = normalize_rel_path(opts.path)
+    if rel_path.is_empty() {
+        fail bgit.Error.Usage { msg: "blame: missing file path" }
+    }
+
+    let start_oid = r.resolve_rev(mut store, rev_spec)?
+    let start_c = bgit.repo.peel_to_commit(mut store, start_oid)?
+    let start_entry = bgit.object.lookup_tree_path(mut store, start_c.tree, rel_path)?
+    if start_entry.is_dir() {
+        fail bgit.Error.Usage { msg: "blame: '$rel_path' is a directory" }
+    }
+
+    let target_raw = store.read(start_entry.oid)?
+    let bgit.object.RawObject { kind: _, data: target_bytes } = move target_raw
+    let line_spans = split_line_spans(target_bytes.view_of())
+    let total_lines = line_spans.len()
+    if total_lines == 0u64 {
+        return std.bytes.Bytes.new()
+    }
+
+    // 1-based inclusive range clamped to 1..=total_lines
+    let raw_lo = opts.start_line ?? 1u64
+    let lo = if raw_lo < 1u64 {
+        1u64
+    } else if raw_lo > total_lines {
+        total_lines
+    } else {
+        raw_lo
+    }
+    let raw_hi = opts.end_line ?? total_lines
+    let hi = if raw_hi < lo {
+        lo
+    } else if raw_hi > total_lines {
+        total_lines
+    } else {
+        raw_hi
+    }
+
+    let range_len = hi - lo + 1u64
+    let owners = Vec.with_capacity<Option<CommitMeta>>(range_len)
+    let cur_map = Vec.with_capacity<(u64, u64)>(range_len)
+    for slot in 0..range_len {
+        owners.push(.None)
+        cur_map.push(((lo - 1u64) + slot, slot))
+    }
+
+    let cur_c = move start_c
+    let cur_entry_oid = start_entry.oid
+    // `.None` means current bytes still equal `target_bytes` (avoids cloning `target_bytes`)
+    let cur_bytes_opt: Option<Vec<u8>> = .None
+
+    while cur_map.len() > 0u64 {
+        if cur_c.parents.len() == 0u64 {
+            attribute_all_remaining(cur_map.view_of(), cur_c, true, mut owners)
+            break
+        }
+
+        let parent_c = bgit.repo.peel_to_commit(mut store, cur_c.parents[0])?
+        let parent_entry_opt: Option<bgit.object.TreeEntry> = try {
+            .Some(bgit.object.lookup_tree_path(mut store, parent_c.tree, rel_path)?)
+        } catch {
+            _ => .None
+        }
+
+        let .Some(parent_entry) = parent_entry_opt else {
+            // File was created in `cur_c`
+            attribute_all_remaining(cur_map.view_of(), cur_c, false, mut owners)
+            break
+        }
+        if parent_entry.is_dir() {
+            attribute_all_remaining(cur_map.view_of(), cur_c, false, mut owners)
+            break
+        }
+
+        // O(1) unchanged-blob fast path: skip diffing completely
+        if parent_entry.oid == cur_entry_oid {
+            cur_c = move parent_c
+            continue
+        }
+
+        let parent_raw = store.read(parent_entry.oid)?
+        let bgit.object.RawObject { kind: _, data: parent_bytes } = move parent_raw
+        let edits: Vec<diff.Edit> = match cur_bytes_opt {
+            .Some(cb) => diff.diff_lines(parent_bytes.view_of(), cb.view_of())
+            .None => diff.diff_lines(parent_bytes.view_of(), target_bytes.view_of())
+        }
+
+        // Two-pointer scan: map `.Equal` runs back to parent line indices; attribute `.Insert` runs to `cur_c`
+        let next_map: Vec<(u64, u64)> = []
+        let mi: u64 = 0u64
+        for ei in 0..edits.len() {
+            if mi >= cur_map.len() { break }
+            let ed = edits[ei]
+            if ed.b_len == 0u64 { continue }
+            let b_lo = ed.b_start
+            let b_hi = ed.b_start + ed.b_len
+            while mi < cur_map.len() && cur_map[mi].0 < b_hi {
+                let (cur_ln, slot) = cur_map[mi]
+                if cur_ln >= b_lo {
+                    if ed.op == .Equal {
+                        let parent_ln = ed.a_start + (cur_ln - b_lo)
+                        next_map.push((parent_ln, slot))
+                    } else {
+                        owners[slot] = .Some(make_meta(cur_c, cur_ln + 1u64, false))
+                    }
+                }
+                mi = mi + 1u64
+            }
+        }
+        while mi < cur_map.len() {
+            let (cur_ln, slot) = cur_map[mi]
+            owners[slot] = .Some(make_meta(cur_c, cur_ln + 1u64, false))
+            mi = mi + 1u64
+        }
+
+        cur_map = move next_map
+        cur_entry_oid = parent_entry.oid
+        cur_bytes_opt = .Some(move parent_bytes)
+        cur_c = move parent_c
+    }
+
+    let out = std.bytes.Bytes.new()
+    if opts.porcelain {
+        for slot in 0..range_len {
+            let final_ln = lo + slot
+            let (ls, le) = line_spans[(lo - 1u64) + slot]
+            if owners[slot] is .Some(meta) {
+                out.push_str(meta.oid.to_hex())
+                out.push_byte(32u8)
+                out.push_u64(meta.orig_lineno)
+                out.push_byte(32u8)
+                out.push_u64(final_ln)
+                out.push_str(" 1\n")
+                out.push_str("author ${meta.author.name}\n")
+                out.push_str("author-mail <${meta.author.email}>\n")
+                out.push_str("author-time ")
+                out.push_i64(meta.author.timestamp)
+                out.push_byte(10u8)
+                out.push_str("author-tz ${meta.author.tz}\n")
+                out.push_str("committer ${meta.committer.name}\n")
+                out.push_str("committer-mail <${meta.committer.email}>\n")
+                out.push_str("committer-time ")
+                out.push_i64(meta.committer.timestamp)
+                out.push_byte(10u8)
+                out.push_str("committer-tz ${meta.committer.tz}\n")
+                out.push_str("summary ${meta.summary}\n")
+                if meta.is_root {
+                    out.push_str("boundary\n")
+                }
+                out.push_str("filename $rel_path\n")
+                out.push_byte(9u8) // '\t'
+                out.push_bytes(target_bytes.view_of()[ls..le])
+                out.push_byte(10u8)
+            }
+        }
+        return move out
+    }
+
+    // Default format: `<short8> (<author_padded> <YYYY-MM-DD HH:MM:SS +ZZZZ> <lineno_padded>) <line>\n`
+    let max_author_w: u64 = 0u64
+    for slot in 0..range_len {
+        if owners[slot] is .Some(meta) {
+            let w = utf8_char_count(meta.author.name)
+            if w > max_author_w { max_author_w = w }
+        }
+    }
+    let lineno_w = decimal_digits(hi)
+
+    for slot in 0..range_len {
+        let final_ln = lo + slot
+        let (ls, le) = line_spans[(lo - 1u64) + slot]
+        if owners[slot] is .Some(meta) {
+            if meta.is_root {
+                out.push_byte(94u8) // '^'
+                out.push_str(meta.oid.short(7u64))
+            } else {
+                out.push_str(meta.oid.short(8u64))
+            }
+            out.push_str(" (")
+            out.push_str(meta.author.name)
+            let aw = utf8_char_count(meta.author.name)
+            let apad = if max_author_w > aw { max_author_w - aw } else { 0u64 }
+            for _ in 0..apad { out.push_byte(32u8) }
+            out.push_byte(32u8)
+            out.push_str(bgit.log.format_timestamp(meta.author.timestamp, meta.author.tz))
+            out.push_byte(32u8)
+            let nw = decimal_digits(final_ln)
+            let npad = if lineno_w > nw { lineno_w - nw } else { 0u64 }
+            for _ in 0..npad { out.push_byte(32u8) }
+            out.push_u64(final_ln)
+            out.push_str(") ")
+            out.push_bytes(target_bytes.view_of()[ls..le])
+            out.push_byte(10u8)
+        }
+    }
+    move out
+}
+
+// --- Unit tests ---
+
+priv fn make_blame_repo(root: str) -> bgit.repo.Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = std.path.join(root, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    bgit.repo.Repo {
+        root: root.clone(),
+        git_dir: git_dir.clone(),
+        common_dir: git_dir,
+    }
+}
+
+priv fn make_tree_from_pairs(
+    mut store: bgit.object.ObjectStore,
+    files: [(str, str)],
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let entries: Vec<bgit.index.IndexEntry> = []
+    for pair in files {
+        let blob_oid = store.write(.Blob, std.bytes.of_str(pair.1).view_of())?
+        entries.push(bgit.worktree_ops.zero_stat_index_entry(pair.0, 0o100644u32, blob_oid))
+    }
+    bgit.index.sort_index_entries(mut entries)
+    let (tree_oid, _) = bgit.index.build_tree_from_index(mut store, entries.view_of(), .None)?
+    tree_oid
+}
+
+priv fn write_blame_commit(
+    mut store: bgit.object.ObjectStore,
+    tree_oid: bgit.oid.Oid,
+    parents: [bgit.oid.Oid],
+    author: bgit.object.Identity,
+    msg: str,
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let raw = bgit.object.format_commit_bytes(tree_oid, parents, author, author, msg)
+    store.write(.Commit, raw.view_of())?
+}
+
+test "blame multi-commit attribution, untouched commit skip, -L range, and --porcelain" {
+    provide { std.sys.MemFs } {
+        let r = make_blame_repo("/blame_repo")?
+        let store = r.object_store()
+        defer store.close()
+
+        let ada = bgit.object.Identity {
+            name: "Ada",
+            email: "ada@ex.org",
+            timestamp: 1700000000i64,
+            tz: "+0000",
+        }
+        let grace = bgit.object.Identity {
+            name: "Grace Hopper",
+            email: "grace@ex.org",
+            timestamp: 1700000100i64,
+            tz: "+0100",
+        }
+        let linus = bgit.object.Identity {
+            name: "Linus",
+            email: "linus@ex.org",
+            timestamp: 1700000200i64,
+            tz: "+0000",
+        }
+
+        // Commit 1 (root): introduces a.txt with 3 lines
+        let f1: Vec<(str, str)> = [("a.txt", "one\ntwo\nthree\n")]
+        let t1 = make_tree_from_pairs(mut store, f1.view_of())?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c1 = write_blame_commit(mut store, t1, no_p.view_of(), ada, "initial\n")?
+
+        // Commit 2: edits line 2 and inserts line 4
+        let f2: Vec<(str, str)> = [("a.txt", "one\nTWO\nthree\nfour\n")]
+        let t2 = make_tree_from_pairs(mut store, f2.view_of())?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = write_blame_commit(mut store, t2, p1.view_of(), grace, "edit line 2\n")?
+
+        // Commit 3: touches only other.txt (a.txt blob OID unchanged -> O(1) skip!)
+        let f3: Vec<(str, str)> = [
+            ("a.txt", "one\nTWO\nthree\nfour\n"),
+            ("other.txt", "unrelated\n"),
+        ]
+        let t3 = make_tree_from_pairs(mut store, f3.view_of())?
+        let p2: Vec<bgit.oid.Oid> = [c2]
+        let c3 = write_blame_commit(mut store, t3, p2.view_of(), linus, "add other\n")?
+        std.sys.write_text("/blame_repo/.git/refs/heads/main", "${c3.to_hex()}\n")?
+
+        // Default blame
+        let out = run(r, BlameOpts {
+            rev: "HEAD",
+            path: "a.txt",
+            start_line: .None,
+            end_line: .None,
+            porcelain: false,
+        })?.to_str()?
+
+        let l1 = "^${c1.short(7u64)} (Ada          2023-11-14 22:13:20 +0000 1) one\n"
+        let l2 = "${c2.short(8u64)} (Grace Hopper 2023-11-14 23:15:00 +0100 2) TWO\n"
+        let l3 = "^${c1.short(7u64)} (Ada          2023-11-14 22:13:20 +0000 3) three\n"
+        let l4 = "${c2.short(8u64)} (Grace Hopper 2023-11-14 23:15:00 +0100 4) four\n"
+        assert out == "$l1$l2$l3$l4"
+
+        // -L 2,3 line range
+        let out_range = run(r, BlameOpts {
+            rev: "HEAD",
+            path: "a.txt",
+            start_line: .Some(2u64),
+            end_line: .Some(3u64),
+            porcelain: false,
+        })?.to_str()?
+
+        assert out_range == "$l2$l3"
+
+        // --porcelain on lines 1..2
+        let porc = run(r, BlameOpts {
+            rev: "HEAD",
+            path: "a.txt",
+            start_line: .Some(1u64),
+            end_line: .Some(2u64),
+            porcelain: true,
+        })?.to_str()?
+
+        assert porc.contains("${c1.to_hex()} 1 1 1\nauthor Ada\nauthor-mail <ada@ex.org>\nauthor-time 1700000000\nauthor-tz +0000\n")
+        assert porc.contains("summary initial\nboundary\nfilename a.txt\n\tone\n")
+        assert porc.contains("${c2.to_hex()} 2 2 1\nauthor Grace Hopper\nauthor-mail <grace@ex.org>\nauthor-time 1700000100\nauthor-tz +0100\n")
+        assert porc.contains("summary edit line 2\nfilename a.txt\n\tTWO\n")
+    }
+}
+
+test "blame file created in non-root commit and prepended lines preserve orig_lineno" {
+    provide { std.sys.MemFs } {
+        let r = make_blame_repo("/blame_shift")?
+        let store = r.object_store()
+        defer store.close()
+
+        let ada = bgit.object.Identity {
+            name: "Ada",
+            email: "ada@ex.org",
+            timestamp: 1700000000i64,
+            tz: "+0000",
+        }
+        let bob = bgit.object.Identity {
+            name: "Bob",
+            email: "bob@ex.org",
+            timestamp: 1700000300i64,
+            tz: "+0000",
+        }
+
+        // Commit 1: does not contain sub/file.txt yet
+        let f1: Vec<(str, str)> = [("README.md", "hello\n")]
+        let t1 = make_tree_from_pairs(mut store, f1.view_of())?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c1 = write_blame_commit(mut store, t1, no_p.view_of(), ada, "root\n")?
+
+        // Commit 2: creates sub/file.txt (non-root, so NO `^` prefix!)
+        let f2: Vec<(str, str)> = [
+            ("README.md", "hello\n"),
+            ("sub/file.txt", "orig1\norig2\n"),
+        ]
+        let t2 = make_tree_from_pairs(mut store, f2.view_of())?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = write_blame_commit(mut store, t2, p1.view_of(), ada, "create sub file\n")?
+
+        // Commit 3: prepends a line, shifting orig1 from line 1 -> final line 2
+        let f3: Vec<(str, str)> = [
+            ("README.md", "hello\n"),
+            ("sub/file.txt", "inserted\norig1\norig2\n"),
+        ]
+        let t3 = make_tree_from_pairs(mut store, f3.view_of())?
+        let p2: Vec<bgit.oid.Oid> = [c2]
+        let c3 = write_blame_commit(mut store, t3, p2.view_of(), bob, "prepend line\n")?
+        std.sys.write_text("/blame_shift/.git/refs/heads/main", "${c3.to_hex()}\n")?
+
+        // Default blame: c2 is NOT root, so 8-char hash without `^`
+        let out = run(r, BlameOpts {
+            rev: "",
+            path: "sub/file.txt",
+            start_line: .None,
+            end_line: .None,
+            porcelain: false,
+        })?.to_str()?
+
+        assert out.contains("${c3.short(8u64)} (Bob 2023-11-14 22:18:20 +0000 1) inserted\n")
+        assert out.contains("${c2.short(8u64)} (Ada 2023-11-14 22:13:20 +0000 2) orig1\n")
+        assert out.contains("${c2.short(8u64)} (Ada 2023-11-14 22:13:20 +0000 3) orig2\n")
+        assert !out.contains("^")
+
+        // Porcelain verifies orig_lineno (1 -> final 2, 2 -> final 3) and no boundary line
+        let porc = run(r, BlameOpts {
+            rev: "HEAD",
+            path: "sub/file.txt",
+            start_line: .None,
+            end_line: .None,
+            porcelain: true,
+        })?.to_str()?
+
+        assert porc.contains("${c3.to_hex()} 1 1 1\n")
+        assert porc.contains("${c2.to_hex()} 1 2 1\n")
+        assert porc.contains("${c2.to_hex()} 2 3 1\n")
+        assert !porc.contains("boundary\n")
+    }
+}

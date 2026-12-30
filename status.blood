@@ -296,7 +296,38 @@ priv fn load_global_excludes(r: bgit.repo.Repo, mut m: bgit.ignore.IgnoreMatcher
     }
 }
 
-pub fn compute_status(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
+priv fn find_tracked_idx(entries: [bgit.index.IndexEntry], path: str) -> Option<u64> {
+    loop (lo: u64 = 0, hi: u64 = entries.len) {
+        if lo >= hi { break .None }
+        let mid = lo + (hi - lo) / 2
+        let p = entries[mid].path
+        if p == path { break .Some(mid) }
+        if p < path { continue(mid + 1, hi) } else { continue(lo, mid) }
+    }
+}
+
+priv fn load_ancestor_gitignores(root: str, rel_path: str, mut m: bgit.ignore.IgnoreMatcher) needs { std.sys.Fs } {
+    m.load_file("", std.path.join(root, ".gitignore"))
+    let pos: u64 = 0u64
+    while pos < rel_path.len() {
+        if rel_path.byte(pos) == 47u8 {
+            let dir_rel = rel_path[0..pos].clone()
+            let gi = std.path.join(std.path.join(root, dir_rel), ".gitignore")
+            m.load_file(dir_rel, gi)
+        }
+        pos = pos + 1u64
+    }
+}
+
+/// Core status engine shared by both normal `compute_status` and FSEvents-accelerated `compute_status_fast`.
+priv fn compute_status_inner(
+    r: bgit.repo.Repo,
+    fsm_reply: Option<(bgit.fsmonitor.CachedStatus, bgit.fsmonitor.QueryReply)>,
+    pre_seq: u64,
+    idx_mtime_ns: i64,
+    idx_size: u64,
+    save_cache: bool,
+) -> Vec<StatusEntry> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
     let store = r.object_store()
     defer store.close()
     let parsed = bgit.index.read_index_full(r.git_dir)?
@@ -316,9 +347,11 @@ pub fn compute_status(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sys.Fs,
 
     let staged_x = Map.new<str, u8>()
     let deleted: Vec<str> = []
+    let head_hex = ""
 
     match r.resolve_ref("HEAD")? {
         .Some(head_oid) => {
+            head_hex = head_oid.to_hex()
             let c = bgit.repo.peel_to_commit(mut store, head_oid)?
             let ct: Option<bgit.index.CacheTree> = if has_unmerged { .None } else { parsed.cache_tree }
             diff_head_vs_index_rec(
@@ -340,13 +373,107 @@ pub fn compute_status(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sys.Fs,
         }
     }
 
-    // Load global excludes on the main thread before spawning worker (Env is not shareable)
+    let n = stage0.len()
     let base_matcher = bgit.ignore.IgnoreMatcher.new()
     load_global_excludes(r, mut base_matcher)
     base_matcher.load_file("", std.path.join(r.common_dir, "info/exclude"))
 
-    // Parallel working-tree statting + parallel untracked walk
-    let n = stage0.len()
+    // FSEvents incremental fast path: stat ONLY previously-dirty/untracked + newly-touched paths!
+    if fsm_reply is .Some((cached, reply)) {
+        if cached.index_mtime_ns == idx_mtime_ns
+            && cached.index_size == idx_size
+            && cached.head_hex == head_hex
+        {
+            if reply is .Dirty { seq, paths, has_dir_event } && !has_dir_event {
+                let cands = Set.new<str>()
+                for p in cached.dirty_tracked { let _ = cands.insert(p.clone()) }
+                for p in cached.untracked { let _ = cands.insert(p.clone()) }
+                for p in paths { let _ = cands.insert(p.clone()) }
+
+                let dirty_wt = Map.new<str, u8>()
+                let new_dirty_tracked: Vec<str> = []
+                let new_untracked: Vec<str> = []
+                let need_full_rescan = false
+
+                for rel in cands.items_view() {
+                    match find_tracked_idx(stage0.view_of(), rel) {
+                        .Some(tidx) => {
+                            let y = worktree_status_for_entry(r.root, stage0[tidx])
+                            if y != 32u8 {
+                                dirty_wt.insert(rel.clone(), y)
+                                new_dirty_tracked.push(rel.clone())
+                            }
+                        }
+                        .None => {
+                            let full = std.path.join(r.root, rel)
+                            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(full)?) } catch { _ => .None }
+                            if st_opt is .Some(st) {
+                                if st.kind == .Dir {
+                                    // Newly appeared directory could contain untracked files -> do full scan once
+                                    need_full_rescan = true
+                                    break
+                                }
+                                let m = base_matcher.clone()
+                                load_ancestor_gitignores(r.root, rel, mut m)
+                                if !m.is_ignored(rel, false) {
+                                    new_untracked.push(rel.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !need_full_rescan {
+                    new_untracked.sort()
+                    if save_cache {
+                        bgit.fsmonitor.write_status_cache(r.root, bgit.fsmonitor.CachedStatus {
+                            seq,
+                            index_mtime_ns: idx_mtime_ns,
+                            index_size: idx_size,
+                            head_hex: head_hex.clone(),
+                            dirty_tracked: new_dirty_tracked.clone(),
+                            untracked: new_untracked.clone(),
+                        })
+                    }
+                    let results: Vec<StatusEntry> = []
+                    for i in 0..n {
+                        let e = stage0[i]
+                        let x: u8 = staged_x.lookup(e.path) ?? 32u8
+                        let y: u8 = dirty_wt.lookup(e.path) ?? 32u8
+                        if x != 32u8 || y != 32u8 {
+                            results.push(StatusEntry { path: e.path.clone(), x, y })
+                        }
+                    }
+                    if has_unmerged {
+                        let um_paths: Vec<str> = []
+                        for p in unmerged_masks.keys_view() { um_paths.push(p.clone()) }
+                        um_paths.sort()
+                        for p in move um_paths {
+                            let mask = unmerged_masks.lookup(p) ?? 7u8
+                            let (ux, uy) = unmerged_xy(mask)
+                            results.push(StatusEntry { path: move p, x: ux, y: uy })
+                        }
+                    }
+                    if deleted.len() > 0 {
+                        deleted.sort()
+                        for d in move deleted {
+                            if unmerged_masks.lookup(d) is .None {
+                                results.push(StatusEntry { path: move d, x: 68u8, y: 32u8 })
+                            }
+                        }
+                    }
+                    for u in move new_untracked {
+                        if unmerged_masks.lookup(u) is .None {
+                            results.push(StatusEntry { path: move u, x: 63u8, y: 63u8 })
+                        }
+                    }
+                    return move results
+                }
+            }
+        }
+    }
+
+    // Parallel working-tree statting + 2-level work-stealing untracked walk
     let wt_codes = Vec.with_capacity<u8>(n)
     for _ in 0..n { wt_codes.push(32u8) }
     let untracked: Vec<str> = []
@@ -433,13 +560,28 @@ pub fn compute_status(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sys.Fs,
     }
 
     let results: Vec<StatusEntry> = []
+    let dirty_tracked_list: Vec<str> = []
     for i in 0..n {
         let e = stage0[i]
         let x: u8 = staged_x.lookup(e.path) ?? 32u8
         let y: u8 = wt_codes[i]
+        if y != 32u8 {
+            dirty_tracked_list.push(e.path.clone())
+        }
         if x != 32u8 || y != 32u8 {
             results.push(StatusEntry { path: e.path.clone(), x, y })
         }
+    }
+
+    if save_cache && pre_seq > 0u64 {
+        bgit.fsmonitor.write_status_cache(r.root, bgit.fsmonitor.CachedStatus {
+            seq: pre_seq,
+            index_mtime_ns: idx_mtime_ns,
+            index_size: idx_size,
+            head_hex,
+            dirty_tracked: move dirty_tracked_list,
+            untracked: untracked.clone(),
+        })
     }
 
     if has_unmerged {
@@ -468,6 +610,49 @@ pub fn compute_status(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sys.Fs,
         }
     }
     move results
+}
+
+pub fn compute_status(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
+    compute_status_inner(r, .None, 0u64, 0i64, 0u64, false)?
+}
+
+/// FSEvents-accelerated status: ~2.5ms when `bgit fsmonitor start` is active for `r.root`,
+/// seamlessly falling back to the full parallel scan otherwise.
+pub fn compute_status_fast(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.tasks.Tasks } fails { bgit.Error } {
+    let idx_path = std.path.join(r.git_dir, "index")
+    let idx_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(idx_path)?) } catch { _ => .None }
+    let (idx_mtime_ns, idx_size) = match idx_st {
+        .Some(st) => (st.modified.ns, st.len)
+        .None => (0i64, 0u64)
+    }
+    if bgit.fsmonitor.read_status_cache(r.root) is .Some(cached) {
+        let reply = bgit.fsmonitor.query_daemon(r.root, cached.seq)
+        match reply {
+            .Dirty { seq, paths, has_dir_event } => {
+                return compute_status_inner(
+                    r,
+                    .Some((move cached, .Dirty { seq, paths: move paths, has_dir_event })),
+                    seq,
+                    idx_mtime_ns,
+                    idx_size,
+                    true,
+                )?
+            }
+            .Rescan { seq } => {
+                return compute_status_inner(r, .None, seq, idx_mtime_ns, idx_size, true)?
+            }
+            .Unavailable => {
+                return compute_status_inner(r, .None, 0u64, idx_mtime_ns, idx_size, false)?
+            }
+        }
+    }
+    // No cache yet: probe daemon once before full scan so we can seed the cache for the very next run!
+    let pre_seq = match bgit.fsmonitor.query_daemon(r.root, 0u64) {
+        .Rescan { seq } => seq
+        .Dirty { seq, .. } => seq
+        .Unavailable => 0u64
+    }
+    compute_status_inner(r, .None, pre_seq, idx_mtime_ns, idx_size, pre_seq > 0u64)?
 }
 
 priv fn status_label(code: u8) -> str {
@@ -600,8 +785,11 @@ priv fn short_branch_header(r: bgit.repo.Repo) -> str needs { std.sys.Fs, std.sy
     }
 }
 
-pub fn run_porcelain_v2(r: bgit.repo.Repo, show_branch: bool) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
-    let entries = compute_status(r)?
+priv fn format_porcelain_v2(
+    r: bgit.repo.Repo,
+    entries: [StatusEntry],
+    show_branch: bool,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Error } {
     let out = std.bytes.Bytes.new()
     if show_branch {
         match r.read_head()? {
@@ -658,12 +846,36 @@ pub fn run_porcelain_v2(r: bgit.repo.Repo, show_branch: bool) -> str needs { std
     out.to_str() ?? ""
 }
 
+pub fn run_porcelain_v2(r: bgit.repo.Repo, show_branch: bool) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
+    let entries = compute_status(r)?
+    format_porcelain_v2(r, entries.view_of(), show_branch)?
+}
+
+pub fn run_porcelain_v2_fast(r: bgit.repo.Repo, show_branch: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.tasks.Tasks } fails { bgit.Error } {
+    let entries = compute_status_fast(r)?
+    format_porcelain_v2(r, entries.view_of(), show_branch)?
+}
+
 pub fn run(r: bgit.repo.Repo, short: bool) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
     run_with_opts(r, short, false)?
 }
 
 pub fn run_with_opts(r: bgit.repo.Repo, short: bool, show_branch: bool) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
     let entries = compute_status(r)?
+    format_status_output(r, entries.view_of(), short, show_branch)?
+}
+
+pub fn run_with_opts_fast(r: bgit.repo.Repo, short: bool, show_branch: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.tasks.Tasks } fails { bgit.Error } {
+    let entries = compute_status_fast(r)?
+    format_status_output(r, entries.view_of(), short, show_branch)?
+}
+
+priv fn format_status_output(
+    r: bgit.repo.Repo,
+    entries: [StatusEntry],
+    short: bool,
+    show_branch: bool,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Error } {
     let out = std.bytes.Bytes.new()
     if short {
         if show_branch {
