@@ -24,19 +24,79 @@ priv fn auto_color() -> bool needs { std.sys.Stdio, std.sys.Env } {
     stdout_is_tty()
 }
 
-priv fn count_lines(bytes: [u8]) -> u64 {
-    let n: u64 = 0u64
-    for b in bytes {
-        if b == 10u8 { n = n + 1u64 }
+priv fn term_dimensions() -> (u64, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Tty } {
+    let fd_res = try std.sys.Fs.open("/dev/tty", .Read)
+    match move fd_res {
+        .Ok(fd) => {
+            let ws_opt: Option<std.sys.Winsize> = try { .Some(std.sys.Tty.winsize(fd)?) } catch { _ => .None }
+            std.sys.Fs.close_quiet(move fd)
+            if ws_opt is .Some(ws) {
+                if ws.rows > 0u16 {
+                    let cols: u64 = if ws.cols > 0u16 { ws.cols.to_u64() } else { 80u64 }
+                    return (ws.rows.to_u64(), cols)
+                }
+            }
+        }
+        .Err(_) => {}
     }
-    n
+    let rows: u64 = match std.sys.Env.var("LINES") {
+        .Some(s) => std.num.parse_u64(s) ?? 25u64
+        .None => 25u64
+    }
+    let cols: u64 = match std.sys.Env.var("COLUMNS") {
+        .Some(s) => std.num.parse_u64(s) ?? 80u64
+        .None => 80u64
+    }
+    (if rows > 0u64 { rows } else { 25u64 }, if cols > 0u64 { cols } else { 80u64 })
+}
+
+/// Count visual terminal rows occupied by `bytes` at `cols` width (ignoring ANSI CSI escapes),
+/// early-exiting once `limit` is exceeded so huge diffs cost ~0ms.
+priv fn exceeds_term_height(bytes: [u8], rows: u64, cols: u64) -> bool {
+    let budget: u64 = if rows > 1u64 { rows - 1u64 } else { 1u64 }
+    let w: u64 = if cols > 0u64 { cols } else { 80u64 }
+    let visual_rows: u64 = 0u64
+    let cur_col: u64 = 0u64
+    let in_esc = false
+    for b in bytes {
+        if in_esc {
+            if b >= 64u8 && b <= 126u8 { in_esc = false }
+            continue
+        }
+        if b == 27u8 {
+            in_esc = true
+            continue
+        }
+        if b == 10u8 {
+            let wrapped = if cur_col == 0u64 { 1u64 } else { (cur_col + w - 1u64) / w }
+            visual_rows = visual_rows + wrapped
+            if visual_rows > budget { return true }
+            cur_col = 0u64
+        } else if b == 9u8 {
+            cur_col = ((cur_col / 8u64) + 1u64) * 8u64
+        } else if b >= 32u8 && b < 127u8 {
+            cur_col = cur_col + 1u64
+        } else if (b & 0xc0u8) != 0x80u8 && b >= 128u8 {
+            // Count UTF-8 leading byte once
+            cur_col = cur_col + 1u64
+        }
+    }
+    if cur_col > 0u64 {
+        visual_rows = visual_rows + ((cur_col + w - 1u64) / w)
+    }
+    visual_rows > budget
 }
 
 priv fn write_paged_stdout(
     bytes: [u8],
     no_pager: bool,
-) needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
-    if no_pager || !stdout_is_tty() || count_lines(bytes) <= 25u64 {
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Tty } fails { Error } {
+    if no_pager || !stdout_is_tty() {
+        write_stdout(bytes)?
+        return
+    }
+    let (rows, cols) = term_dimensions()
+    if !exceeds_term_height(bytes, rows, cols) {
         write_stdout(bytes)?
         return
     }
@@ -1470,7 +1530,7 @@ priv fn dispatch_rev_list(r: bgit.repo.Repo, rest: [str]) -> DispatchResult need
     .Done { code: 0u8 }
 }
 
-priv fn dispatch_grep(r: bgit.repo.Repo, start_dir: str, rest: [str], no_pager: bool) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn dispatch_grep(r: bgit.repo.Repo, start_dir: str, rest: [str], no_pager: bool) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } fails { Error } {
     let pattern: Option<str> = .None
     let fixed = false
     let ignore_case = false
@@ -1581,7 +1641,7 @@ priv fn dispatch_grep(r: bgit.repo.Repo, start_dir: str, rest: [str], no_pager: 
     .Done { code: 1u8 }
 }
 
-priv fn dispatch_blame(r: bgit.repo.Repo, start_dir: str, rest: [str], no_pager: bool) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error } {
+priv fn dispatch_blame(r: bgit.repo.Repo, start_dir: str, rest: [str], no_pager: bool) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { Error } {
     let rev = "HEAD"
     let path_arg: Option<str> = .None
     let start_line: Option<u64> = .None
@@ -1669,11 +1729,11 @@ priv fn dispatch_blame(r: bgit.repo.Repo, start_dir: str, rest: [str], no_pager:
     .Fallback
 }
 
-priv fn dispatch(args: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn dispatch(args: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } fails { Error } {
     dispatch_depth(args, 0u64)?
 }
 
-priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } fails { Error } {
     // Parse leading global flags (-C <dir>, --no-pager/-P, -h/--help, -v/--version)
     let start_dir = try { std.sys.Fs.resolve(".")? } catch { _ => "." }
     let no_pager = false
