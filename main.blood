@@ -1326,7 +1326,7 @@ priv fn dispatch_push(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { 
     .Done { code: 0u8 }
 }
 
-priv fn dispatch_clone(start_dir: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Error } {
+priv fn dispatch_clone(start_dir: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, bgit.darwin_fs.DarwinFs, std.tasks.Tasks } fails { Error } {
     let bare = false
     let branch: Option<str> = .None
     let pos: Vec<str> = []
@@ -1355,7 +1355,7 @@ priv fn dispatch_clone(start_dir: str, rest: [str]) -> DispatchResult needs { st
     if pos.len() < 1 || pos.len() > 2 { return .Fallback }
     let url = pos[0].clone()
     let target_dir: Option<str> = if pos.len() == 2 { .Some(pos[1].clone()) } else { .None }
-    let res = try bgit.fetch_push_cmd.run_clone(start_dir, bgit.fetch_push_cmd.CloneOpts {
+    let res = try bgit.fetch_push_cmd.run_clone_darwin(start_dir, bgit.fetch_push_cmd.CloneOpts {
         url: url.clone(),
         target_dir,
         bare,
@@ -1729,11 +1729,11 @@ priv fn dispatch_blame(r: bgit.repo.Repo, start_dir: str, rest: [str], no_pager:
     .Fallback
 }
 
-priv fn dispatch(args: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } fails { Error } {
+priv fn dispatch(args: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Stdio, std.sys.Tty, bgit.darwin_fs.DarwinFs, std.tasks.Tasks } fails { Error } {
     dispatch_depth(args, 0u64)?
 }
 
-priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } fails { Error } {
+priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Stdio, std.sys.Tty, bgit.darwin_fs.DarwinFs, std.tasks.Tasks } fails { Error } {
     // Parse leading global flags (-C <dir>, --no-pager/-P, -h/--help, -v/--version)
     let start_dir = try { std.sys.Fs.resolve(".")? } catch { _ => "." }
     let no_pager = false
@@ -2322,7 +2322,7 @@ priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sy
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, bgit.darwin_fs.DarwinFs, std.tasks.PoolTasks } {
         let args = std.os.args()
         let res = try {
             dispatch(args.view_of())?

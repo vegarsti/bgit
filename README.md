@@ -8,8 +8,8 @@ Medians on Apple Silicon (macOS, `BGIT_NO_FALLBACK=1`) against Homebrew C `git 2
 
 | Command | `git` | `bgit` | Speedup |
 |---|---:|---:|---:|
-| `status -sb` (with `fsmonitor`) | 36.4 ms | **6.0 ms** | **6.1×** |
-| `status -sb` (no daemon) | 37.9 ms | **21.2 ms** | **1.8×** |
+| `status -sb` (with auto `fsmonitor`) | 36.4 ms | **6.0 ms** | **6.1×** |
+| `status -sb` (daemonless `getattrlistbulk`) | 36.1 ms | **19.8 ms** | **1.8×** |
 | `rev-parse HEAD` | 5.7 ms | **2.9 ms** | **2.0×** |
 | `diff` (clean worktree) | 14.6 ms | **11.1 ms** | **1.3×** |
 | `diff --cached` | 8.8 ms | **4.9 ms** | **1.8×** |
@@ -27,6 +27,7 @@ Medians on Apple Silicon (macOS, `BGIT_NO_FALLBACK=1`) against Homebrew C `git 2
 | `3-way merge` | 59.3 ms | **17.8 ms** | **3.3×** |
 | `rebase` (2 commits) | 71.0 ms | **31.7 ms** | **2.2×** |
 | `stash push + pop` | 160.7 ms | **56.7 ms** | **2.8×** |
+| `clone /local/path` (APFS `clonefile`, 178 MB) | 1048.6 ms | **875.1 ms** | **1.2×** |
 | `push` (incremental) | 67.5 ms | **58.9 ms** | **1.2×** |
 | `fetch origin main` (incremental) | **58.6 ms** | 64.2 ms | 0.9× |
 | `blame -L 1,30 README.md` *(git uses commit-graph)* | **45.0 ms** | 102.8 ms | 0.4× |
@@ -44,7 +45,7 @@ Medians on Apple Silicon (macOS, `BGIT_NO_FALLBACK=1`) against Homebrew C `git 2
 - **Low startup overhead** (~3 ms vs ~6 ms for `git`) in a single ~2 MB arm64 binary with no internal helper subprocesses.
 - **Zero-copy `mmap`** for `.git/index`, `.idx` v2, and `.pack` files, plus a 256-entry delta-base cache.
 - **Subtree-skipping & bounded graph walks:** `.git/index` `TREE` cache in `status`/`diff --cached`, recursive tree-OID pruning in `diff`/`show`/`checkout`, and bidirectional `paint_down_to_common` for merge-bases and ahead/behind counts.
-- **Parallelism:** concurrent tracked-file `lstat` + 2-level work-stealing untracked directory walk, parallel multi-file diff formatting, and parallel `grep`.
+- **macOS / APFS native acceleration:** single-pass parallel `getattrlistbulk(2)` worktree scanning (zero per-file `lstat` syscalls), APFS `clonefile(2)` copy-on-write local clones, and an auto-starting macOS `FSEvents` `fsmonitor` daemon (for repos with ≥ 500 tracked files, idle-exiting after 30 minutes) — all linking only `/usr/lib/libSystem.B.dylib`.
 - **Streaming `log --graph`:** doesn't force full-history topo-sort for bounded `-n` queries (2×–29× faster depending on merge graph density).
 
 ## Caveats & Trade-offs
@@ -58,7 +59,6 @@ Be realistic before swapping this in as your `git`:
   - Network operations (`fetch`/`pull`/`push`) on shallow clones (`.git/shallow`) and authenticated HTTPS pushes — auto-delegated.
   - Interactive/advanced flags (`add -p`, `rebase -i`, `commit` with `$EDITOR`, GPG signing, `worktree`, `submodule`, `bisect`, `cherry`, `for-each-ref`, etc.) — auto-delegated.
 - **Not yet optimized for 100k+ file monorepos or deep commit-graph walks:** `bgit` does not yet read `.git/objects/info/commit-graph` or `multi-pack-index` (which is why `git blame` on `earendil-works/pi` is currently ~2× faster in C `git`), and does not support sparse-checkout or submodule recursion.
-- **Full local clone (`git clone /local/path`):** currently slower than `git` because initial worktree file writes run sequentially.
 - **Transport safety:** HTTPS uses system `curl` and SSH uses system `ssh` rather than Blood's pre-alpha TLS stack.
 
 ## Build & Test
@@ -94,6 +94,8 @@ git fsmonitor start
 
 ### Environment Variables
 
+- `BGIT_FSMONITOR_AUTO=0` — disable auto-starting the background `fsmonitor` daemon on large repos (≥ 500 tracked files).
+- `BGIT_FSMONITOR_IDLE_SECS=1800` — idle auto-shutdown timeout for `bgit fsmonitor` in seconds (`0` disables auto-shutdown).
 - `BGIT_SAFE_MODE=1` — delegate `merge`, `rebase`, `cherry-pick`, `fetch`, `pull`, `push`, and `clone` to system `git`.
 - `BGIT_NO_FALLBACK=1` — disable fallback and exit non-zero if a command/flag isn't handled natively.
 - `BGIT_LOG_FALLBACKS=0` — disable logging delegated commands to `~/.cache/bgit/fallbacks.log` (view with `bgit --fallback-stats`).

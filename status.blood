@@ -616,15 +616,274 @@ pub fn compute_status(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sys.Fs,
     compute_status_inner(r, .None, 0u64, 0i64, 0u64, false)?
 }
 
-/// FSEvents-accelerated status: ~2.5ms when `bgit fsmonitor start` is active for `r.root`,
-/// seamlessly falling back to the full parallel scan otherwise.
-pub fn compute_status_fast(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.tasks.Tasks } fails { bgit.Error } {
+priv fn dir_has_tracked_prefix(entries: [bgit.index.IndexEntry], dir_slash: str) -> bool {
+    let idx = lower_bound_prefix(entries, 0u64, entries.len, dir_slash)
+    idx < entries.len && entries[idx].path.starts_with(dir_slash)
+}
+
+priv fn worktree_status_from_stat(
+    root: str,
+    e: bgit.index.IndexEntry,
+    st: std.sys.Stat,
+) -> u8 needs { std.sys.Fs } {
+    if e.mode == 0o160000u32 { return 32u8 }
+    let idx_is_link = e.mode == 0o120000u32
+    if idx_is_link && st.kind != .Symlink { return 84u8 }
+    if !idx_is_link && st.kind != .File { return 84u8 }
+    if stat_matches_index(e, st) {
+        return 32u8
+    }
+    if !idx_is_link {
+        let is_exec = (st.mode & 0o111u16) != 0u16
+        let wt_mode: u32 = if is_exec { 0o100755u32 } else { 0o100644u32 }
+        if wt_mode != e.mode { return 77u8 }
+    }
+    let full = std.path.join(root, e.path)
+    let bytes = if st.kind == .Symlink {
+        let target = try { std.sys.Fs.read_link(full)? } catch { _ => return 77u8 }
+        std.bytes.of_str(target)
+    } else {
+        try { std.sys.Fs.read(full)? } catch { _ => return 77u8 }
+    }
+    let oid = bgit.oid.hash_object("blob", bytes.view_of())
+    if oid == e.oid { 32u8 } else { 77u8 }
+}
+
+priv struct BulkWalkOut {
+    pub seen_indices: Vec<u64>
+    pub dirty_pairs: Vec<(u64, u8)>
+    pub untracked: Vec<str>
+}
+
+priv fn walk_bulk_dir(
+    root: str,
+    rel_dir: str,
+    in_ignored: bool,
+    stage0: [bgit.index.IndexEntry],
+    mut matcher: bgit.ignore.IgnoreMatcher,
+    mut buf: Vec<u8>,
+    mut seen_indices: Vec<u64>,
+    mut dirty_pairs: Vec<(u64, u8)>,
+    mut untracked: Vec<str>,
+) needs { std.sys.Fs, bgit.darwin_fs.DarwinFs } {
+    let abs_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let .Some(entries) = bgit.darwin_fs.list_dir_bulk_into(abs_dir, mut buf) else { return }
+
+    let prev_rules_len = matcher.rules.len()
+    if !in_ignored {
+        for e in entries {
+            if e.name == ".gitignore" && e.kind != .Dir {
+                matcher.load_file(rel_dir, std.path.join(abs_dir, ".gitignore"))
+                break
+            }
+        }
+    }
+
+    for e in entries {
+        if e.name == ".git" { continue }
+        let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+        if e.kind == .Dir {
+            let dir_ignored = in_ignored || matcher.is_ignored(rel, true)
+            if dir_ignored && !dir_has_tracked_prefix(stage0, "$rel/") {
+                continue
+            }
+            walk_bulk_dir(root, rel, dir_ignored, stage0, mut matcher, mut buf, mut seen_indices, mut dirty_pairs, mut untracked)
+        } else {
+            match find_tracked_idx(stage0, rel) {
+                .Some(tidx) => {
+                    seen_indices.push(tidx)
+                    let y = worktree_status_from_stat(root, stage0[tidx], e.to_stat())
+                    if y != 32u8 {
+                        dirty_pairs.push((tidx, y))
+                    }
+                }
+                .None => {
+                    if !in_ignored && !matcher.is_ignored(rel, false) {
+                        untracked.push(move rel)
+                    }
+                }
+            }
+        }
+    }
+
+    loop () {
+        if matcher.rules.len() <= prev_rules_len { break }
+        let _ = try { matcher.rules.pop()? } catch { _ => break }
+        continue()
+    }
+}
+
+/// Single-pass parallel macOS `getattrlistbulk(2)` worktree scan: stats all tracked files AND
+/// collects all untracked files in one directory walk (zero per-file `lstat` syscalls!).
+priv fn scan_worktree_darwin_bulk(
+    root: str,
+    stage0: [bgit.index.IndexEntry],
+    base_matcher: bgit.ignore.IgnoreMatcher,
+    mut wt_codes: Vec<u8>,
+) -> Option<Vec<str>> needs { std.sys.Fs, bgit.darwin_fs.DarwinFs, std.tasks.Tasks } {
+    let main_buf = bgit.darwin_fs.new_bulk_buf()
+    let .Some(root_entries) = bgit.darwin_fs.list_dir_bulk_into(root, mut main_buf) else { return .None }
+    let n = stage0.len()
+    let seen = Vec.with_capacity<bool>(n)
+    for _ in 0..n { seen.push(false) }
+
+    let root_matcher = base_matcher.clone()
+    for e in root_entries {
+        if e.name == ".gitignore" && e.kind != .Dir {
+            root_matcher.load_file("", std.path.join(root, ".gitignore"))
+            break
+        }
+    }
+
+    let untracked: Vec<str> = []
+    let top_dirs: Vec<(str, bool)> = []
+    for e in root_entries {
+        if e.name == ".git" { continue }
+        if e.kind == .Dir {
+            let is_ign = root_matcher.is_ignored(e.name, true)
+            if !is_ign || dir_has_tracked_prefix(stage0, "${e.name}/") {
+                top_dirs.push((e.name.clone(), is_ign))
+            }
+        } else {
+            match find_tracked_idx(stage0, e.name) {
+                .Some(tidx) => {
+                    seen[tidx] = true
+                    wt_codes[tidx] = worktree_status_from_stat(root, stage0[tidx], e.to_stat())
+                }
+                .None => {
+                    if !root_matcher.is_ignored(e.name, false) {
+                        untracked.push(e.name.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    // Fan out 3 levels deep with work-stealing `par_map_dynamic` so monorepo subtrees
+    // (e.g. apps/<app>/*, packages/<pkg>/*) saturate ALL Apple Silicon cores!
+    let level2_dirs: Vec<(str, bool, bgit.ignore.IgnoreMatcher)> = []
+    for pair in top_dirs {
+        let (d1, d1_ign) = pair
+        let d1_abs = std.path.join(root, d1)
+        let .Some(d1_entries) = bgit.darwin_fs.list_dir_bulk_into(d1_abs, mut main_buf) else { continue }
+        let m1 = root_matcher.clone()
+        if !d1_ign {
+            for e in d1_entries {
+                if e.name == ".gitignore" && e.kind != .Dir {
+                    m1.load_file(d1, std.path.join(d1_abs, ".gitignore"))
+                    break
+                }
+            }
+        }
+        for e in d1_entries {
+            if e.name == ".git" { continue }
+            let rel = "$d1/${e.name}"
+            if e.kind == .Dir {
+                let is_ign = d1_ign || m1.is_ignored(rel, true)
+                if !is_ign || dir_has_tracked_prefix(stage0, "$rel/") {
+                    level2_dirs.push((move rel, is_ign, m1.clone()))
+                }
+            } else {
+                match find_tracked_idx(stage0, rel) {
+                    .Some(tidx) => {
+                        seen[tidx] = true
+                        wt_codes[tidx] = worktree_status_from_stat(root, stage0[tidx], e.to_stat())
+                    }
+                    .None => {
+                        if !d1_ign && !m1.is_ignored(rel, false) {
+                            untracked.push(move rel)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let work_dirs: Vec<(str, bool, bgit.ignore.IgnoreMatcher)> = []
+    for item2 in level2_dirs {
+        let (d2, d2_ign, m2_in) = item2
+        let d2_abs = std.path.join(root, d2)
+        let .Some(d2_entries) = bgit.darwin_fs.list_dir_bulk_into(d2_abs, mut main_buf) else { continue }
+        let m2 = m2_in.clone()
+        if !d2_ign {
+            for e in d2_entries {
+                if e.name == ".gitignore" && e.kind != .Dir {
+                    m2.load_file(d2, std.path.join(d2_abs, ".gitignore"))
+                    break
+                }
+            }
+        }
+        for e in d2_entries {
+            if e.name == ".git" { continue }
+            let rel = "$d2/${e.name}"
+            if e.kind == .Dir {
+                let is_ign = d2_ign || m2.is_ignored(rel, true)
+                if !is_ign || dir_has_tracked_prefix(stage0, "$rel/") {
+                    work_dirs.push((move rel, is_ign, m2.clone()))
+                }
+            } else {
+                match find_tracked_idx(stage0, rel) {
+                    .Some(tidx) => {
+                        seen[tidx] = true
+                        wt_codes[tidx] = worktree_status_from_stat(root, stage0[tidx], e.to_stat())
+                    }
+                    .None => {
+                        if !d2_ign && !m2.is_ignored(rel, false) {
+                            untracked.push(move rel)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if work_dirs.len() > 0u64 {
+        let results = std.tasks.par_map_dynamic(work_dirs.view_of(), 1u64, |item| {
+            let (dir_rel, is_ign, m_in) = item
+            let m = m_in.clone()
+            let wbuf = bgit.darwin_fs.new_bulk_buf()
+            let s_idx: Vec<u64> = []
+            let d_pairs: Vec<(u64, u8)> = []
+            let sub_u: Vec<str> = []
+            walk_bulk_dir(root, dir_rel, is_ign, stage0, mut m, mut wbuf, mut s_idx, mut d_pairs, mut sub_u)
+            BulkWalkOut { seen_indices: move s_idx, dirty_pairs: move d_pairs, untracked: move sub_u }
+        })
+        for r in move results {
+            for tidx in r.seen_indices { seen[tidx] = true }
+            for dp in r.dirty_pairs {
+                let (tidx, code) = dp
+                wt_codes[tidx] = code
+            }
+            for u in move r.untracked { untracked.push(move u) }
+        }
+    }
+
+    // Any tracked entry not seen during bulk walk is deleted or under a symlinked dir -> verify via lstat
+    for i in 0..n {
+        if !seen[i] && stage0[i].mode != 0o160000u32 {
+            wt_codes[i] = worktree_status_for_entry(root, stage0[i])
+        }
+    }
+
+    untracked.sort()
+    .Some(move untracked)
+}
+
+/// FSEvents + macOS `getattrlistbulk(2)` accelerated status:
+/// - If `fsmonitor` is running: ~4-6ms (only stats paths changed since last check).
+/// - Otherwise: auto-starts `fsmonitor` in the background (for repos >= 500 tracked files) AND
+///   runs a single-pass parallel `getattrlistbulk(2)` scan (zero per-file `lstat` syscalls!).
+pub fn compute_status_fast(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Process, bgit.darwin_fs.DarwinFs, std.tasks.Tasks } fails { bgit.Error } {
     let idx_path = std.path.join(r.git_dir, "index")
     let idx_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(idx_path)?) } catch { _ => .None }
     let (idx_mtime_ns, idx_size) = match idx_st {
         .Some(st) => (st.modified.ns, st.len)
         .None => (0i64, 0u64)
     }
+
+    // 1. Check FSEvents incremental fast path first
+    let pre_seq: u64 = 0u64
+    let daemon_running = false
     if bgit.fsmonitor.read_status_cache(r.root) is .Some(cached) {
         let reply = bgit.fsmonitor.query_daemon(r.root, cached.seq)
         match reply {
@@ -639,20 +898,117 @@ pub fn compute_status_fast(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sy
                 )?
             }
             .Rescan { seq } => {
-                return compute_status_inner(r, .None, seq, idx_mtime_ns, idx_size, true)?
+                pre_seq = seq
+                daemon_running = true
             }
-            .Unavailable => {
-                return compute_status_inner(r, .None, 0u64, idx_mtime_ns, idx_size, false)?
+            .Unavailable => {}
+        }
+    } else {
+        match bgit.fsmonitor.query_daemon(r.root, 0u64) {
+            .Rescan { seq } => { pre_seq = seq; daemon_running = true }
+            .Dirty { seq, .. } => { pre_seq = seq; daemon_running = true }
+            .Unavailable => {}
+        }
+    }
+
+    // 2. Full scan using single-pass parallel macOS `getattrlistbulk(2)`!
+    let store = r.object_store()
+    defer store.close()
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    let stage0 = Vec.with_capacity<bgit.index.IndexEntry>(parsed.entries.len())
+    let unmerged_masks = Map.new<str, u8>()
+    let has_unmerged = false
+    for e in move parsed.entries {
+        if e.stage == 0u8 {
+            stage0.push(move e)
+        } else {
+            has_unmerged = true
+            let bit: u8 = if e.stage == 1u8 { 1u8 } else if e.stage == 2u8 { 2u8 } else { 4u8 }
+            let prev = unmerged_masks.lookup(e.path) ?? 0u8
+            unmerged_masks.insert(e.path.clone(), prev | bit)
+        }
+    }
+
+    // Auto-start fsmonitor in the background (non-blocking!) for large repos so next run is ~5ms
+    if !daemon_running {
+        bgit.fsmonitor.maybe_autostart(r, stage0.len())
+    }
+
+    let staged_x = Map.new<str, u8>()
+    let deleted: Vec<str> = []
+    let head_hex = ""
+    match r.resolve_ref("HEAD")? {
+        .Some(head_oid) => {
+            head_hex = head_oid.to_hex()
+            let c = bgit.repo.peel_to_commit(mut store, head_oid)?
+            let ct: Option<bgit.index.CacheTree> = if has_unmerged { .None } else { parsed.cache_tree }
+            diff_head_vs_index_rec(mut store, c.tree, "", stage0.view_of(), 0, stage0.len(), ct, mut staged_x, mut deleted)?
+        }
+        .None => {
+            for e in stage0 { staged_x.insert(e.path.clone(), 65u8) }
+        }
+    }
+
+    let base_matcher = bgit.ignore.IgnoreMatcher.new()
+    load_global_excludes(r, mut base_matcher)
+    base_matcher.load_file("", std.path.join(r.common_dir, "info/exclude"))
+
+    let n = stage0.len()
+    let wt_codes = Vec.with_capacity<u8>(n)
+    for _ in 0..n { wt_codes.push(32u8) }
+
+    let untracked = match scan_worktree_darwin_bulk(r.root, stage0.view_of(), base_matcher, mut wt_codes) {
+        .Some(u) => move u
+        .None => return compute_status_inner(r, .None, pre_seq, idx_mtime_ns, idx_size, daemon_running)?
+    }
+
+    let results: Vec<StatusEntry> = []
+    let dirty_tracked_list: Vec<str> = []
+    for i in 0..n {
+        let e = stage0[i]
+        let x: u8 = staged_x.lookup(e.path) ?? 32u8
+        let y: u8 = wt_codes[i]
+        if y != 32u8 { dirty_tracked_list.push(e.path.clone()) }
+        if x != 32u8 || y != 32u8 {
+            results.push(StatusEntry { path: e.path.clone(), x, y })
+        }
+    }
+
+    if daemon_running && pre_seq > 0u64 {
+        bgit.fsmonitor.write_status_cache(r.root, bgit.fsmonitor.CachedStatus {
+            seq: pre_seq,
+            index_mtime_ns: idx_mtime_ns,
+            index_size: idx_size,
+            head_hex,
+            dirty_tracked: move dirty_tracked_list,
+            untracked: untracked.clone(),
+        })
+    }
+
+    if has_unmerged {
+        let um_paths: Vec<str> = []
+        for p in unmerged_masks.keys_view() { um_paths.push(p.clone()) }
+        um_paths.sort()
+        for p in move um_paths {
+            let mask = unmerged_masks.lookup(p) ?? 7u8
+            let (ux, uy) = unmerged_xy(mask)
+            results.push(StatusEntry { path: move p, x: ux, y: uy })
+        }
+    }
+    if deleted.len() > 0 {
+        deleted.sort()
+        for d in move deleted {
+            if unmerged_masks.lookup(d) is .None {
+                results.push(StatusEntry { path: move d, x: 68u8, y: 32u8 })
             }
         }
     }
-    // No cache yet: probe daemon once before full scan so we can seed the cache for the very next run!
-    let pre_seq = match bgit.fsmonitor.query_daemon(r.root, 0u64) {
-        .Rescan { seq } => seq
-        .Dirty { seq, .. } => seq
-        .Unavailable => 0u64
+    for u in move untracked {
+        if unmerged_masks.lookup(u) is .None {
+            results.push(StatusEntry { path: move u, x: 63u8, y: 63u8 })
+        }
     }
-    compute_status_inner(r, .None, pre_seq, idx_mtime_ns, idx_size, pre_seq > 0u64)?
+    move results
 }
 
 priv fn status_label(code: u8) -> str {
@@ -851,7 +1207,7 @@ pub fn run_porcelain_v2(r: bgit.repo.Repo, show_branch: bool) -> str needs { std
     format_porcelain_v2(r, entries.view_of(), show_branch)?
 }
 
-pub fn run_porcelain_v2_fast(r: bgit.repo.Repo, show_branch: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.tasks.Tasks } fails { bgit.Error } {
+pub fn run_porcelain_v2_fast(r: bgit.repo.Repo, show_branch: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Process, bgit.darwin_fs.DarwinFs, std.tasks.Tasks } fails { bgit.Error } {
     let entries = compute_status_fast(r)?
     format_porcelain_v2(r, entries.view_of(), show_branch)?
 }
@@ -865,7 +1221,7 @@ pub fn run_with_opts(r: bgit.repo.Repo, short: bool, show_branch: bool) -> str n
     format_status_output(r, entries.view_of(), short, show_branch)?
 }
 
-pub fn run_with_opts_fast(r: bgit.repo.Repo, short: bool, show_branch: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.tasks.Tasks } fails { bgit.Error } {
+pub fn run_with_opts_fast(r: bgit.repo.Repo, short: bool, show_branch: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Process, bgit.darwin_fs.DarwinFs, std.tasks.Tasks } fails { bgit.Error } {
     let entries = compute_status_fast(r)?
     format_status_output(r, entries.view_of(), short, show_branch)?
 }

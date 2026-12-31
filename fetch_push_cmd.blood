@@ -1226,6 +1226,247 @@ priv fn clone_local_objects(src_repo_path: str, dst_objects_dir: str) needs { st
     }
 }
 
+priv fn cow_link_or_copy_file(src: str, dst: str) needs { std.sys.Fs, bgit.darwin_fs.DarwinFs } {
+    if bgit.darwin_fs.try_clonefile(src, dst) {
+        return
+    }
+    link_or_copy_file(src, dst)
+}
+
+/// APFS Copy-on-Write local object store clone (`clonefile(2)` with hardlink/copy fallback).
+priv fn clone_local_objects_cow(src_repo_path: str, dst_objects_dir: str) needs { std.sys.Fs, bgit.darwin_fs.DarwinFs } {
+    let src_repo = try { bgit.repo.Repo.discover(src_repo_path)? } catch { _ => return }
+    let src_objs = src_repo.objects_dir()
+    let src_pack = std.path.join(src_objs, "pack")
+    let dst_pack = std.path.join(dst_objects_dir, "pack")
+    if (try { std.sys.Fs.exists(src_pack)? } catch { _ => false }) {
+        let _ = try std.sys.Fs.make_dir_all(dst_pack)
+        let entries = try { std.sys.Fs.list(src_pack)? } catch { _ => [] }
+        for e in entries {
+            if e.kind == .File && (e.name.ends_with(".pack") || e.name.ends_with(".idx")) {
+                cow_link_or_copy_file(std.path.join(src_pack, e.name), std.path.join(dst_pack, e.name))
+            }
+        }
+    }
+    let obj_entries = try { std.sys.Fs.list(src_objs)? } catch { _ => [] }
+    for d in obj_entries {
+        if d.kind == .Dir && d.name.len() == 2u64 && bgit.oid.is_hex_str(d.name) {
+            let sd = std.path.join(src_objs, d.name)
+            let dd = std.path.join(dst_objects_dir, d.name)
+            let files = try { std.sys.Fs.list(sd)? } catch { _ => [] }
+            if files.len() > 0u64 {
+                let _ = try std.sys.Fs.make_dir_all(dd)
+                for f in files {
+                    if f.kind == .File {
+                        cow_link_or_copy_file(std.path.join(sd, f.name), std.path.join(dd, f.name))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parallel APFS `clonefile(2)` worktree checkout for local clones:
+/// Clones clean tracked files directly from `src_repo` with zero disk copies and zero zlib inflation
+/// (never clones untracked/ignored files like `node_modules`; any dirty file in `src_repo` falls back
+/// cleanly to inflating that individual blob from `store`).
+priv fn try_cow_checkout_from_local(
+    src_repo_path: str,
+    dst_repo: bgit.repo.Repo,
+    target_head_oid: bgit.oid.Oid,
+    target_tree_oid: bgit.oid.Oid,
+    mut store: bgit.object.ObjectStore,
+) -> bool needs { std.sys.Fs, bgit.darwin_fs.DarwinFs, std.tasks.Tasks } fails { bgit.Error } {
+    let src_repo = try { bgit.repo.Repo.discover(src_repo_path)? } catch { _ => return false }
+    if src_repo.root == src_repo.git_dir { return false }
+    if (try { src_repo.resolve_ref("HEAD")? } catch { _ => .None }) != .Some(target_head_oid) {
+        return false
+    }
+    let src_parsed = try { bgit.index.read_index_full(src_repo.git_dir)? } catch { _ => return false }
+    // Verify O(1) via TREE cache that src's index matches `target_tree_oid` cleanly
+    let ct_ok = match src_parsed.cache_tree {
+        .Some(ct) => ct.entry_count >= 0 && ct.oid == .Some(target_tree_oid)
+        .None => false
+    }
+    if !ct_ok { return false }
+    for e in src_parsed.entries {
+        if e.stage != 0u8 { return false }
+    }
+
+    let n = src_parsed.entries.len()
+    // Pre-create all unique parent directories once
+    let dirs = Set.new<str>()
+    for e in src_parsed.entries {
+        let p = std.path.parent(e.path) ?? ""
+        if !p.is_empty() && p != "." {
+            if dirs.insert(p.clone()) {
+                let _ = try std.sys.Fs.make_dir_all(std.path.join(dst_repo.root, p))
+            }
+        }
+    }
+
+    // Parallel APFS `clonefile(2)` across all tracked files!
+    // cloned_ok[i]: 1 = cloned/gitlink ready, 0 = needs blob inflate fallback
+    let cloned_ok = Vec.with_capacity<u8>(n)
+    let out_entries = Vec.with_capacity<bgit.index.IndexEntry>(n)
+    for e in src_parsed.entries {
+        cloned_ok.push(0u8)
+        out_entries.push(e.clone())
+    }
+
+    if n > 0u64 {
+        let chunk_len: u64 = 64u64
+        std.tasks.par_for_chunks_mut(mut cloned_ok, chunk_len, |chunk_idx, mut chunk| {
+            let base = chunk_idx * chunk_len
+            for k in 0..chunk.len {
+                let idx = base + k
+                let e = src_parsed.entries[idx]
+                let dst_full = std.path.join(dst_repo.root, e.path)
+                if e.mode == 0o160000u32 {
+                    let _ = try std.sys.Fs.make_dir_all(dst_full)
+                    chunk[k] = 1u8
+                    continue
+                }
+                let src_full = std.path.join(src_repo.root, e.path)
+                let src_st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(src_full)?) } catch { _ => .None }
+                if src_st_opt is .Some(src_st) {
+                    if bgit.status.stat_matches_index(e, src_st) {
+                        if bgit.darwin_fs.try_clonefile(src_full, dst_full) {
+                            chunk[k] = 1u8
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    // Refresh stat metadata for cloned entries in parallel (new APFS inodes!)
+    let fresh_stats = Vec.with_capacity<Option<std.sys.Stat>>(n)
+    for _ in 0..n { fresh_stats.push(.None) }
+    if n > 0u64 {
+        let chunk_len: u64 = 64u64
+        std.tasks.par_for_chunks_mut(mut fresh_stats, chunk_len, |chunk_idx, mut chunk| {
+            let base = chunk_idx * chunk_len
+            for k in 0..chunk.len {
+                let idx = base + k
+                if cloned_ok[idx] == 1u8 {
+                    let dst_full = std.path.join(dst_repo.root, src_parsed.entries[idx].path)
+                    chunk[k] = try { .Some(std.sys.Fs.lstat(dst_full)?) } catch { _ => .None }
+                }
+            }
+        })
+    }
+
+    for i in 0..n {
+        let e = src_parsed.entries[i]
+        if cloned_ok[i] == 1u8 {
+            if fresh_stats[i] is .Some(st) {
+                out_entries[i] = bgit.worktree_ops.index_entry_from_stat(e.path, e.mode, e.oid, st, e.file_size.to_u64())
+            }
+        } else {
+            // Dirty in source or clonefile refused -> materialize exact blob from ObjectStore
+            let raw = store.read(e.oid)?
+            let st = bgit.worktree_ops.write_worktree_entry(dst_repo.root, e.path, e.mode, raw.data.view_of())?
+            out_entries[i] = bgit.worktree_ops.index_entry_from_stat(e.path, e.mode, e.oid, st, raw.data.len())
+        }
+    }
+
+    bgit.index.write_index(dst_repo.git_dir, out_entries.view_of(), src_parsed.cache_tree)?
+    true
+}
+
+/// APFS-accelerated `clone` using `clonefile(2)` for local packfiles and clean tracked worktrees.
+pub fn run_clone_darwin(
+    cwd: str,
+    opts: CloneOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, bgit.darwin_fs.DarwinFs, std.tasks.Tasks } fails { bgit.Error } {
+    let dir_label = match opts.target_dir {
+        .Some(d) => d.clone()
+        .None => derive_clone_dir_name(opts.url, opts.bare)
+    }
+    let target_abs = if dir_label.starts_with("/") {
+        std.path.normalize(dir_label)
+    } else {
+        std.path.normalize(std.path.join(cwd, dir_label))
+    }
+
+    let exists = try { std.sys.Fs.exists(target_abs)? } catch { _ => false }
+    if exists {
+        let st = try { std.sys.Fs.stat(target_abs)? } catch { e => fail bgit.Error.Io { msg: "stat $target_abs: $e" } }
+        if st.kind != .Dir {
+            fail bgit.Error.Usage { msg: "destination path '$dir_label' already exists and is not a directory" }
+        }
+        let entries = try { std.sys.Fs.list(target_abs)? } catch { e => fail bgit.Error.Io { msg: "list $target_abs: $e" } }
+        if entries.len() > 0u64 {
+            fail bgit.Error.Usage { msg: "destination path '$dir_label' already exists and is not an empty directory." }
+        }
+    }
+
+    let global_cfg = bgit.config.GitConfig.load("", "")
+    let rewritten_url = bgit.transport.rewrite_url_with_config(global_cfg, opts.url)
+    let is_local_fs = !opts.url.starts_with("file://") && (bgit.transport.parse_remote_url(rewritten_url) is .Local { .. })
+    let clone_url = match bgit.transport.parse_remote_url(rewritten_url) {
+        .Local { path } => {
+            let abs_p = if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize(std.path.join(cwd, path)) }
+            try { std.sys.Fs.resolve(abs_p)? } catch { _ => abs_p }
+        }
+        _ => rewritten_url
+    }
+
+    let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+        target_dir: target_abs.clone(),
+        bare: opts.bare,
+        initial_branch: opts.branch.clone(),
+    })?
+    let r = bgit.repo.Repo.discover(target_abs)?
+
+    let cfg_path = std.path.join(r.common_dir, "config")
+    let fetch_spec = if opts.bare { "+refs/heads/*:refs/heads/*" } else { "+refs/heads/*:refs/remotes/origin/*" }
+    bgit.remote_cmd.set_config_key(cfg_path, "remote", .Some("origin"), "url", clone_url)?
+    bgit.remote_cmd.set_config_key(cfg_path, "remote", .Some("origin"), "fetch", fetch_spec)?
+
+    if is_local_fs {
+        clone_local_objects_cow(clone_url, r.objects_dir())
+    }
+
+    let (_, adv) = run_fetch_with_adv(r, FetchOpts {
+        remote: "origin",
+        refspecs: [],
+        prune: false,
+        tags: true,
+    })?
+
+    let default_branch_opt = find_clone_default_branch(adv, opts.branch)?
+    if default_branch_opt is .Some((br, head_oid)) {
+        if opts.bare {
+            let head_path = bgit.refs.ref_file_path(r, "HEAD")
+            bgit.lock.write_locked(head_path, std.bytes.of_str("ref: refs/heads/$br\n").view_of())?
+        } else {
+            let committer = resolve_committer_best_effort(r)
+            bgit.refs.update_ref(r, "refs/heads/$br", head_oid, .None, committer, "clone: from $clone_url")?
+            bgit.refs.update_head_sym(r, "refs/heads/$br", bgit.oid.Oid.zero(), head_oid, committer, "clone: from $clone_url")?
+            let origin_head_path = bgit.refs.ref_file_path(r, "refs/remotes/origin/HEAD")
+            bgit.lock.write_locked(origin_head_path, std.bytes.of_str("ref: refs/remotes/origin/$br\n").view_of())?
+            bgit.remote_cmd.set_config_key(cfg_path, "branch", .Some(br.clone()), "remote", "origin")?
+            bgit.remote_cmd.set_config_key(cfg_path, "branch", .Some(br.clone()), "merge", "refs/heads/$br")?
+
+            let store = r.object_store()
+            defer store.close()
+            let commit = bgit.repo.peel_to_commit(mut store, head_oid)?
+            let cow_done = if is_local_fs {
+                try_cow_checkout_from_local(clone_url, r, head_oid, commit.tree, mut store)?
+            } else {
+                false
+            }
+            if !cow_done {
+                bgit.worktree_ops.checkout_tree_transition(r, mut store, .None, commit.tree, true, false)?
+            }
+        }
+    }
+
+    "Cloning into '$dir_label'...\ndone.\n"
+}
+
 pub fn run_clone(
     cwd: str,
     opts: CloneOpts,

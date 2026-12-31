@@ -1,0 +1,296 @@
+namespace bgit.darwin_fs
+
+/// macOS `struct attrlist` (24 bytes, `<sys/attr.h>`).
+@repr(C) @derive(Copy)
+pub struct AttrList {
+    pub bitmapcount: u16
+    pub reserved: u16
+    pub commonattr: u32
+    pub volattr: u32
+    pub dirattr: u32
+    pub fileattr: u32
+    pub forkattr: u32
+}
+
+/// Thread-safe Darwin kernel syscalls (`libSystem.B.dylib`, zero extra dylibs).
+pub shareable extern service DarwinFs {
+    fn open_dir(path: std.ffi.CStr, flags: i32, mode: i32) -> i32 = "open"
+    fn close_fd(fd: i32) -> i32 = "close"
+    fn getattrlistbulk(fd: i32, attrs: AttrList, mut buf: [u8], options: u64) -> i32 = "getattrlistbulk"
+    fn clonefile(src: std.ffi.CStr, dst: std.ffi.CStr, flags: u32) -> i32 = "clonefile"
+}
+
+// Darwin `<sys/attr.h>`, `<sys/vnode.h>`, `<fcntl.h>`, `<sys/clonefile.h>` constants
+priv const ATTR_BIT_MAP_COUNT: u16 = 5u16
+priv const ATTR_CMN_RETURNED_ATTRS: u32 = 0x80000000u32
+priv const ATTR_CMN_NAME: u32 = 0x00000001u32
+priv const ATTR_CMN_OBJTYPE: u32 = 0x00000008u32
+priv const ATTR_CMN_MODTIME: u32 = 0x00000400u32
+priv const ATTR_CMN_ACCESSMASK: u32 = 0x00020000u32
+priv const ATTR_CMN_FILEID: u32 = 0x02000000u32
+priv const ATTR_FILE_DATALENGTH: u32 = 0x00000200u32
+priv const FSOPT_PACK_INVAL_ATTRS: u64 = 0x8u64
+
+priv const VREG: u32 = 1u32
+priv const VDIR: u32 = 2u32
+priv const VLNK: u32 = 5u32
+
+priv const DARWIN_O_RDONLY_DIR_CLOEXEC: i32 = 0x01100000i32 // O_RDONLY | O_DIRECTORY | O_CLOEXEC
+priv const CLONE_NOFOLLOW: u32 = 0x1u32
+
+/// Single directory entry returned by `getattrlistbulk(2)` with full `lstat`-equivalent metadata.
+pub struct BulkEntry {
+    pub name: str
+    pub kind: std.sys.FileKind
+    pub len: u64
+    pub mtime_s: u32
+    pub mtime_ns: u32
+    pub mode: u16
+    pub inode: u64
+}
+
+pub fn BulkEntry.to_stat(e: BulkEntry) -> std.sys.Stat {
+    let mod_ns: i64 = e.mtime_s.to_i64() * 1_000_000_000i64 + e.mtime_ns.to_i64()
+    std.sys.Stat {
+        kind: e.kind,
+        len: e.len,
+        modified: std.time.Timestamp { ns: mod_ns },
+        inode: e.inode,
+        inode_hi: 0u64,
+        mode: e.mode,
+        dev: 0u64,
+        changed: std.time.Timestamp { ns: mod_ns },
+        nlink: 1u64,
+    }
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_i32_le(buf: [u8], off: u64) -> i32 {
+    read_u32_le(buf, off).to_i32()
+}
+
+priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(buf, off).to_u64()
+    let hi = read_u32_le(buf, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn read_i64_le(buf: [u8], off: u64) -> i64 {
+    read_u64_le(buf, off).to_i64()
+}
+
+/// Allocate an L1-cache-hot 8 KiB scratch buffer for `list_dir_bulk_into` (~120 entries/syscall).
+pub fn new_bulk_buf() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8192u64)
+    let zeros: [u8; 256] = [0u8; 256]
+    for _ in 0..32u64 {
+        b.push_bytes(zeros)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Read an entire directory's names + metadata in ~1 syscall via macOS `getattrlistbulk(2)`,
+/// reusing caller's scratch `buf` (zero per-directory buffer allocation!).
+pub fn list_dir_bulk_into(dir_path: str, mut buf: Vec<u8>) -> Option<Vec<BulkEntry>> needs { DarwinFs } {
+    let fd: i32 = provide { std.mem.Arena } {
+        let cs_opt: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(dir_path)?) } catch { _ => .None }
+        let .Some(cs) = cs_opt else { return .None }
+        DarwinFs.open_dir(cs, DARWIN_O_RDONLY_DIR_CLOEXEC, 0i32)
+    }
+    if fd < 0i32 {
+        return .None
+    }
+    defer { let _ = DarwinFs.close_fd(fd) }
+
+    let al = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0u16,
+        commonattr: ATTR_CMN_RETURNED_ATTRS
+            | ATTR_CMN_NAME
+            | ATTR_CMN_OBJTYPE
+            | ATTR_CMN_MODTIME
+            | ATTR_CMN_ACCESSMASK
+            | ATTR_CMN_FILEID,
+        volattr: 0u32,
+        dirattr: 0u32,
+        fileattr: ATTR_FILE_DATALENGTH,
+        forkattr: 0u32,
+    }
+
+    let out: Vec<BulkEntry> = []
+
+    loop () {
+        let n = DarwinFs.getattrlistbulk(fd, al, mut buf, FSOPT_PACK_INVAL_ATTRS)
+        if n < 0i32 {
+            return .None
+        }
+        if n == 0i32 {
+            break
+        }
+        let pos: u64 = 0u64
+        let count = n.to_u64()
+        let bv = buf.view_of()
+        for _ in 0..count {
+            if pos + 24u64 > bv.len { return .None }
+            let rec_len = read_u32_le(bv, pos).to_u64()
+            if rec_len < 24u64 || pos + rec_len > bv.len { return .None }
+
+            let p = pos + 4u64
+            let ret_cmn = read_u32_le(bv, p)
+            let ret_file = read_u32_le(bv, p + 12u64)
+            p = p + 20u64
+
+            let name = ""
+            if (ret_cmn & ATTR_CMN_NAME) != 0u32 {
+                if p + 8u64 > pos + rec_len { return .None }
+                let data_off = read_i32_le(bv, p)
+                let data_len = read_u32_le(bv, p + 4u64).to_u64()
+                if data_off > 0i32 && data_len > 0u64 {
+                    let ns = p + data_off.to_u64()
+                    let slen = data_len
+                    while slen > 0u64 && ns + slen <= pos + rec_len && bv[ns + slen - 1u64] == 0u8 {
+                        slen = slen - 1u64
+                    }
+                    if ns + slen <= pos + rec_len {
+                        name = try { std.text.from_utf8_slice(bv[ns..(ns + slen)])? } catch { _ => "" }
+                    }
+                }
+                p = p + 8u64
+            }
+
+            let objtype: u32 = 0u32
+            if (ret_cmn & ATTR_CMN_OBJTYPE) != 0u32 {
+                if p + 4u64 > pos + rec_len { return .None }
+                objtype = read_u32_le(bv, p)
+                p = p + 4u64
+            }
+
+            let mtime_s: u32 = 0u32
+            let mtime_ns: u32 = 0u32
+            if (ret_cmn & ATTR_CMN_MODTIME) != 0u32 {
+                if p + 16u64 > pos + rec_len { return .None }
+                let sec = read_i64_le(bv, p)
+                let nsec = read_i64_le(bv, p + 8u64)
+                if sec > 0i64 { mtime_s = (sec & 0xffffffffi64).to_u32() }
+                if nsec > 0i64 { mtime_ns = (nsec & 0xffffffffi64).to_u32() }
+                p = p + 16u64
+            }
+
+            let mode: u16 = 0u16
+            if (ret_cmn & ATTR_CMN_ACCESSMASK) != 0u32 {
+                if p + 4u64 > pos + rec_len { return .None }
+                let access = read_u32_le(bv, p)
+                mode = (access & 0x0fffu32).to_u16()
+                p = p + 4u64
+            }
+
+            let inode: u64 = 0u64
+            if (ret_cmn & ATTR_CMN_FILEID) != 0u32 {
+                if p + 8u64 > pos + rec_len { return .None }
+                inode = read_u64_le(bv, p)
+                p = p + 8u64
+            }
+
+            let size: u64 = 0u64
+            if (ret_file & ATTR_FILE_DATALENGTH) != 0u32 {
+                if p + 8u64 > pos + rec_len { return .None }
+                size = read_u64_le(bv, p)
+                p = p + 8u64
+            }
+
+            if !name.is_empty() && name != "." && name != ".." {
+                let kind: std.sys.FileKind = if objtype == VREG {
+                    .File
+                } else if objtype == VDIR {
+                    .Dir
+                } else if objtype == VLNK {
+                    .Symlink
+                } else {
+                    .Other
+                }
+                out.push(BulkEntry {
+                    name: move name,
+                    kind,
+                    len: size,
+                    mtime_s,
+                    mtime_ns,
+                    mode,
+                    inode,
+                })
+            }
+
+            pos = pos + rec_len
+        }
+        continue()
+    }
+    .Some(move out)
+}
+
+/// Convenience wrapper allocating a scratch buffer once.
+pub fn list_dir_bulk(dir_path: str) -> Option<Vec<BulkEntry>> needs { DarwinFs } {
+    let buf = new_bulk_buf()
+    list_dir_bulk_into(dir_path, mut buf)
+}
+
+/// APFS Copy-on-Write clone of a single file or an entire directory tree via `clonefile(2)`.
+/// Never follows symlinks (`CLONE_NOFOLLOW`). Returns `true` on success, `false` to fall back.
+pub fn try_clonefile(src: str, dst: str) -> bool needs { DarwinFs } {
+    provide { std.mem.Arena } {
+        let s_opt: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(src)?) } catch { _ => .None }
+        let d_opt: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(dst)?) } catch { _ => .None }
+        match (s_opt, d_opt) {
+            (.Some(s), .Some(d)) => DarwinFs.clonefile(s, d, CLONE_NOFOLLOW) == 0i32
+            _ => false
+        }
+    }
+}
+
+test "darwin_fs getattrlistbulk and clonefile roundtrip" {
+    provide { std.sys.Host, DarwinFs } {
+        let tmp = "/tmp/bgit_darwin_fs_test_${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        std.sys.Fs.make_dir_all("$tmp/src/sub")?
+        std.sys.write_text("$tmp/src/hello.txt", "hello apfs\n")?
+        std.sys.write_text("$tmp/src/sub/nested.txt", "nested\n")?
+        std.sys.Fs.symlink("hello.txt", "$tmp/src/link.txt")?
+
+        // Verify getattrlistbulk matches Fs.lstat on every entry!
+        let .Some(entries) = list_dir_bulk("$tmp/src") else { assert false; return }
+        assert entries.len() == 3u64
+        let saw_hello = false
+        let saw_sub = false
+        let saw_link = false
+        for e in entries {
+            let st = std.sys.Fs.lstat("$tmp/src/${e.name}")?
+            assert e.kind == st.kind
+            assert e.inode == st.inode
+            if e.name == "hello.txt" {
+                saw_hello = true
+                assert e.len == 11u64
+                assert e.mtime_s == (st.modified.ns / 1_000_000_000i64).to_u32()
+                assert e.mtime_ns == (st.modified.ns % 1_000_000_000i64).to_u32()
+            } else if e.name == "sub" {
+                saw_sub = true
+            } else if e.name == "link.txt" {
+                saw_link = true
+                assert e.len == 9u64
+            }
+        }
+        assert saw_hello && saw_sub && saw_link
+
+        // Verify APFS clonefile clones entire directory tree CoW!
+        let cloned = try_clonefile("$tmp/src", "$tmp/dst")
+        assert cloned
+        assert std.sys.Fs.read_text("$tmp/dst/hello.txt")? == "hello apfs\n"
+        assert std.sys.Fs.read_text("$tmp/dst/sub/nested.txt")? == "nested\n"
+        assert std.sys.Fs.read_link("$tmp/dst/link.txt")? == "hello.txt"
+
+        let _ = try std.sys.Fs.remove_tree(tmp)
+    }
+}

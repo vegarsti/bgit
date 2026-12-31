@@ -348,7 +348,7 @@ priv fn drain_fsevents(
     root_prefix: str,
     mut pbuf: std.bytes.Bytes,
     state: view std.sync.Mutex<DaemonState>,
-) needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs } {
     let batch: Vec<(str, u32)> = []
     loop () {
         match std.sys.pal_watch_darwin_next(ctx, mut pbuf) {
@@ -371,7 +371,9 @@ priv fn drain_fsevents(
                 apply_fsevent(mut st, canonical_root, root_prefix, raw_path, flags)
             }
         })
+        return true
     }
+    false
 }
 
 priv fn read_request_line(client: std.os.Fd) -> Option<str> needs { std.sys.Fs } {
@@ -438,10 +440,22 @@ priv fn handle_client(
     false
 }
 
-pub fn serve(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.tasks.Tasks } fails { bgit.Error } {
+priv fn idle_timeout_ns() -> u64 needs { std.sys.Env } {
+    // Default 30 minutes idle auto-shutdown; BGIT_FSMONITOR_IDLE_SECS=0 disables
+    if std.sys.Env.var("BGIT_FSMONITOR_IDLE_SECS") is .Some(v) {
+        let secs_opt: Option<u64> = try { .Some(std.num.parse_u64(v.trim())?) } catch { _ => .None }
+        if secs_opt is .Some(s) {
+            return s * 1_000_000_000u64
+        }
+    }
+    1800u64 * 1_000_000_000u64
+}
+
+pub fn serve(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.tasks.Tasks } fails { bgit.Error } {
     let .Some(sock_path) = socket_path(root) else {
         fail bgit.Error.Io { msg: "fsmonitor: neither XDG_CACHE_HOME nor HOME is set" }
     }
+    let idle_ns = idle_timeout_ns()
 
     let raw_canon = match std.sys.pal_watch_darwin_canonical(root) {
         .Some(c) => c
@@ -488,6 +502,7 @@ pub fn serve(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.tasks
         stopping: false,
     })
     let stop_flag = std.sync.Atomic.new(false)
+    let last_activity_ns = std.sync.Atomic.new(std.sys.Clock.now())
     let watch_ch = std.sync.Channel.new<(std.sys.DarwinWatchHandles, std.sys.DarwinWatchCtx)>(1u64)
     let _ = watch_ch.try_send((move h, move ctx))
 
@@ -496,11 +511,29 @@ pub fn serve(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.tasks
             if watch_ch.try_recv() is .Ok(pair) {
                 let (wh, wctx) = move pair
                 let pbuf = std.bytes.Bytes.with_capacity(512u64)
+                let ticks: u64 = 0u64
                 loop () {
                     if stop_flag.load(.Acquire) { break }
                     let _ = try std.sys.pal_watch_darwin_wait(wh, 200i32)
                     if stop_flag.load(.Acquire) { break }
-                    drain_fsevents(wctx, canonical_root, root_prefix, mut pbuf, state)
+                    let had_ev = drain_fsevents(wctx, canonical_root, root_prefix, mut pbuf, state)
+                    if had_ev {
+                        last_activity_ns.store(std.sys.Clock.now(), .Relaxed)
+                    }
+                    ticks = ticks + 1u64
+                    if idle_ns > 0u64 && (ticks % 25u64) == 0u64 {
+                        let now = std.sys.Clock.now()
+                        let last = last_activity_ns.load(.Relaxed)
+                        if now > last && (now - last) >= idle_ns {
+                            stop_flag.store(true, .Release)
+                            // Wake blocking Unix.accept cleanly by connecting once
+                            if (try std.sys.Unix.connect(sock_path)) is .Ok(wake_fd) {
+                                let _ = try std.sys.Fs.write_all(wake_fd, std.bytes.of_str("STOP\n").view_of())
+                                std.sys.Fs.close_quiet(move wake_fd)
+                            }
+                            break
+                        }
+                    }
                     continue()
                 }
                 stop_darwin_watch(move wh, move wctx)
@@ -514,6 +547,7 @@ pub fn serve(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.tasks
             match move accept_res {
                 .Ok(client) => {
                     accept_errs = 0u64
+                    last_activity_ns.store(std.sys.Clock.now(), .Relaxed)
                     let should_stop = handle_client(client, state, stop_flag, canonical_root)
                     std.sys.Fs.close_quiet(move client)
                     if should_stop { break }
@@ -539,6 +573,48 @@ pub fn serve(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.tasks
         stop_darwin_watch(move rh, move rctx)
     })
     let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Non-blocking auto-start for large repos (>= 500 tracked files) so subsequent `status` calls
+/// automatically get the ~5ms FSEvents fast path. Disable with `BGIT_FSMONITOR_AUTO=0`.
+pub fn maybe_autostart(r: bgit.repo.Repo, tracked_count: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if tracked_count < 500u64 { return }
+    if std.sys.Env.var("BGIT_FSMONITOR_AUTO") is .Some(v) {
+        if v == "0" || v == "false" { return }
+    }
+    let self_opt: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { _ => .None }
+    let .Some(self_path) = self_opt else { return }
+    let cmd = std.sys.Command {
+        program: self_path,
+        args: ["fsmonitor", "--serve", r.root.clone()],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawn_res = try std.sys.spawn_io(cmd, opts)
+    match move spawn_res {
+        .Ok(child) => {
+            match std.sys.IoChild.detach(move child) {
+                .Ok(_) => ()
+                .Err(derr) => {
+                    let std.sys.IoDetachError { child: ch, error: _ } = move derr
+                    std.sys.IoChild.abort(move ch)
+                }
+            }
+        }
+        .Err(_) => {}
+    }
 }
 
 pub fn cmd_start(r: bgit.repo.Repo) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Process, std.sys.Clock } fails { bgit.Error } {
