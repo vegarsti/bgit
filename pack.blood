@@ -55,6 +55,8 @@ pub fn PackFile.open(idx_path: str, pack_path: str) -> PackFile needs { std.sys.
         let _ = try std.ReadMap.close(move pack)
         fail bgit.Error.BadPack { msg: "pack too short: $pack_path" }
     }
+    let _ = try idx.advise(.Random)
+    let _ = try pack.advise(.Random)
     PackFile {
         idx_path: idx_path.clone(),
         pack_path: pack_path.clone(),

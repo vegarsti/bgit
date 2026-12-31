@@ -19,6 +19,7 @@ pub struct CachedStatus {
     pub head_hex: str
     pub dirty_tracked: Vec<str>
     pub untracked: Vec<str>
+    pub entries: Vec<(u8, u8, str)> = []
 }
 
 priv struct DaemonState {
@@ -143,11 +144,11 @@ priv fn read_len_str(data: [u8], pos: u64) -> Option<(str, u64)> {
 
 priv fn encode_status_cache(cache: CachedStatus) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(128u64)
-    // Magic "BGS1"
+    // Magic "BGS2"
     out.push_byte(66u8)
     out.push_byte(71u8)
     out.push_byte(83u8)
-    out.push_byte(49u8)
+    out.push_byte(50u8)
     out.push_u64_be(cache.seq)
     out.push_u64_be(cache.index_mtime_ns.to_u64())
     out.push_u64_be(cache.index_size)
@@ -160,12 +161,19 @@ priv fn encode_status_cache(cache: CachedStatus) -> std.bytes.Bytes {
     for p in cache.untracked {
         push_len_str(mut out, p)
     }
+    out.push_u32_be(cache.entries.len().to_u32())
+    for ent in cache.entries {
+        let (x, y, p) = ent
+        out.push_byte(x)
+        out.push_byte(y)
+        push_len_str(mut out, p)
+    }
     move out
 }
 
 priv fn decode_status_cache(data: [u8]) -> Option<CachedStatus> {
     if data.len < 28u64 { return .None }
-    if data[0] != 66u8 || data[1] != 71u8 || data[2] != 83u8 || data[3] != 49u8 {
+    if data[0] != 66u8 || data[1] != 71u8 || data[2] != 83u8 || data[3] != 50u8 {
         return .None
     }
     let seq = bgit.oid.read_u64_be(data, 4u64)
@@ -194,6 +202,20 @@ priv fn decode_status_cache(data: [u8]) -> Option<CachedStatus> {
         pos = next_p
     }
 
+    if pos + 4u64 > data.len { return .None }
+    let entries_n = bgit.oid.read_u32_be(data, pos).to_u64()
+    pos = pos + 4u64
+    let entries = Vec.with_capacity<(u8, u8, str)>(entries_n)
+    for _ in 0..entries_n {
+        if pos + 2u64 > data.len { return .None }
+        let x = data[pos]
+        let y = data[pos + 1u64]
+        pos = pos + 2u64
+        let .Some((p, next_p)) = read_len_str(data, pos) else { return .None }
+        entries.push((x, y, move p))
+        pos = next_p
+    }
+
     if pos != data.len { return .None }
 
     .Some(CachedStatus {
@@ -203,6 +225,7 @@ priv fn decode_status_cache(data: [u8]) -> Option<CachedStatus> {
         head_hex,
         dirty_tracked: move dirty_tracked,
         untracked: move untracked,
+        entries: move entries,
     })
 }
 

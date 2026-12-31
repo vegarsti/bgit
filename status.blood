@@ -425,16 +425,6 @@ priv fn compute_status_inner(
 
                 if !need_full_rescan {
                     new_untracked.sort()
-                    if save_cache {
-                        bgit.fsmonitor.write_status_cache(r.root, bgit.fsmonitor.CachedStatus {
-                            seq,
-                            index_mtime_ns: idx_mtime_ns,
-                            index_size: idx_size,
-                            head_hex: head_hex.clone(),
-                            dirty_tracked: new_dirty_tracked.clone(),
-                            untracked: new_untracked.clone(),
-                        })
-                    }
                     let results: Vec<StatusEntry> = []
                     for i in 0..n {
                         let e = stage0[i]
@@ -462,10 +452,26 @@ priv fn compute_status_inner(
                             }
                         }
                     }
+                    let untracked_copy = new_untracked.clone()
                     for u in move new_untracked {
                         if unmerged_masks.lookup(u) is .None {
                             results.push(StatusEntry { path: move u, x: 63u8, y: 63u8 })
                         }
+                    }
+                    if save_cache {
+                        let cached_ents: Vec<(u8, u8, str)> = []
+                        for se in results {
+                            cached_ents.push((se.x, se.y, se.path.clone()))
+                        }
+                        bgit.fsmonitor.write_status_cache(r.root, bgit.fsmonitor.CachedStatus {
+                            seq,
+                            index_mtime_ns: idx_mtime_ns,
+                            index_size: idx_size,
+                            head_hex: head_hex.clone(),
+                            dirty_tracked: new_dirty_tracked.clone(),
+                            untracked: move untracked_copy,
+                            entries: move cached_ents,
+                        })
                     }
                     return move results
                 }
@@ -573,17 +579,6 @@ priv fn compute_status_inner(
         }
     }
 
-    if save_cache && pre_seq > 0u64 {
-        bgit.fsmonitor.write_status_cache(r.root, bgit.fsmonitor.CachedStatus {
-            seq: pre_seq,
-            index_mtime_ns: idx_mtime_ns,
-            index_size: idx_size,
-            head_hex,
-            dirty_tracked: move dirty_tracked_list,
-            untracked: untracked.clone(),
-        })
-    }
-
     if has_unmerged {
         let um_paths: Vec<str> = []
         for p in unmerged_masks.keys_view() { um_paths.push(p.clone()) }
@@ -604,10 +599,27 @@ priv fn compute_status_inner(
         }
     }
 
+    let untracked_copy = untracked.clone()
     for u in move untracked {
         if unmerged_masks.lookup(u) is .None {
             results.push(StatusEntry { path: move u, x: 63u8, y: 63u8 }) // "??"
         }
+    }
+
+    if save_cache && pre_seq > 0u64 {
+        let cached_ents: Vec<(u8, u8, str)> = []
+        for se in results {
+            cached_ents.push((se.x, se.y, se.path.clone()))
+        }
+        bgit.fsmonitor.write_status_cache(r.root, bgit.fsmonitor.CachedStatus {
+            seq: pre_seq,
+            index_mtime_ns: idx_mtime_ns,
+            index_size: idx_size,
+            head_hex,
+            dirty_tracked: move dirty_tracked_list,
+            untracked: move untracked_copy,
+            entries: move cached_ents,
+        })
     }
     move results
 }
@@ -881,13 +893,43 @@ pub fn compute_status_fast(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sy
         .None => (0i64, 0u64)
     }
 
-    // 1. Check FSEvents incremental fast path first
+    // 1. Check FSEvents zero-parse & incremental fast paths BEFORE touching `.git/index` or `.pack`!
     let pre_seq: u64 = 0u64
     let daemon_running = false
     if bgit.fsmonitor.read_status_cache(r.root) is .Some(cached) {
         let reply = bgit.fsmonitor.query_daemon(r.root, cached.seq)
         match reply {
             .Dirty { seq, paths, has_dir_event } => {
+                // ULTRA-FAST ZERO-PARSE PATH: index mtime/size + HEAD unchanged AND 0 FSEvents!
+                // Skips parsing `.git/index` (9,308 allocs!), skips packs, skips all lstats!
+                if !has_dir_event && paths.len() == 0u64
+                    && cached.index_mtime_ns == idx_mtime_ns
+                    && cached.index_size == idx_size
+                {
+                    let cur_head_hex = match r.resolve_ref("HEAD")? {
+                        .Some(ho) => ho.to_hex()
+                        .None => ""
+                    }
+                    if cached.head_hex == cur_head_hex {
+                        let out: Vec<StatusEntry> = []
+                        for ent in cached.entries {
+                            let (x, y, p) = ent
+                            out.push(StatusEntry { path: p.clone(), x, y })
+                        }
+                        if seq != cached.seq {
+                            bgit.fsmonitor.write_status_cache(r.root, bgit.fsmonitor.CachedStatus {
+                                seq,
+                                index_mtime_ns: cached.index_mtime_ns,
+                                index_size: cached.index_size,
+                                head_hex: cached.head_hex,
+                                dirty_tracked: cached.dirty_tracked,
+                                untracked: cached.untracked,
+                                entries: cached.entries,
+                            })
+                        }
+                        return move out
+                    }
+                }
                 return compute_status_inner(
                     r,
                     .Some((move cached, .Dirty { seq, paths: move paths, has_dir_event })),
@@ -974,17 +1016,6 @@ pub fn compute_status_fast(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sy
         }
     }
 
-    if daemon_running && pre_seq > 0u64 {
-        bgit.fsmonitor.write_status_cache(r.root, bgit.fsmonitor.CachedStatus {
-            seq: pre_seq,
-            index_mtime_ns: idx_mtime_ns,
-            index_size: idx_size,
-            head_hex,
-            dirty_tracked: move dirty_tracked_list,
-            untracked: untracked.clone(),
-        })
-    }
-
     if has_unmerged {
         let um_paths: Vec<str> = []
         for p in unmerged_masks.keys_view() { um_paths.push(p.clone()) }
@@ -1003,10 +1034,27 @@ pub fn compute_status_fast(r: bgit.repo.Repo) -> Vec<StatusEntry> needs { std.sy
             }
         }
     }
+    let untracked_copy = untracked.clone()
     for u in move untracked {
         if unmerged_masks.lookup(u) is .None {
             results.push(StatusEntry { path: move u, x: 63u8, y: 63u8 })
         }
+    }
+
+    if daemon_running && pre_seq > 0u64 {
+        let cached_ents: Vec<(u8, u8, str)> = []
+        for se in results {
+            cached_ents.push((se.x, se.y, se.path.clone()))
+        }
+        bgit.fsmonitor.write_status_cache(r.root, bgit.fsmonitor.CachedStatus {
+            seq: pre_seq,
+            index_mtime_ns: idx_mtime_ns,
+            index_size: idx_size,
+            head_hex,
+            dirty_tracked: move dirty_tracked_list,
+            untracked: move untracked_copy,
+            entries: move cached_ents,
+        })
     }
     move results
 }

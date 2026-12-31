@@ -84,6 +84,41 @@ priv fn attribute_all_remaining(
     }
 }
 
+priv fn cg_find_pos(cg_opt: Option<bgit.commit_graph.CommitGraph>, oid: bgit.oid.Oid) -> Option<u32> {
+    match cg_opt {
+        .Some(cg) => cg.find_pos(oid)
+        .None => .None
+    }
+}
+
+priv fn cg_step_blame(
+    cg_opt: Option<bgit.commit_graph.CommitGraph>,
+    cpos: u32,
+    rel_path: str,
+) -> Option<(Option<(u32, bgit.oid.Oid, bgit.oid.Oid)>, bool)> {
+    let .Some(cg) = cg_opt else { return .None }
+    let .Some((_, p1_opt)) = cg.first_parent_and_tree(cpos) else { return .None }
+    match p1_opt {
+        .None => .Some((.None, false))
+        .Some(p1_pos) => {
+            let .Some(p1_oid) = cg.oid_at(p1_pos) else { return .None }
+            let .Some((p1_tree, _)) = cg.first_parent_and_tree(p1_pos) else { return .None }
+            let bloom_skip = !cg.may_have_changed_path(cpos, rel_path)
+            .Some((.Some((p1_pos, p1_oid, p1_tree)), bloom_skip))
+        }
+    }
+}
+
+priv fn cg_tree_for_oid(
+    cg_opt: Option<bgit.commit_graph.CommitGraph>,
+    oid: bgit.oid.Oid,
+) -> Option<(u32, bgit.oid.Oid)> {
+    let .Some(cg) = cg_opt else { return .None }
+    let .Some(pos) = cg.find_pos(oid) else { return .None }
+    let .Some((tree, _)) = cg.first_parent_and_tree(pos) else { return .None }
+    .Some((pos, tree))
+}
+
 pub fn run(r: bgit.repo.Repo, opts: BlameOpts) -> std.bytes.Bytes needs { std.sys.Fs } fails { bgit.Error } {
     let store = r.object_store()
     defer store.close()
@@ -96,12 +131,14 @@ pub fn run(r: bgit.repo.Repo, opts: BlameOpts) -> std.bytes.Bytes needs { std.sy
 
     let start_oid = r.resolve_rev(mut store, rev_spec)?
     let start_c = bgit.repo.peel_to_commit(mut store, start_oid)?
-    let start_entry = bgit.object.lookup_tree_path(mut store, start_c.tree, rel_path)?
-    if start_entry.is_dir() {
+    let .Some((start_mode, start_blob_oid)) = bgit.object.lookup_tree_path_fast(mut store, start_c.tree, rel_path) else {
+        fail bgit.Error.NotFound { what: "path '$rel_path' not in tree" }
+    }
+    if start_mode == 0o040000u32 {
         fail bgit.Error.Usage { msg: "blame: '$rel_path' is a directory" }
     }
 
-    let target_raw = store.read(start_entry.oid)?
+    let target_raw = store.read(start_blob_oid)?
     let bgit.object.RawObject { kind: _, data: target_bytes } = move target_raw
     let line_spans = split_line_spans(target_bytes.view_of())
     let total_lines = line_spans.len()
@@ -135,41 +172,100 @@ pub fn run(r: bgit.repo.Repo, opts: BlameOpts) -> std.bytes.Bytes needs { std.sy
         cur_map.push(((lo - 1u64) + slot, slot))
     }
 
-    let cur_c = move start_c
-    let cur_entry_oid = start_entry.oid
+    // Open split/single commit-graph if present for zero-zlib commit traversal & Bloom filter skips!
+    let cg_opt = bgit.commit_graph.CommitGraph.open(r.objects_dir())
+    defer {
+        if move cg_opt is .Some(cg) {
+            bgit.commit_graph.CommitGraph.close(move cg)
+        }
+    }
+
+    let cur_oid = start_c.oid
+    let cur_tree = start_c.tree
+    let cur_pos_opt = cg_find_pos(cg_opt, cur_oid)
+    let cur_entry_oid = start_blob_oid
     // `.None` means current bytes still equal `target_bytes` (avoids cloning `target_bytes`)
     let cur_bytes_opt: Option<Vec<u8>> = .None
 
     while cur_map.len() > 0u64 {
-        if cur_c.parents.len() == 0u64 {
-            attribute_all_remaining(cur_map.view_of(), cur_c, true, mut owners)
-            break
+        // 1. Advance to first parent via zero-zlib CommitGraph when available, else parse_commit
+        let parent_oid_opt: Option<bgit.oid.Oid> = .None
+        let parent_tree_opt: Option<bgit.oid.Oid> = .None
+        let parent_pos_opt: Option<u32> = .None
+        let bloom_unchanged = false
+
+        if cur_pos_opt is .Some(cpos) {
+            if cg_step_blame(cg_opt, cpos, rel_path) is .Some((step_opt, b_skip)) {
+                match step_opt {
+                    .None => {
+                        let full_c = bgit.repo.peel_to_commit(mut store, cur_oid)?
+                        attribute_all_remaining(cur_map.view_of(), full_c, true, mut owners)
+                        break
+                    }
+                    .Some((p1_pos, p1_oid, p1_tree)) => {
+                        parent_pos_opt = .Some(p1_pos)
+                        parent_oid_opt = .Some(p1_oid)
+                        parent_tree_opt = .Some(p1_tree)
+                        bloom_unchanged = b_skip
+                    }
+                }
+            }
         }
 
-        let parent_c = bgit.repo.peel_to_commit(mut store, cur_c.parents[0])?
-        let parent_entry_opt: Option<bgit.object.TreeEntry> = try {
-            .Some(bgit.object.lookup_tree_path(mut store, parent_c.tree, rel_path)?)
-        } catch {
-            _ => .None
+        if parent_oid_opt.is_none() {
+            let cur_raw = store.read(cur_oid)?
+            let cur_full = bgit.object.parse_commit(cur_oid, cur_raw.data.view_of())?
+            if cur_full.parents.len() == 0u64 {
+                attribute_all_remaining(cur_map.view_of(), cur_full, true, mut owners)
+                break
+            }
+            let p1_oid = cur_full.parents[0]
+            parent_oid_opt = .Some(p1_oid)
+            if cg_tree_for_oid(cg_opt, p1_oid) is .Some((p1_pos, p1_tree)) {
+                parent_pos_opt = .Some(p1_pos)
+                parent_tree_opt = .Some(p1_tree)
+            }
+            if parent_tree_opt.is_none() {
+                let p_c = bgit.repo.peel_to_commit(mut store, p1_oid)?
+                parent_tree_opt = .Some(p_c.tree)
+            }
         }
 
-        let .Some(parent_entry) = parent_entry_opt else {
-            // File was created in `cur_c`
-            attribute_all_remaining(cur_map.view_of(), cur_c, false, mut owners)
-            break
-        }
-        if parent_entry.is_dir() {
-            attribute_all_remaining(cur_map.view_of(), cur_c, false, mut owners)
-            break
-        }
+        let .Some(parent_oid) = parent_oid_opt else { break }
+        let .Some(parent_tree) = parent_tree_opt else { break }
 
-        // O(1) unchanged-blob fast path: skip diffing completely
-        if parent_entry.oid == cur_entry_oid {
-            cur_c = move parent_c
+        // O(1) skips: Bloom filter proved path untouched OR tree OID unchanged!
+        if bloom_unchanged || parent_tree == cur_tree {
+            cur_oid = parent_oid
+            cur_tree = parent_tree
+            cur_pos_opt = parent_pos_opt
             continue
         }
 
-        let parent_raw = store.read(parent_entry.oid)?
+        // Fast zero-alloc raw binary tree lookup!
+        let parent_entry_opt = bgit.object.lookup_tree_path_fast(mut store, parent_tree, rel_path)
+        let .Some((parent_mode, parent_blob_oid)) = parent_entry_opt else {
+            let full_c = bgit.repo.peel_to_commit(mut store, cur_oid)?
+            attribute_all_remaining(cur_map.view_of(), full_c, false, mut owners)
+            break
+        }
+        if parent_mode == 0o040000u32 {
+            let full_c = bgit.repo.peel_to_commit(mut store, cur_oid)?
+            attribute_all_remaining(cur_map.view_of(), full_c, false, mut owners)
+            break
+        }
+
+        // O(1) unchanged-blob fast path: skip diffing & skip loading commit metadata!
+        if parent_blob_oid == cur_entry_oid {
+            cur_oid = parent_oid
+            cur_tree = parent_tree
+            cur_pos_opt = parent_pos_opt
+            continue
+        }
+
+        // Only now (blob actually changed!) load full Commit metadata & diff blobs
+        let cur_c = bgit.repo.peel_to_commit(mut store, cur_oid)?
+        let parent_raw = store.read(parent_blob_oid)?
         let bgit.object.RawObject { kind: _, data: parent_bytes } = move parent_raw
         let edits: Vec<diff.Edit> = match cur_bytes_opt {
             .Some(cb) => diff.diff_lines(parent_bytes.view_of(), cb.view_of())
@@ -205,9 +301,11 @@ pub fn run(r: bgit.repo.Repo, opts: BlameOpts) -> std.bytes.Bytes needs { std.sy
         }
 
         cur_map = move next_map
-        cur_entry_oid = parent_entry.oid
+        cur_entry_oid = parent_blob_oid
         cur_bytes_opt = .Some(move parent_bytes)
-        cur_c = move parent_c
+        cur_oid = parent_oid
+        cur_tree = parent_tree
+        cur_pos_opt = parent_pos_opt
     }
 
     let out = std.bytes.Bytes.new()

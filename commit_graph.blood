@@ -1,0 +1,1375 @@
+namespace bgit.commit_graph
+
+// Git commit-graph format constants (Documentation/gitformat-commit-graph.txt).
+priv const CHUNK_OIDF: u32 = 0x4f494446u32 // "OIDF"
+priv const CHUNK_OIDL: u32 = 0x4f49444cu32 // "OIDL"
+priv const CHUNK_CDAT: u32 = 0x43444154u32 // "CDAT"
+priv const CHUNK_EDGE: u32 = 0x45444745u32 // "EDGE"
+priv const CHUNK_GDA2: u32 = 0x47444132u32 // "GDA2"
+priv const CHUNK_GDO2: u32 = 0x47444f32u32 // "GDO2"
+priv const CHUNK_BIDX: u32 = 0x42494458u32 // "BIDX"
+priv const CHUNK_BDAT: u32 = 0x42444154u32 // "BDAT"
+priv const CHUNK_BASE: u32 = 0x42415345u32 // "BASE"
+
+priv const PARENT_NONE: u32 = 0x70000000u32
+priv const EDGE_BIT: u32 = 0x80000000u32
+priv const POS_MASK: u32 = 0x7fffffffu32
+priv const GEN_V1_MAX: u32 = 0x3fffffffu32
+
+priv const BLOOM_SEED_0: u32 = 0x293ae76fu32
+priv const BLOOM_SEED_1: u32 = 0x7e646e2cu32
+
+/// One mmap'd layer of a single or split Git commit-graph file.
+pub linear struct GraphLayer {
+    pub map: std.ReadMap
+    pub base_offset: u32
+    pub count: u32
+    pub oidf_off: u64
+    pub oidl_off: u64
+    pub cdat_off: u64
+    pub edge_off: u64
+    pub edge_len: u64
+    pub has_edge: bool
+    pub gda2_off: u64
+    pub gda2_len: u64
+    pub has_gda2: bool
+    pub gdo2_off: u64
+    pub gdo2_len: u64
+    pub has_gdo2: bool
+    pub bidx_off: u64
+    pub bidx_len: u64
+    pub bdat_data_off: u64
+    pub bdat_data_len: u64
+    pub has_bloom: bool
+    pub bloom_hash_version: u32
+    pub bloom_num_hashes: u32
+    pub bloom_bits_per_entry: u32
+}
+
+pub fn GraphLayer.close(move layer: GraphLayer) {
+    let GraphLayer {
+        map,
+        base_offset: _,
+        count: _,
+        oidf_off: _,
+        oidl_off: _,
+        cdat_off: _,
+        edge_off: _,
+        edge_len: _,
+        has_edge: _,
+        gda2_off: _,
+        gda2_len: _,
+        has_gda2: _,
+        gdo2_off: _,
+        gdo2_len: _,
+        has_gdo2: _,
+        bidx_off: _,
+        bidx_len: _,
+        bdat_data_off: _,
+        bdat_data_len: _,
+        has_bloom: _,
+        bloom_hash_version: _,
+        bloom_num_hashes: _,
+        bloom_bits_per_entry: _,
+    } = move layer
+    let _ = try std.ReadMap.close(move map)
+}
+
+/// Loaded Git commit-graph (single file or split chain of base-first layers).
+pub linear struct CommitGraph {
+    pub layers: Vec<GraphLayer>
+    pub total_commits: u32
+}
+
+/// Decoded commit metadata from a commit-graph record.
+pub struct GraphCommit {
+    pub pos: u32
+    pub oid: bgit.oid.Oid
+    pub tree: bgit.oid.Oid
+    pub parents: Vec<u32>
+    pub commit_ts: i64
+    pub generation: u32
+}
+
+priv struct LayerMeta {
+    pub count: u32
+    pub oidf_off: u64
+    pub oidl_off: u64
+    pub cdat_off: u64
+    pub edge_off: u64
+    pub edge_len: u64
+    pub has_edge: bool
+    pub gda2_off: u64
+    pub gda2_len: u64
+    pub has_gda2: bool
+    pub gdo2_off: u64
+    pub gdo2_len: u64
+    pub has_gdo2: bool
+    pub bidx_off: u64
+    pub bidx_len: u64
+    pub bdat_data_off: u64
+    pub bdat_data_len: u64
+    pub has_bloom: bool
+    pub bloom_hash_version: u32
+    pub bloom_num_hashes: u32
+    pub bloom_bits_per_entry: u32
+}
+
+priv fn parse_layer_meta(data: [u8], base_offset: u32, expected_bases: [bgit.oid.Oid]) -> Option<LayerMeta> {
+    // Minimum: 8-byte header + 12-byte terminating sentinel.
+    if data.len < 20u64 { return .None }
+    // Magic "CGPH" (67, 71, 80, 72)
+    if data[0] != 67u8 || data[1] != 71u8 || data[2] != 80u8 || data[3] != 72u8 {
+        return .None
+    }
+    // Version 1, Hash version 1 (SHA-1)
+    if data[4] != 1u8 || data[5] != 1u8 {
+        return .None
+    }
+    let num_chunks = data[6].to_u64()
+    let num_bases = data[7].to_u64()
+    if num_chunks < 3u64 { return .None }
+    if num_bases != expected_bases.len { return .None }
+
+    let table_end = 8u64 + (num_chunks + 1u64) * 12u64
+    if table_end > data.len { return .None }
+
+    // Terminating sentinel must have ID 0,0,0,0.
+    let sentinel_id = bgit.oid.read_u32_be(data, 8u64 + num_chunks * 12u64)
+    if sentinel_id != 0u32 { return .None }
+
+    let has_oidf = false
+    let oidf_off: u64 = 0u64
+    let has_oidl = false
+    let oidl_off: u64 = 0u64
+    let oidl_len: u64 = 0u64
+    let has_cdat = false
+    let cdat_off: u64 = 0u64
+    let cdat_len: u64 = 0u64
+    let has_edge = false
+    let edge_off: u64 = 0u64
+    let edge_len: u64 = 0u64
+    let has_gda2 = false
+    let gda2_off: u64 = 0u64
+    let gda2_len: u64 = 0u64
+    let has_gdo2 = false
+    let gdo2_off: u64 = 0u64
+    let gdo2_len: u64 = 0u64
+    let has_bidx = false
+    let bidx_off: u64 = 0u64
+    let bidx_len: u64 = 0u64
+    let has_bdat = false
+    let bdat_off: u64 = 0u64
+    let bdat_len: u64 = 0u64
+    let has_base = false
+    let base_off: u64 = 0u64
+    let base_len: u64 = 0u64
+
+    for i in 0..num_chunks {
+        let entry_off = 8u64 + i * 12u64
+        let cid = bgit.oid.read_u32_be(data, entry_off)
+        if cid == 0u32 { return .None }
+        let coff = bgit.oid.read_u64_be(data, entry_off + 4u64)
+        let next_off = bgit.oid.read_u64_be(data, entry_off + 16u64)
+        if coff < table_end || next_off < coff || next_off > data.len {
+            return .None
+        }
+        let clen = next_off - coff
+        if cid == CHUNK_OIDF {
+            if has_oidf || clen != 1024u64 { return .None }
+            has_oidf = true
+            oidf_off = coff
+        } else if cid == CHUNK_OIDL {
+            if has_oidl { return .None }
+            has_oidl = true
+            oidl_off = coff
+            oidl_len = clen
+        } else if cid == CHUNK_CDAT {
+            if has_cdat { return .None }
+            has_cdat = true
+            cdat_off = coff
+            cdat_len = clen
+        } else if cid == CHUNK_EDGE {
+            if has_edge { return .None }
+            has_edge = true
+            edge_off = coff
+            edge_len = clen
+        } else if cid == CHUNK_GDA2 {
+            if has_gda2 { return .None }
+            has_gda2 = true
+            gda2_off = coff
+            gda2_len = clen
+        } else if cid == CHUNK_GDO2 {
+            if has_gdo2 { return .None }
+            has_gdo2 = true
+            gdo2_off = coff
+            gdo2_len = clen
+        } else if cid == CHUNK_BIDX {
+            if has_bidx { return .None }
+            has_bidx = true
+            bidx_off = coff
+            bidx_len = clen
+        } else if cid == CHUNK_BDAT {
+            if has_bdat { return .None }
+            has_bdat = true
+            bdat_off = coff
+            bdat_len = clen
+        } else if cid == CHUNK_BASE {
+            if has_base { return .None }
+            has_base = true
+            base_off = coff
+            base_len = clen
+        }
+    }
+
+    if !has_oidf || !has_oidl || !has_cdat { return .None }
+
+    // Validate OIDF fanout monotonicity and read layer commit count.
+    let prev_fan: u32 = 0u32
+    for b in 0..256u64 {
+        let cur = bgit.oid.read_u32_be(data, oidf_off + b * 4u64)
+        if cur < prev_fan { return .None }
+        prev_fan = cur
+    }
+    let count = prev_fan
+    let count64 = count.to_u64()
+    if base_offset.to_u64() + count64 > PARENT_NONE.to_u64() {
+        return .None
+    }
+    if oidl_len < count64 * 20u64 { return .None }
+    if cdat_len < count64 * 36u64 { return .None }
+
+    // Validate BASE chunk for split layers.
+    if num_bases > 0u64 {
+        if !has_base || base_len < num_bases * 20u64 { return .None }
+        for j in 0..num_bases {
+            let want = expected_bases[j]
+            let boff = base_off + j * 20u64
+            for k in 0..20u64 {
+                if data[boff + k] != want.bytes[k] { return .None }
+            }
+        }
+    }
+
+    let valid_gda2 = has_gda2 && gda2_len >= count64 * 4u64
+    let valid_gdo2 = has_gdo2 && gdo2_len >= 8u64
+
+    let has_bloom = false
+    let bloom_hash_version: u32 = 0u32
+    let bloom_num_hashes: u32 = 0u32
+    let bloom_bits_per_entry: u32 = 0u32
+    let bdat_data_off: u64 = 0u64
+    let bdat_data_len: u64 = 0u64
+    if has_bidx && has_bdat && bidx_len >= count64 * 4u64 && bdat_len >= 12u64 {
+        bloom_hash_version = bgit.oid.read_u32_be(data, bdat_off)
+        bloom_num_hashes = bgit.oid.read_u32_be(data, bdat_off + 4u64)
+        bloom_bits_per_entry = bgit.oid.read_u32_be(data, bdat_off + 8u64)
+        bdat_data_off = bdat_off + 12u64
+        bdat_data_len = bdat_len - 12u64
+        has_bloom = true
+    }
+
+    .Some(LayerMeta {
+        count,
+        oidf_off,
+        oidl_off,
+        cdat_off,
+        edge_off,
+        edge_len,
+        has_edge,
+        gda2_off,
+        gda2_len,
+        has_gda2: valid_gda2,
+        gdo2_off,
+        gdo2_len,
+        has_gdo2: valid_gdo2,
+        bidx_off,
+        bidx_len,
+        bdat_data_off,
+        bdat_data_len,
+        has_bloom,
+        bloom_hash_version,
+        bloom_num_hashes,
+        bloom_bits_per_entry,
+    })
+}
+
+priv fn open_layer(path: str, base_offset: u32, expected_bases: [bgit.oid.Oid]) -> Option<GraphLayer> needs { std.sys.Fs } {
+    let map = try {
+        std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    } catch { _ => return .None }
+    let _ = try map.advise(.Random)
+    let meta_opt = parse_layer_meta(map.view_of(), base_offset, expected_bases)
+    let .Some(m) = meta_opt else {
+        let _ = try std.ReadMap.close(move map)
+        return .None
+    }
+    .Some(GraphLayer {
+        map: move map,
+        base_offset,
+        count: m.count,
+        oidf_off: m.oidf_off,
+        oidl_off: m.oidl_off,
+        cdat_off: m.cdat_off,
+        edge_off: m.edge_off,
+        edge_len: m.edge_len,
+        has_edge: m.has_edge,
+        gda2_off: m.gda2_off,
+        gda2_len: m.gda2_len,
+        has_gda2: m.has_gda2,
+        gdo2_off: m.gdo2_off,
+        gdo2_len: m.gdo2_len,
+        has_gdo2: m.has_gdo2,
+        bidx_off: m.bidx_off,
+        bidx_len: m.bidx_len,
+        bdat_data_off: m.bdat_data_off,
+        bdat_data_len: m.bdat_data_len,
+        has_bloom: m.has_bloom,
+        bloom_hash_version: m.bloom_hash_version,
+        bloom_num_hashes: m.bloom_num_hashes,
+        bloom_bits_per_entry: m.bloom_bits_per_entry,
+    })
+}
+
+priv fn close_layers(move layers: Vec<GraphLayer>) {
+    for l in move layers {
+        GraphLayer.close(move l)
+    }
+}
+
+priv fn open_split_chain(objects_dir: str) -> Option<CommitGraph> needs { std.sys.Fs } {
+    let cg_dir = std.path.join(std.path.join(objects_dir, "info"), "commit-graphs")
+    let chain_path = std.path.join(cg_dir, "commit-graph-chain")
+    let text = try { std.sys.Fs.read_text(chain_path)? } catch { _ => return .None }
+
+    let entries: Vec<(str, bgit.oid.Oid)> = []
+    for raw_line in text.lines() {
+        let hex = raw_line.trim()
+        if hex.is_empty() { continue }
+        let oid = try { bgit.oid.Oid.from_hex(hex)? } catch { _ => return .None }
+        entries.push((move hex, oid))
+    }
+    if entries.is_empty() { return .None }
+
+    let layers: Vec<GraphLayer> = []
+    let expected_bases: Vec<bgit.oid.Oid> = []
+    let base_offset: u32 = 0u32
+
+    for entry in move entries {
+        let (hex, oid) = move entry
+        let graph_path = std.path.join(cg_dir, "graph-${hex}.graph")
+        let layer_opt = open_layer(graph_path, base_offset, expected_bases.view_of())
+        let .Some(layer) = layer_opt else {
+            close_layers(move layers)
+            return .None
+        }
+        if base_offset.to_u64() + layer.count.to_u64() > PARENT_NONE.to_u64() {
+            GraphLayer.close(move layer)
+            close_layers(move layers)
+            return .None
+        }
+        base_offset = base_offset + layer.count
+        expected_bases.push(oid)
+        layers.push(move layer)
+    }
+
+    .Some(CommitGraph { layers: move layers, total_commits: base_offset })
+}
+
+priv fn open_single(objects_dir: str) -> Option<CommitGraph> needs { std.sys.Fs } {
+    let single_path = std.path.join(std.path.join(objects_dir, "info"), "commit-graph")
+    let empty: Vec<bgit.oid.Oid> = []
+    let .Some(layer) = open_layer(single_path, 0u32, empty.view_of()) else {
+        return .None
+    }
+    let total = layer.count
+    let layers: Vec<GraphLayer> = []
+    layers.push(move layer)
+    .Some(CommitGraph { layers: move layers, total_commits: total })
+}
+
+/// Open the commit-graph for `objects_dir` (tries split chain first, then single file).
+/// Returns `.None` gracefully if missing, corrupt, or unsupported.
+pub fn CommitGraph.open(objects_dir: str) -> Option<CommitGraph> needs { std.sys.Fs } {
+    if open_split_chain(objects_dir) is .Some(cg) {
+        return .Some(move cg)
+    }
+    open_single(objects_dir)
+}
+
+/// Close all mmap'd layers of the commit-graph.
+pub fn CommitGraph.close(move cg: CommitGraph) {
+    let CommitGraph { layers, total_commits: _ } = move cg
+    close_layers(move layers)
+}
+
+priv fn read_oid_at(data: [u8], off: u64) -> bgit.oid.Oid {
+    let b: [u8; 20] = [0u8; 20]
+    for i in 0..20u64 {
+        b[i] = data[off + i]
+    }
+    bgit.oid.Oid { bytes: b }
+}
+
+priv fn cmp_oid_slice(data: [u8], base: u64, target: bgit.oid.Oid) -> i64 {
+    for k in 0..20u64 {
+        let a = data[base + k]
+        let b = target.bytes[k]
+        if a < b { return -1 }
+        if a > b { return 1 }
+    }
+    0
+}
+
+priv fn find_pos_in_layer(layer: GraphLayer, oid: bgit.oid.Oid) -> Option<u32> {
+    if layer.count == 0u32 { return .None }
+    let data = layer.map.view_of()
+    let first = oid.bytes[0].to_u64()
+    let lo_init: u64 = if first == 0u64 {
+        0u64
+    } else {
+        bgit.oid.read_u32_be(data, layer.oidf_off + (first - 1u64) * 4u64).to_u64()
+    }
+    let hi_init: u64 = bgit.oid.read_u32_be(data, layer.oidf_off + first * 4u64).to_u64()
+    loop (lo: u64 = lo_init, hi: u64 = hi_init) {
+        if lo >= hi { break .None }
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_oid_slice(data, layer.oidl_off + mid * 20u64, oid)
+        if c == 0 {
+            break .Some(layer.base_offset + mid.to_u32())
+        } else if c < 0 {
+            continue(mid + 1u64, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+}
+
+/// Binary-search layers newest-first via OIDF/OIDL; returns global commit position.
+pub fn CommitGraph.find_pos(cg: CommitGraph, oid: bgit.oid.Oid) -> Option<u32> {
+    let n = cg.layers.len()
+    loop (rem: u64 = n) {
+        if rem == 0u64 { break .None }
+        let idx = rem - 1u64
+        if find_pos_in_layer(cg.layers[idx], oid) is .Some(pos) {
+            break .Some(pos)
+        }
+        continue(idx)
+    }
+}
+
+priv fn find_layer_idx(cg: CommitGraph, pos: u32) -> Option<u64> {
+    if pos >= cg.total_commits { return .None }
+    for i in 0..cg.layers.len() {
+        let base = cg.layers[i].base_offset
+        let cnt = cg.layers[i].count
+        if pos >= base && (pos - base) < cnt {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Return the 20-byte commit OID at global graph position `pos`.
+pub fn CommitGraph.oid_at(cg: CommitGraph, pos: u32) -> Option<bgit.oid.Oid> {
+    let .Some(idx) = find_layer_idx(cg, pos) else { return .None }
+    let local = (pos - cg.layers[idx].base_offset).to_u64()
+    let data = cg.layers[idx].map.view_of()
+    .Some(read_oid_at(data, cg.layers[idx].oidl_off + local * 20u64))
+}
+
+/// Decode full commit-graph record (tree, parents including EDGE octopus merges, timestamp, generation).
+pub fn CommitGraph.read_pos(cg: CommitGraph, pos: u32) -> Option<GraphCommit> {
+    let .Some(idx) = find_layer_idx(cg, pos) else { return .None }
+    let local = (pos - cg.layers[idx].base_offset).to_u64()
+    let data = cg.layers[idx].map.view_of()
+    let oid = read_oid_at(data, cg.layers[idx].oidl_off + local * 20u64)
+    let rec = cg.layers[idx].cdat_off + local * 36u64
+    let tree = read_oid_at(data, rec)
+    let p1 = bgit.oid.read_u32_be(data, rec + 20u64)
+    let p2 = bgit.oid.read_u32_be(data, rec + 24u64)
+    let packed = bgit.oid.read_u64_be(data, rec + 28u64)
+    let generation = ((packed >> 34u64) & GEN_V1_MAX.to_u64()).to_u32()
+    let commit_ts = (packed & 0x3ffffffffu64).to_i64()
+
+    let parents: Vec<u32> = []
+    if p1 != PARENT_NONE {
+        if p1 >= cg.total_commits { return .None }
+        parents.push(p1)
+        if p2 != PARENT_NONE {
+            if (p2 & EDGE_BIT) == 0u32 {
+                if p2 >= cg.total_commits { return .None }
+                parents.push(p2)
+            } else {
+                if !cg.layers[idx].has_edge { return .None }
+                let edge_off = cg.layers[idx].edge_off
+                let edge_len = cg.layers[idx].edge_len
+                let start_eidx = (p2 & POS_MASK).to_u64()
+                loop (eidx: u64 = start_eidx) {
+                    if (eidx + 1u64) * 4u64 > edge_len { return .None }
+                    let raw = bgit.oid.read_u32_be(data, edge_off + eidx * 4u64)
+                    let ppos = raw & POS_MASK
+                    if ppos >= cg.total_commits { return .None }
+                    parents.push(ppos)
+                    if (raw & EDGE_BIT) != 0u32 { break }
+                    continue(eidx + 1u64)
+                }
+            }
+        }
+    }
+
+    .Some(GraphCommit {
+        pos,
+        oid,
+        tree,
+        parents: move parents,
+        commit_ts,
+        generation,
+    })
+}
+
+/// Zero-alloc hot accessor for `blame`: returns `(tree_oid, first_parent_pos_opt)` directly from `CDAT`.
+pub fn CommitGraph.first_parent_and_tree(cg: CommitGraph, pos: u32) -> Option<(bgit.oid.Oid, Option<u32>)> {
+    let .Some(idx) = find_layer_idx(cg, pos) else { return .None }
+    let local = (pos - cg.layers[idx].base_offset).to_u64()
+    let data = cg.layers[idx].map.view_of()
+    let rec = cg.layers[idx].cdat_off + local * 36u64
+    let tree = read_oid_at(data, rec)
+    let p1 = bgit.oid.read_u32_be(data, rec + 20u64)
+    if p1 == PARENT_NONE {
+        return .Some((tree, .None))
+    }
+    if p1 >= cg.total_commits {
+        return .None
+    }
+    .Some((tree, .Some(p1)))
+}
+
+/// Return topological generation number (v1, 30-bit; 0 = uncomputed) for commit `pos`.
+pub fn CommitGraph.generation_at(cg: CommitGraph, pos: u32) -> u32 {
+    let .Some(idx) = find_layer_idx(cg, pos) else { return 0u32 }
+    let local = (pos - cg.layers[idx].base_offset).to_u64()
+    let data = cg.layers[idx].map.view_of()
+    let packed = bgit.oid.read_u64_be(data, cg.layers[idx].cdat_off + local * 36u64 + 28u64)
+    ((packed >> 34u64) & GEN_V1_MAX.to_u64()).to_u32()
+}
+
+/// Return corrected commit date (generation number v2) from `GDA2`/`GDO2` if available.
+pub fn CommitGraph.corrected_date_at(cg: CommitGraph, pos: u32) -> Option<u64> {
+    let .Some(idx) = find_layer_idx(cg, pos) else { return .None }
+    if !cg.layers[idx].has_gda2 { return .None }
+    let local = (pos - cg.layers[idx].base_offset).to_u64()
+    let data = cg.layers[idx].map.view_of()
+    let packed = bgit.oid.read_u64_be(data, cg.layers[idx].cdat_off + local * 36u64 + 28u64)
+    let commit_ts = packed & 0x3ffffffffu64
+    let raw_off = bgit.oid.read_u32_be(data, cg.layers[idx].gda2_off + local * 4u64)
+    if (raw_off & EDGE_BIT) == 0u32 {
+        return .Some(commit_ts + raw_off.to_u64())
+    }
+    if !cg.layers[idx].has_gdo2 { return .None }
+    let gdo_idx = (raw_off & POS_MASK).to_u64()
+    if (gdo_idx + 1u64) * 8u64 > cg.layers[idx].gdo2_len { return .None }
+    let big_off = bgit.oid.read_u64_be(data, cg.layers[idx].gdo2_off + gdo_idx * 8u64)
+    if big_off > std.u64.MAX - commit_ts { return .None }
+    .Some(commit_ts + big_off)
+}
+
+/// Git Murmur3-32 hash function (bloom.c `murmur3_seeded_v2`, unsigned bytes).
+@overflow(wrap)
+pub fn murmur3_seeded_v2(seed: u32, data: [u8]) -> u32 {
+    let c1: u32 = 0xcc9e2d51u32
+    let c2: u32 = 0x1b873593u32
+    let r1: u32 = 15u32
+    let r2: u32 = 13u32
+    let m: u32 = 5u32
+    let n: u32 = 0xe6546b64u32
+
+    let hash: u32 = seed
+    let len = data.len
+    let nblocks = len / 4u64
+    for i in 0..nblocks {
+        let base = i * 4u64
+        let k: u32 = data[base].to_u32()
+            | (data[base + 1u64].to_u32() << 8u32)
+            | (data[base + 2u64].to_u32() << 16u32)
+            | (data[base + 3u64].to_u32() << 24u32)
+        k = k * c1
+        k = (k << r1) | (k >> (32u32 - r1))
+        k = k * c2
+        hash = hash ^ k
+        hash = (hash << r2) | (hash >> (32u32 - r2))
+        hash = hash * m + n
+    }
+
+    let tail_off = nblocks * 4u64
+    let rem = len & 3u64
+    if rem > 0u64 {
+        let k1: u32 = 0u32
+        if rem == 3u64 {
+            k1 = k1 ^ (data[tail_off + 2u64].to_u32() << 16u32)
+        }
+        if rem >= 2u64 {
+            k1 = k1 ^ (data[tail_off + 1u64].to_u32() << 8u32)
+        }
+        k1 = k1 ^ data[tail_off].to_u32()
+        k1 = k1 * c1
+        k1 = (k1 << r1) | (k1 >> (32u32 - r1))
+        k1 = k1 * c2
+        hash = hash ^ k1
+    }
+
+    hash = hash ^ len.to_u32()
+    hash = hash ^ (hash >> 16u32)
+    hash = hash * 0x85ebca6bu32
+    hash = hash ^ (hash >> 13u32)
+    hash = hash * 0xc2b2ae35u32
+    hash = hash ^ (hash >> 16u32)
+    hash
+}
+
+@overflow(wrap)
+priv fn bloom_test_bits(flt: [u8], h0: u32, h1: u32, num_hashes: u32) -> bool {
+    if flt.len == 0u64 || flt.len > 0x1fffffffu64 { return true }
+    let nbits: u64 = flt.len * 8u64
+    for k in 0u32..num_hashes {
+        let h: u32 = h0 + k * h1
+        let bit: u64 = h.to_u64() % nbits
+        let byte_idx = bit / 8u64
+        let bit_mask: u8 = 1u8 << (bit % 8u64).to_u8()
+        if (flt[byte_idx] & bit_mask) == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_all_ascii(data: [u8]) -> bool {
+    for i in 0..data.len {
+        if data[i] >= 128u8 { return false }
+    }
+    true
+}
+
+priv fn layer_may_have_changed_path(layer: GraphLayer, local: u64, path: str) -> bool {
+    if !layer.has_bloom { return true }
+    if layer.bloom_hash_version != 2u32 && layer.bloom_hash_version != 1u32 {
+        return true
+    }
+    let data = layer.map.view_of()
+    let prev_end: u64 = if local == 0u64 {
+        0u64
+    } else {
+        bgit.oid.read_u32_be(data, layer.bidx_off + (local - 1u64) * 4u64).to_u64()
+    }
+    let cur_end: u64 = bgit.oid.read_u32_be(data, layer.bidx_off + local * 4u64).to_u64()
+    if cur_end < prev_end || cur_end > layer.bdat_data_len {
+        return true
+    }
+    let flt_len = cur_end - prev_end
+    // Length 0 means filter was not computed for this commit.
+    if flt_len == 0u64 { return true }
+
+    let flt_start = layer.bdat_data_off + prev_end
+    if flt_len == 1u64 {
+        let sentinel = data[flt_start]
+        if sentinel == 0x00u8 { return false }
+        if sentinel == 0xffu8 { return true }
+    }
+    if layer.bloom_num_hashes == 0u32 { return true }
+
+    // Strip leading and trailing '/' from path.
+    let raw_path: [u8] = path
+    let start: u64 = 0u64
+    let end: u64 = raw_path.len
+    while start < end && raw_path[start] == 47u8 {
+        start = start + 1u64
+    }
+    while end > start && raw_path[end - 1u64] == 47u8 {
+        end = end - 1u64
+    }
+    if start == end { return true }
+    let key = raw_path[start..end]
+
+    // Git hash_version 1 had a signed-char bug for bytes >= 0x80; ASCII is identical to v2.
+    if layer.bloom_hash_version == 1u32 && !is_all_ascii(key) {
+        return true
+    }
+
+    let h0 = murmur3_seeded_v2(BLOOM_SEED_0, key)
+    let h1 = murmur3_seeded_v2(BLOOM_SEED_1, key)
+    bloom_test_bits(data[flt_start..(flt_start + flt_len)], h0, h1, layer.bloom_num_hashes)
+}
+
+/// Check the changed-path Bloom filter for commit `pos`.
+/// Returns `false` only when the filter proves `path` was NOT modified in commit `pos`;
+/// returns `true` when no filter is present or `path` may have changed.
+pub fn CommitGraph.may_have_changed_path(cg: CommitGraph, pos: u32, path: str) -> bool {
+    let .Some(idx) = find_layer_idx(cg, pos) else { return true }
+    let local = (pos - cg.layers[idx].base_offset).to_u64()
+    layer_may_have_changed_path(cg.layers[idx], local, path)
+}
+
+priv fn all_layers_have_gda2(cg: CommitGraph) -> bool {
+    if cg.layers.is_empty() { return false }
+    for i in 0..cg.layers.len() {
+        if !cg.layers[i].has_gda2 { return false }
+    }
+    true
+}
+
+priv fn consider_parent_bfs(
+    cg: CommitGraph,
+    p: u32,
+    anc_pos: u32,
+    anc_gen: u32,
+    anc_cdate: Option<u64>,
+    mut queue: std.VecDeque<u32>,
+    mut visited: Set<u32>,
+) -> bool {
+    if p == anc_pos { return true }
+    if p >= cg.total_commits { return false }
+    if visited.contains(p) { return false }
+    if anc_gen > 0u32 {
+        let p_gen = cg.generation_at(p)
+        if p_gen > 0u32 && p_gen < GEN_V1_MAX && p_gen <= anc_gen {
+            return false
+        }
+    }
+    if anc_cdate is .Some(acd) {
+        if cg.corrected_date_at(p) is .Some(pcd) {
+            if pcd <= acd { return false }
+        }
+    }
+    let _ = visited.insert(p)
+    queue.push_back(p)
+    false
+}
+
+priv fn push_parents_bfs(
+    cg: CommitGraph,
+    cur: u32,
+    anc_pos: u32,
+    anc_gen: u32,
+    anc_cdate: Option<u64>,
+    mut queue: std.VecDeque<u32>,
+    mut visited: Set<u32>,
+) -> bool {
+    let .Some(idx) = find_layer_idx(cg, cur) else { return false }
+    let local = (cur - cg.layers[idx].base_offset).to_u64()
+    let data = cg.layers[idx].map.view_of()
+    let rec = cg.layers[idx].cdat_off + local * 36u64
+    let p1 = bgit.oid.read_u32_be(data, rec + 20u64)
+    if p1 == PARENT_NONE { return false }
+    if consider_parent_bfs(cg, p1, anc_pos, anc_gen, anc_cdate, mut queue, mut visited) {
+        return true
+    }
+    let p2 = bgit.oid.read_u32_be(data, rec + 24u64)
+    if p2 == PARENT_NONE { return false }
+    if (p2 & EDGE_BIT) == 0u32 {
+        return consider_parent_bfs(cg, p2, anc_pos, anc_gen, anc_cdate, mut queue, mut visited)
+    }
+    if !cg.layers[idx].has_edge { return false }
+    let edge_off = cg.layers[idx].edge_off
+    let edge_len = cg.layers[idx].edge_len
+    let start_eidx = (p2 & POS_MASK).to_u64()
+    loop (eidx: u64 = start_eidx) {
+        if (eidx + 1u64) * 4u64 > edge_len { break false }
+        let raw = bgit.oid.read_u32_be(data, edge_off + eidx * 4u64)
+        let ppos = raw & POS_MASK
+        if consider_parent_bfs(cg, ppos, anc_pos, anc_gen, anc_cdate, mut queue, mut visited) {
+            break true
+        }
+        if (raw & EDGE_BIT) != 0u32 { break false }
+        continue(eidx + 1u64)
+    }
+}
+
+/// Return `true` iff `anc_pos` is an ancestor of (or equal to) `desc_pos`.
+/// Uses generation numbers (v1 + GDA2) for O(1) pruning when `gen(desc) <= gen(anc)`.
+pub fn CommitGraph.is_ancestor_pos(cg: CommitGraph, anc_pos: u32, desc_pos: u32) -> bool {
+    if anc_pos >= cg.total_commits || desc_pos >= cg.total_commits {
+        return false
+    }
+    if anc_pos == desc_pos {
+        return true
+    }
+    let anc_gen = cg.generation_at(anc_pos)
+    let desc_gen = cg.generation_at(desc_pos)
+    if anc_gen > 0u32 && desc_gen > 0u32 && desc_gen < GEN_V1_MAX && desc_gen <= anc_gen {
+        return false
+    }
+    let anc_cdate: Option<u64> = if all_layers_have_gda2(cg) {
+        cg.corrected_date_at(anc_pos)
+    } else {
+        .None
+    }
+    if anc_cdate is .Some(acd) {
+        if cg.corrected_date_at(desc_pos) is .Some(dcd) {
+            if dcd <= acd { return false }
+        }
+    }
+
+    let queue = std.VecDeque.new<u32>()
+    let visited = Set.new<u32>()
+    let _ = visited.insert(desc_pos)
+    queue.push_back(desc_pos)
+
+    while queue.pop_front() is .Some(cur) {
+        if push_parents_bfs(cg, cur, anc_pos, anc_gen, anc_cdate, mut queue, mut visited) {
+            return true
+        }
+    }
+    false
+}
+
+// --- Test helpers and unit tests ---
+
+priv struct SyntheticCommit {
+    pub oid: bgit.oid.Oid
+    pub tree: bgit.oid.Oid
+    pub p1: u32
+    pub p2: u32
+    pub gen_v1: u32
+    pub commit_ts: u64
+    pub gda2: Option<u32>
+}
+
+priv fn make_oid(b0: u8, b19: u8) -> bgit.oid.Oid {
+    let b: [u8; 20] = [0u8; 20]
+    b[0] = b0
+    b[19] = b19
+    bgit.oid.Oid { bytes: b }
+}
+
+@overflow(wrap)
+priv fn bloom_build_filter(paths: [str], num_hashes: u32, nbytes: u64) -> Vec<u8> {
+    let flt = Vec.filled<u8>(nbytes, 0u8)
+    let nbits = nbytes * 8u64
+    for p in paths {
+        let key: [u8] = p
+        let h0 = murmur3_seeded_v2(BLOOM_SEED_0, key)
+        let h1 = murmur3_seeded_v2(BLOOM_SEED_1, key)
+        for k in 0u32..num_hashes {
+            let h: u32 = h0 + k * h1
+            let bit = h.to_u64() % nbits
+            let byte_idx = bit / 8u64
+            let mask: u8 = 1u8 << (bit % 8u64).to_u8()
+            flt[byte_idx] = flt[byte_idx] | mask
+        }
+    }
+    move flt
+}
+
+priv fn build_graph_bytes(
+    commits: [SyntheticCommit],
+    edges: [u32],
+    gdo2: [u64],
+    bloom_hash_ver: Option<u32>,
+    bloom_num_hashes: u32,
+    bloom_filters: [Vec<u8>],
+    bases: [bgit.oid.Oid],
+) -> Vec<u8> {
+    // Build OIDF
+    let oidf = std.bytes.Bytes.with_capacity(1024u64)
+    let running: u32 = 0u32
+    let idx: u64 = 0u64
+    for b in 0..256u64 {
+        while idx < commits.len && commits[idx].oid.bytes[0].to_u64() == b {
+            running = running + 1u32
+            idx = idx + 1u64
+        }
+        oidf.push_u32_be(running)
+    }
+
+    // Build OIDL
+    let oidl = std.bytes.Bytes.with_capacity(commits.len * 20u64)
+    for c in commits {
+        oidl.push_bytes(c.oid.bytes)
+    }
+
+    // Build CDAT
+    let cdat = std.bytes.Bytes.with_capacity(commits.len * 36u64)
+    let has_gda2 = false
+    for c in commits {
+        cdat.push_bytes(c.tree.bytes)
+        cdat.push_u32_be(c.p1)
+        cdat.push_u32_be(c.p2)
+        let packed: u64 = ((c.gen_v1.to_u64() & 0x3fffffffu64) << 34u64) | (c.commit_ts & 0x3ffffffffu64)
+        cdat.push_u64_be(packed)
+        if c.gda2.is_some() { has_gda2 = true }
+    }
+
+    // Collect chunks (id, payload)
+    let chunks: Vec<(u32, Vec<u8>)> = []
+    chunks.push((CHUNK_OIDF, std.bytes.Bytes.into_vec(move oidf)))
+    chunks.push((CHUNK_OIDL, std.bytes.Bytes.into_vec(move oidl)))
+    chunks.push((CHUNK_CDAT, std.bytes.Bytes.into_vec(move cdat)))
+
+    if edges.len > 0u64 {
+        let edge_buf = std.bytes.Bytes.with_capacity(edges.len * 4u64)
+        for e in edges { edge_buf.push_u32_be(e) }
+        chunks.push((CHUNK_EDGE, std.bytes.Bytes.into_vec(move edge_buf)))
+    }
+
+    if has_gda2 {
+        let gda2_buf = std.bytes.Bytes.with_capacity(commits.len * 4u64)
+        for c in commits {
+            gda2_buf.push_u32_be(c.gda2 ?? 0u32)
+        }
+        chunks.push((CHUNK_GDA2, std.bytes.Bytes.into_vec(move gda2_buf)))
+    }
+
+    if gdo2.len > 0u64 {
+        let gdo2_buf = std.bytes.Bytes.with_capacity(gdo2.len * 8u64)
+        for v in gdo2 { gdo2_buf.push_u64_be(v) }
+        chunks.push((CHUNK_GDO2, std.bytes.Bytes.into_vec(move gdo2_buf)))
+    }
+
+    if bloom_hash_ver is .Some(hv) {
+        let bidx_buf = std.bytes.Bytes.with_capacity(commits.len * 4u64)
+        let bdat_buf = std.bytes.Bytes.new()
+        bdat_buf.push_u32_be(hv)
+        bdat_buf.push_u32_be(bloom_num_hashes)
+        bdat_buf.push_u32_be(10u32)
+        let end_off: u32 = 0u32
+        for i in 0..bloom_filters.len {
+            let f = bloom_filters[i].view_of()
+            bdat_buf.push_bytes(f)
+            end_off = end_off + f.len.to_u32()
+            bidx_buf.push_u32_be(end_off)
+        }
+        chunks.push((CHUNK_BIDX, std.bytes.Bytes.into_vec(move bidx_buf)))
+        chunks.push((CHUNK_BDAT, std.bytes.Bytes.into_vec(move bdat_buf)))
+    }
+
+    if bases.len > 0u64 {
+        let base_buf = std.bytes.Bytes.with_capacity(bases.len * 20u64)
+        for bo in bases { base_buf.push_bytes(bo.bytes) }
+        chunks.push((CHUNK_BASE, std.bytes.Bytes.into_vec(move base_buf)))
+    }
+
+    let num_chunks = chunks.len()
+    let out = std.bytes.Bytes.new()
+    // 8-byte header: "CGPH", version=1, hash=1, num_chunks, num_bases
+    out.push_bytes([67u8, 71u8, 80u8, 72u8])
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    out.push_byte(num_chunks.to_u8())
+    out.push_byte(bases.len.to_u8())
+
+    // Chunk table (num_chunks + 1 entries)
+    let cur_off: u64 = 8u64 + (num_chunks + 1u64) * 12u64
+    for i in 0..num_chunks {
+        let (cid, _) = chunks[i]
+        out.push_u32_be(cid)
+        out.push_u64_be(cur_off)
+        cur_off = cur_off + chunks[i].1.len()
+    }
+    // Terminating sentinel
+    out.push_u32_be(0u32)
+    out.push_u64_be(cur_off)
+
+    // Chunk payloads
+    for ch in move chunks {
+        let (_, payload) = move ch
+        out.push_bytes(payload.view_of())
+    }
+
+    // Trailing 20-byte SHA-1 checksum
+    let h = std.crypto.Sha1.new()
+    h.update(out.view_of())
+    out.push_bytes(h.finish())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "murmur3_seeded_v2 matches Git bloom.c reference vectors" {
+    assert murmur3_seeded_v2(0u32, std.bytes.of_str("").view_of()) == 0x00000000u32
+    assert murmur3_seeded_v2(0u32, std.bytes.of_str("hello").view_of()) == 0x248bfa47u32
+    assert murmur3_seeded_v2(1u32, std.bytes.of_str("hello").view_of()) == 0xbb4abcadu32
+    assert murmur3_seeded_v2(BLOOM_SEED_0, std.bytes.of_str("packages/foo/bar.ts").view_of()) == 0x00f00776u32
+    assert murmur3_seeded_v2(BLOOM_SEED_1, std.bytes.of_str("packages/foo/bar.ts").view_of()) == 0x0b61324du32
+    assert murmur3_seeded_v2(BLOOM_SEED_0, std.bytes.of_str("café/über.txt").view_of()) == 0x15c156b1u32
+}
+
+test "single commit-graph: OIDF/OIDL/CDAT/EDGE octopus, GDA2/GDO2, BIDX/BDAT bloom, and ancestor pruning" {
+    provide { std.sys.MemFs } {
+        let objs = "/repo/.git/objects"
+        std.sys.Fs.make_dir_all("/repo/.git/objects/info")?
+
+        // 5 sorted commits:
+        //   pos 0 (0x10): root commit (gen 1, ts 1000) -> 0-path sentinel 0x00
+        //   pos 1 (0x20): branch A child of 0 (gen 2, ts 1100) -> bloom with packages/foo/bar.ts + café/über.txt
+        //   pos 2 (0x30): branch B child of 0 (gen 2, ts 1200) -> truncated sentinel 0xff
+        //   pos 3 (0x40): branch C child of 0 (gen 2, ts 1300) -> empty (uncomputed) filter
+        //   pos 4 (0x50): octopus merge of (1, 2, 3) via EDGE (gen 3, ts 1400, GDO2 overflow offset 5000000000)
+        let c0 = make_oid(0x10u8, 0x01u8)
+        let c1 = make_oid(0x20u8, 0x02u8)
+        let c2 = make_oid(0x30u8, 0x03u8)
+        let c3 = make_oid(0x40u8, 0x04u8)
+        let c4 = make_oid(0x50u8, 0x05u8)
+        let t0 = make_oid(0xa0u8, 0x10u8)
+        let t1 = make_oid(0xa1u8, 0x11u8)
+        let t2 = make_oid(0xa2u8, 0x12u8)
+        let t3 = make_oid(0xa3u8, 0x13u8)
+        let t4 = make_oid(0xa4u8, 0x14u8)
+
+        let commits: Vec<SyntheticCommit> = [
+            SyntheticCommit { oid: c0, tree: t0, p1: PARENT_NONE, p2: PARENT_NONE, gen_v1: 1u32, commit_ts: 1000u64, gda2: .Some(0u32) },
+            SyntheticCommit { oid: c1, tree: t1, p1: 0u32, p2: PARENT_NONE, gen_v1: 2u32, commit_ts: 1100u64, gda2: .Some(10u32) },
+            SyntheticCommit { oid: c2, tree: t2, p1: 0u32, p2: PARENT_NONE, gen_v1: 2u32, commit_ts: 1200u64, gda2: .Some(0u32) },
+            SyntheticCommit { oid: c3, tree: t3, p1: 0u32, p2: PARENT_NONE, gen_v1: 2u32, commit_ts: 1300u64, gda2: .Some(0u32) },
+            SyntheticCommit { oid: c4, tree: t4, p1: 1u32, p2: EDGE_BIT | 0u32, gen_v1: 3u32, commit_ts: 1400u64, gda2: .Some(EDGE_BIT | 0u32) },
+        ]
+        // EDGE entries for pos 4: parents 2 and 3 (final marked with EDGE_BIT).
+        let edges: Vec<u32> = [2u32, EDGE_BIT | 3u32]
+        let gdo2: Vec<u64> = [5_000_000_000u64]
+
+        let flt0: Vec<u8> = [0x00u8]
+        let flt1_paths: Vec<str> = ["packages", "packages/foo", "packages/foo/bar.ts", "café", "café/über.txt"]
+        let flt1 = bloom_build_filter(flt1_paths.view_of(), 7u32, 16u64)
+        let flt2: Vec<u8> = [0xffu8]
+        let flt3: Vec<u8> = []
+        let flt4_paths: Vec<str> = ["src/main.blood"]
+        let flt4 = bloom_build_filter(flt4_paths.view_of(), 7u32, 16u64)
+        let filters: Vec<Vec<u8>> = [move flt0, move flt1, move flt2, move flt3, move flt4]
+        let no_bases: Vec<bgit.oid.Oid> = []
+
+        let graph_bytes = build_graph_bytes(
+            commits.view_of(),
+            edges.view_of(),
+            gdo2.view_of(),
+            .Some(2u32),
+            7u32,
+            filters.view_of(),
+            no_bases.view_of(),
+        )
+        std.sys.Fs.write("/repo/.git/objects/info/commit-graph", graph_bytes)?
+
+        let cg_opt = CommitGraph.open(objs)
+        let .Some(cg) = cg_opt else { assert false; return }
+        defer CommitGraph.close(move cg)
+
+        assert cg.total_commits == 5u32
+        assert cg.layers.len() == 1u64
+
+        // Lookup by OID and pos
+        assert cg.find_pos(c0) == .Some(0u32)
+        assert cg.find_pos(c1) == .Some(1u32)
+        assert cg.find_pos(c4) == .Some(4u32)
+        assert cg.find_pos(make_oid(0x99u8, 0x99u8)) == .None
+        assert cg.oid_at(4u32) == .Some(c4)
+        assert cg.oid_at(5u32) == .None
+
+        // Read octopus merge commit
+        let .Some(gc4) = cg.read_pos(4u32) else { assert false; return }
+        assert gc4.pos == 4u32
+        assert gc4.oid == c4
+        assert gc4.tree == t4
+        assert gc4.parents.len() == 3u64
+        assert gc4.parents[0] == 1u32
+        assert gc4.parents[1] == 2u32
+        assert gc4.parents[2] == 3u32
+        assert gc4.commit_ts == 1400
+        assert gc4.generation == 3u32
+
+        // First parent and tree hot accessor
+        assert cg.first_parent_and_tree(0u32) == .Some((t0, .None))
+        assert cg.first_parent_and_tree(4u32) == .Some((t4, .Some(1u32)))
+        assert cg.first_parent_and_tree(99u32) == .None
+
+        // Generation v1 and GDA2/GDO2 corrected dates
+        assert cg.generation_at(0u32) == 1u32
+        assert cg.generation_at(4u32) == 3u32
+        assert cg.corrected_date_at(0u32) == .Some(1000u64)
+        assert cg.corrected_date_at(1u32) == .Some(1110u64)
+        assert cg.corrected_date_at(4u32) == .Some(5_000_001_400u64)
+
+        // Changed-path Bloom filters
+        // pos 0: 0x00 sentinel (0 changed paths) -> false
+        assert !cg.may_have_changed_path(0u32, "packages/foo/bar.ts")
+        assert !cg.may_have_changed_path(0u32, "anything.txt")
+        // pos 1: changed packages/foo/bar.ts and café/über.txt -> true (also with leading/trailing '/')
+        assert cg.may_have_changed_path(1u32, "packages/foo/bar.ts")
+        assert cg.may_have_changed_path(1u32, "/packages/foo/bar.ts/")
+        assert cg.may_have_changed_path(1u32, "packages/foo")
+        assert cg.may_have_changed_path(1u32, "café/über.txt")
+        assert !cg.may_have_changed_path(1u32, "completely/unrelated/other_file.rs")
+        // pos 2: 0xff sentinel (truncated) -> conservatively true
+        assert cg.may_have_changed_path(2u32, "completely/unrelated/other_file.rs")
+        // pos 3: length 0 (uncomputed) -> conservatively true
+        assert cg.may_have_changed_path(3u32, "completely/unrelated/other_file.rs")
+        // pos 4: normal filter
+        assert cg.may_have_changed_path(4u32, "src/main.blood")
+        assert !cg.may_have_changed_path(4u32, "packages/foo/bar.ts")
+
+        // Ancestry with generation pruning & octopus merge traversal
+        assert cg.is_ancestor_pos(0u32, 0u32)
+        assert cg.is_ancestor_pos(0u32, 4u32)
+        assert cg.is_ancestor_pos(1u32, 4u32)
+        assert cg.is_ancestor_pos(2u32, 4u32)
+        assert cg.is_ancestor_pos(3u32, 4u32)
+        // Reverse & sibling checks pruned in O(1) by generation
+        assert !cg.is_ancestor_pos(4u32, 0u32)
+        assert !cg.is_ancestor_pos(1u32, 2u32)
+        assert !cg.is_ancestor_pos(2u32, 1u32)
+        assert !cg.is_ancestor_pos(3u32, 1u32)
+    }
+}
+
+test "split 2-layer commit-graph-chain: cross-layer parents, newest-first find_pos, and ancestry" {
+    provide { std.sys.MemFs } {
+        let objs = "/split/.git/objects"
+        let cg_dir = "/split/.git/objects/info/commit-graphs"
+        std.sys.Fs.make_dir_all(cg_dir)?
+
+        let empty_edges: Vec<u32> = []
+        let empty_gdo2: Vec<u64> = []
+        let empty_filters: Vec<Vec<u8>> = []
+
+        // Layer 0 (base, global pos 0..2):
+        //   pos 0 (0x10): root (gen 1, ts 1000)
+        //   pos 1 (0x40): child of 0 (gen 2, ts 1100)
+        let c0 = make_oid(0x10u8, 0x00u8)
+        let c1 = make_oid(0x40u8, 0x01u8)
+        let t0 = make_oid(0xb0u8, 0x00u8)
+        let t1 = make_oid(0xb1u8, 0x01u8)
+        let base_commits: Vec<SyntheticCommit> = [
+            SyntheticCommit { oid: c0, tree: t0, p1: PARENT_NONE, p2: PARENT_NONE, gen_v1: 1u32, commit_ts: 1000u64, gda2: .None },
+            SyntheticCommit { oid: c1, tree: t1, p1: 0u32, p2: PARENT_NONE, gen_v1: 2u32, commit_ts: 1100u64, gda2: .None },
+        ]
+        let no_bases: Vec<bgit.oid.Oid> = []
+        let layer0_bytes = build_graph_bytes(
+            base_commits.view_of(),
+            empty_edges.view_of(),
+            empty_gdo2.view_of(),
+            .None,
+            0u32,
+            empty_filters.view_of(),
+            no_bases.view_of(),
+        )
+        let layer0_hash = bgit.oid.Oid.from_slice(layer0_bytes.view_of(), layer0_bytes.len() - 20u64)?
+        let layer0_hex = layer0_hash.to_hex()
+        std.sys.Fs.write(std.path.join(cg_dir, "graph-${layer0_hex}.graph"), layer0_bytes)?
+
+        // Layer 1 (top, global pos 2..4):
+        //   pos 2 (0x20): child of layer-0 pos 1 (gen 3, ts 1200)
+        //   pos 3 (0x80): merge of layer-1 pos 2 and layer-0 pos 0 (gen 4, ts 1300)
+        let c2 = make_oid(0x20u8, 0x02u8)
+        let c3 = make_oid(0x80u8, 0x03u8)
+        let t2 = make_oid(0xb2u8, 0x02u8)
+        let t3 = make_oid(0xb3u8, 0x03u8)
+        let top_commits: Vec<SyntheticCommit> = [
+            SyntheticCommit { oid: c2, tree: t2, p1: 1u32, p2: PARENT_NONE, gen_v1: 3u32, commit_ts: 1200u64, gda2: .None },
+            SyntheticCommit { oid: c3, tree: t3, p1: 2u32, p2: 0u32, gen_v1: 4u32, commit_ts: 1300u64, gda2: .None },
+        ]
+        let bases1: Vec<bgit.oid.Oid> = [layer0_hash]
+        let layer1_bytes = build_graph_bytes(
+            top_commits.view_of(),
+            empty_edges.view_of(),
+            empty_gdo2.view_of(),
+            .None,
+            0u32,
+            empty_filters.view_of(),
+            bases1.view_of(),
+        )
+        let layer1_hash = bgit.oid.Oid.from_slice(layer1_bytes.view_of(), layer1_bytes.len() - 20u64)?
+        let layer1_hex = layer1_hash.to_hex()
+        std.sys.Fs.write(std.path.join(cg_dir, "graph-${layer1_hex}.graph"), layer1_bytes)?
+        std.sys.write_text(std.path.join(cg_dir, "commit-graph-chain"), "${layer0_hex}\n${layer1_hex}\n")?
+
+        let .Some(cg) = CommitGraph.open(objs) else { assert false; return }
+        defer CommitGraph.close(move cg)
+
+        assert cg.layers.len() == 2u64
+        assert cg.total_commits == 4u32
+        assert cg.layers[0].base_offset == 0u32
+        assert cg.layers[0].count == 2u32
+        assert cg.layers[1].base_offset == 2u32
+        assert cg.layers[1].count == 2u32
+
+        // find_pos finds commits in both base and top layers
+        assert cg.find_pos(c0) == .Some(0u32)
+        assert cg.find_pos(c1) == .Some(1u32)
+        assert cg.find_pos(c2) == .Some(2u32)
+        assert cg.find_pos(c3) == .Some(3u32)
+        assert cg.find_pos(make_oid(0xffu8, 0xffu8)) == .None
+
+        // Cross-layer parent pointers
+        let .Some(gc2) = cg.read_pos(2u32) else { assert false; return }
+        assert gc2.oid == c2
+        assert gc2.tree == t2
+        assert gc2.parents.len() == 1u64
+        assert gc2.parents[0] == 1u32
+
+        let .Some(gc3) = cg.read_pos(3u32) else { assert false; return }
+        assert gc3.parents.len() == 2u64
+        assert gc3.parents[0] == 2u32
+        assert gc3.parents[1] == 0u32
+        assert cg.first_parent_and_tree(2u32) == .Some((t2, .Some(1u32)))
+
+        // Cross-layer ancestry
+        assert cg.is_ancestor_pos(0u32, 3u32)
+        assert cg.is_ancestor_pos(1u32, 3u32)
+        assert cg.is_ancestor_pos(1u32, 2u32)
+        assert !cg.is_ancestor_pos(2u32, 1u32)
+        assert !cg.is_ancestor_pos(3u32, 0u32)
+
+        // No bloom chunk -> conservatively true
+        assert cg.may_have_changed_path(2u32, "any/path.txt")
+    }
+}
+
+test "missing or corrupt commit-graph returns None gracefully" {
+    provide { std.sys.MemFs } {
+        // Missing directory
+        match CommitGraph.open("/nonexistent/objects") {
+            .None => ()
+            .Some(cg) => {
+                CommitGraph.close(move cg)
+                assert false
+            }
+        }
+
+        // Corrupt magic
+        std.sys.Fs.make_dir_all("/bad/.git/objects/info")?
+        let garbage: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8]
+        std.sys.Fs.write("/bad/.git/objects/info/commit-graph", garbage)?
+        match CommitGraph.open("/bad/.git/objects") {
+            .None => ()
+            .Some(cg) => {
+                CommitGraph.close(move cg)
+                assert false
+            }
+        }
+
+        // Unknown bloom hash_version -> conservatively returns true
+        let c0 = make_oid(0x10u8, 0x01u8)
+        let t0 = make_oid(0xa0u8, 0x01u8)
+        let commits: Vec<SyntheticCommit> = [
+            SyntheticCommit { oid: c0, tree: t0, p1: PARENT_NONE, p2: PARENT_NONE, gen_v1: 1u32, commit_ts: 1000u64, gda2: .None },
+        ]
+        let empty_edges: Vec<u32> = []
+        let empty_gdo2: Vec<u64> = []
+        let no_bases: Vec<bgit.oid.Oid> = []
+        let flt: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+        let filters: Vec<Vec<u8>> = [move flt]
+        let v99 = build_graph_bytes(
+            commits.view_of(),
+            empty_edges.view_of(),
+            empty_gdo2.view_of(),
+            .Some(99u32),
+            7u32,
+            filters.view_of(),
+            no_bases.view_of(),
+        )
+        std.sys.Fs.make_dir_all("/v99/.git/objects/info")?
+        std.sys.Fs.write("/v99/.git/objects/info/commit-graph", v99)?
+        let .Some(cg) = CommitGraph.open("/v99/.git/objects") else { assert false; return }
+        defer CommitGraph.close(move cg)
+        assert cg.may_have_changed_path(0u32, "unknown/version.txt")
+
+        // Bloom hash_version == 1: ASCII matches v2, non-ASCII conservatively returns true
+        let v1_paths: Vec<str> = ["src/lib.blood"]
+        let v1_flt = bloom_build_filter(v1_paths.view_of(), 7u32, 16u64)
+        let v1_filters: Vec<Vec<u8>> = [move v1_flt]
+        let v1 = build_graph_bytes(
+            commits.view_of(),
+            empty_edges.view_of(),
+            empty_gdo2.view_of(),
+            .Some(1u32),
+            7u32,
+            v1_filters.view_of(),
+            no_bases.view_of(),
+        )
+        std.sys.Fs.make_dir_all("/v1/.git/objects/info")?
+        std.sys.Fs.write("/v1/.git/objects/info/commit-graph", v1)?
+        let .Some(cg_v1) = CommitGraph.open("/v1/.git/objects") else { assert false; return }
+        defer CommitGraph.close(move cg_v1)
+        assert cg_v1.may_have_changed_path(0u32, "src/lib.blood")
+        assert !cg_v1.may_have_changed_path(0u32, "unrelated/other.txt")
+        assert cg_v1.may_have_changed_path(0u32, "café/über.txt")
+
+        // Corrupt split chain with missing second layer -> returns None cleanly
+        let bad_chain_dir = "/badchain/.git/objects/info/commit-graphs"
+        std.sys.Fs.make_dir_all(bad_chain_dir)?
+        let empty_filters: Vec<Vec<u8>> = []
+        let l0 = build_graph_bytes(
+            commits.view_of(),
+            empty_edges.view_of(),
+            empty_gdo2.view_of(),
+            .None,
+            0u32,
+            empty_filters.view_of(),
+            no_bases.view_of(),
+        )
+        let l0_hash = bgit.oid.Oid.from_slice(l0.view_of(), l0.len() - 20u64)?
+        let l0_hex = l0_hash.to_hex()
+        let missing_hex = "ffffffffffffffffffffffffffffffffffffffff"
+        std.sys.Fs.write(std.path.join(bad_chain_dir, "graph-${l0_hex}.graph"), l0)?
+        std.sys.write_text(std.path.join(bad_chain_dir, "commit-graph-chain"), "${l0_hex}\n${missing_hex}\n")?
+        match CommitGraph.open("/badchain/.git/objects") {
+            .None => ()
+            .Some(bad_cg) => {
+                CommitGraph.close(move bad_cg)
+                assert false
+            }
+        }
+    }
+}
+
+test "optional host split commit-graph via BGIT_TEST_GRAPH_OBJECTS" {
+    provide { std.sys.Host } {
+        let .Some(objs) = std.sys.Env.var("BGIT_TEST_GRAPH_OBJECTS") else { return }
+        if objs.is_empty() { return }
+        let chain_path = std.path.join(objs, "info/commit-graphs/commit-graph-chain")
+        let exists = try { std.sys.Fs.exists(chain_path)? } catch { _ => false }
+        if !exists { return }
+
+        let .Some(cg) = CommitGraph.open(objs) else { assert false; return }
+        defer CommitGraph.close(move cg)
+
+        assert cg.layers.len() >= 2u64
+        assert cg.total_commits > 10000u32
+
+        // Spot-check roundtrip lookup across base and top layers, and verify against real ObjectStore!
+        let store = bgit.object.ObjectStore.new(objs)
+        defer store.close()
+
+        let sample_positions: Vec<u32> = [0u32, cg.layers[0].count - 1u32, cg.layers[0].count, cg.total_commits - 1u32]
+        for pos in sample_positions {
+            let .Some(oid) = cg.oid_at(pos) else { assert false; return }
+            assert cg.find_pos(oid) == .Some(pos)
+            let .Some(gc) = cg.read_pos(pos) else { assert false; return }
+            let raw = store.read(oid)?
+            let parsed = bgit.object.parse_commit(oid, raw.data.view_of())?
+            assert gc.tree == parsed.tree
+            assert gc.commit_ts == parsed.committer.timestamp
+            assert gc.parents.len() == parsed.parents.len()
+            for j in 0..gc.parents.len() {
+                assert cg.oid_at(gc.parents[j]) == .Some(parsed.parents[j])
+            }
+        }
+
+        // Walk first-parent chain from top commit across layers and verify generations & ancestry
+        let top_pos = cg.total_commits - 1u32
+        let cur = top_pos
+        let ancestor_sample = top_pos
+        for _ in 0..100u64 {
+            let .Some(gc) = cg.read_pos(cur) else { assert false; return }
+            assert gc.generation > 0u32
+            assert cg.corrected_date_at(cur).is_some()
+            let .Some((tree, p1_opt)) = cg.first_parent_and_tree(cur) else { assert false; return }
+            assert tree == gc.tree
+            let .Some(p1) = p1_opt else { break }
+            assert gc.parents.len() >= 1u64
+            assert gc.parents[0] == p1
+            assert cg.generation_at(cur) > cg.generation_at(p1)
+            cur = p1
+            ancestor_sample = p1
+        }
+        assert cg.is_ancestor_pos(ancestor_sample, top_pos)
+        if ancestor_sample != top_pos {
+            assert !cg.is_ancestor_pos(top_pos, ancestor_sample)
+        }
+    }
+}

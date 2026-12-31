@@ -449,6 +449,76 @@ priv fn flatten_tree_rec(
     }
 }
 
+/// Zero-allocation raw binary tree entry search for one path component (`name`).
+/// Avoids parsing the whole tree into a `Vec<TreeEntry>` or allocating `str`s!
+priv fn find_in_raw_tree(data: [u8], name: str) -> Option<(u32, bgit.oid.Oid)> {
+    let nlen = name.len()
+    let pos: u64 = 0u64
+    while pos < data.len {
+        let sp = std.bytes.find_byte(data, pos, data.len, 32u8)
+        if sp >= data.len { return .None }
+        let name_start = sp + 1u64
+        let nul = std.bytes.find_byte(data, name_start, data.len, 0u8)
+        if nul + 21u64 > data.len { return .None }
+        if (nul - name_start) == nlen {
+            let eq = true
+            for k in 0..nlen {
+                if data[name_start + k] != name.byte(k) {
+                    eq = false
+                    break
+                }
+            }
+            if eq {
+                let mode: u32 = 0u32
+                for m in pos..sp {
+                    mode = (mode << 3u32) | (data[m] - 48u8).to_u32()
+                }
+                let oid_opt: Option<bgit.oid.Oid> = try { .Some(bgit.oid.Oid.from_slice(data, nul + 1u64)?) } catch { _ => .None }
+                if oid_opt is .Some(oid) {
+                    return .Some((mode, oid))
+                }
+                return .None
+            }
+        }
+        pos = nul + 21u64
+    }
+    .None
+}
+
+/// Fast zero-allocation lookup of `rel_path` inside `tree_oid` (scans raw tree bytes in place).
+pub fn lookup_tree_path_fast(
+    mut store: ObjectStore,
+    tree_oid: bgit.oid.Oid,
+    rel_path: str,
+) -> Option<(u32, bgit.oid.Oid)> needs { std.sys.Fs } {
+    let cur_tree = tree_oid
+    let start: u64 = 0u64
+    let rlen = rel_path.len()
+    while start < rlen {
+        let slash = start
+        while slash < rlen && rel_path.byte(slash) != 47u8 {
+            slash = slash + 1u64
+        }
+        if slash == start {
+            start = slash + 1u64
+            continue
+        }
+        let part = rel_path[start..slash]
+        let is_last = slash >= rlen || slash + 1u64 >= rlen
+        let raw_opt: Option<RawObject> = try { .Some(store.read(cur_tree)?) } catch { _ => .None }
+        let .Some(raw) = move raw_opt else { return .None }
+        if raw.kind != .Tree { return .None }
+        let .Some((mode, oid)) = find_in_raw_tree(raw.data.view_of(), part) else { return .None }
+        if is_last {
+            return .Some((mode, oid))
+        }
+        if mode != 0o040000u32 { return .None }
+        cur_tree = oid
+        start = slash + 1u64
+    }
+    .None
+}
+
 /// Look up a path (e.g. "src/main.blood") inside a tree object.
 pub fn lookup_tree_path(mut store: ObjectStore, tree_oid: bgit.oid.Oid, rel_path: str) -> TreeEntry needs { std.sys.Fs } fails { bgit.Error } {
     let parts = rel_path.split("/")

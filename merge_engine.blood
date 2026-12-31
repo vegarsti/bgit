@@ -141,6 +141,17 @@ pub fn is_ancestor(
     if ancestor == descendant {
         return true
     }
+    // O(1) generation-pruned fast path when both commits live in commit-graph (zero zlib!)
+    if bgit.commit_graph.CommitGraph.open(store.objects_dir) is .Some(cg) {
+        let fast_res: Option<bool> = match (cg.find_pos(ancestor), cg.find_pos(descendant)) {
+            (.Some(ap), .Some(dp)) => .Some(cg.is_ancestor_pos(ap, dp))
+            _ => .None
+        }
+        bgit.commit_graph.CommitGraph.close(move cg)
+        if fast_res is .Some(ans) {
+            return ans
+        }
+    }
     let anc = peel_commit_light(mut store, ancestor)?
     let desc = peel_commit_light(mut store, descendant)?
     let anc_oid = anc.oid

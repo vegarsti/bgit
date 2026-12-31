@@ -26,6 +26,36 @@ priv struct CollectedCommit {
     pub side: u8
 }
 
+priv fn peel_commit_light_cg(
+    mut store: bgit.object.ObjectStore,
+    cg_opt: Option<bgit.commit_graph.CommitGraph>,
+    oid: bgit.oid.Oid,
+) -> bgit.object.CommitLight needs { std.sys.Fs } fails { bgit.Error } {
+    if cg_opt is .Some(cg) {
+        if cg.find_pos(oid) is .Some(pos) {
+            if cg.read_pos(pos) is .Some(gc) {
+                let p_oids = Vec.with_capacity<bgit.oid.Oid>(gc.parents.len())
+                let all_ok = true
+                for pp in gc.parents {
+                    match cg.oid_at(pp) {
+                        .Some(po) => p_oids.push(po)
+                        .None => { all_ok = false; break }
+                    }
+                }
+                if all_ok {
+                    return bgit.object.CommitLight {
+                        oid: gc.oid,
+                        parents: move p_oids,
+                        commit_ts: gc.commit_ts,
+                        subject: "",
+                    }
+                }
+            }
+        }
+    }
+    peel_commit_light(mut store, oid)?
+}
+
 priv fn peel_commit_light(
     mut store: bgit.object.ObjectStore,
     oid: bgit.oid.Oid,
@@ -180,6 +210,12 @@ pub fn run(r: bgit.repo.Repo, opts: RevListOpts) -> std.bytes.Bytes needs { std.
     let shallow = load_shallow_commits(r.common_dir)
     let store = r.object_store()
     defer store.close()
+    let cg_opt = bgit.commit_graph.CommitGraph.open(r.objects_dir())
+    defer {
+        if move cg_opt is .Some(cg) {
+            bgit.commit_graph.CommitGraph.close(move cg)
+        }
+    }
 
     let includes: Vec<(bgit.oid.Oid, u8)> = []
     let excludes: Vec<bgit.oid.Oid> = []
@@ -347,7 +383,7 @@ pub fn run(r: bgit.repo.Repo, opts: RevListOpts) -> std.bytes.Bytes needs { std.
                         let _ = seen.insert(p_oid)
                         if !in_frontier.contains(p_oid) {
                             let _ = in_frontier.insert(p_oid)
-                            let pc = peel_commit_light(mut store, p_oid)?
+                            let pc = peel_commit_light_cg(mut store, cg_opt, p_oid)?
                             frontier.push(FrontierItem { commit: move pc, seq: next_seq })
                             next_seq = next_seq + 1u64
                         }
@@ -372,7 +408,7 @@ pub fn run(r: bgit.repo.Repo, opts: RevListOpts) -> std.bytes.Bytes needs { std.
             if !seen.contains(p_oid) {
                 let _ = seen.insert(p_oid)
                 let _ = in_frontier.insert(p_oid)
-                let pc = peel_commit_light(mut store, p_oid)?
+                let pc = peel_commit_light_cg(mut store, cg_opt, p_oid)?
                 frontier.push(FrontierItem { commit: move pc, seq: next_seq })
                 next_seq = next_seq + 1u64
             }
