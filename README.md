@@ -4,29 +4,33 @@ A fast, drop-in Git implementation written in [Blood](https://github.com/anomaly
 
 ## Benchmarks
 
-Medians on Apple Silicon (macOS, `BGIT_NO_FALLBACK=1`) against Homebrew C `git 2.55.0`, tested on [Ghostty](https://github.com/ghostty-org/ghostty) (5,879 tracked files, 17,695 commits) and `fx` (814 files, 1,339 commits, 33 MB packfile):
+Medians on Apple Silicon (macOS, `BGIT_NO_FALLBACK=1`) against Homebrew C `git 2.55.0`, tested on [earendil-works/pi](https://github.com/earendil-works/pi) (9,308 tracked files, 16,247 commits, 178 MB across 4 packfiles, 1.0 MB `.git/index`; write/remote tests run on local clones):
 
-| Command | Repo | `git` | `bgit` | Speedup |
-|---|---|---:|---:|---:|
-| `status -sb` (with `fsmonitor`) | `ghostty` | 18.9 ms | **4.4 ms** | **4.3×** |
-| `status -sb` (no daemon) | `ghostty` | 24.0 ms | **12.5 ms** | **1.9×** |
-| `diff` (clean worktree) | `ghostty` | 12.0 ms | **8.0 ms** | **1.5×** |
-| `diff --cached` | `ghostty` | 8.1 ms | **5.0 ms** | **1.6×** |
-| `diff HEAD~5..HEAD` | `ghostty` | 9.9 ms | **6.7 ms** | **1.5×** |
-| `log --graph --oneline --decorate -n 12` | `ghostty` | 119.7 ms | **4.1 ms** | **29.2×** |
-| `log --oneline -n 500` | `ghostty` | 9.9 ms | **5.8 ms** | **1.7×** |
-| `show HEAD` | `ghostty` | 7.6 ms | **3.5 ms** | **2.1×** |
-| `rev-list -n 500 HEAD` | `ghostty` | 11.3 ms | **7.5 ms** | **1.5×** |
-| `grep -n "pub fn"` | `ghostty` | 64.6 ms | **55.4 ms** | **1.2×** |
-| `blame -L 1,30 README.md` | `ghostty` | 75.4 ms | **70.6 ms** | **1.1×** |
-| `commit -m "..."` | `ghostty` | 23.0 ms | **9.6 ms** | **2.4×** |
-| `switch` roundtrip (2 branches, 5 commits apart) | `ghostty` | 51.6 ms | **29.0 ms** | **1.8×** |
-| `3-way merge` | `ghostty` | 47.9 ms | **16.6 ms** | **2.9×** |
-| `rebase` (2 commits) | `ghostty` | 57.2 ms | **37.9 ms** | **1.5×** |
-| `stash push + pop` | `ghostty` | 111.0 ms | **52.0 ms** | **2.1×** |
-| `fetch origin main` (incremental) | `fx` | 52.1 ms | **25.3 ms** | **2.1×** |
-| `push origin HEAD` (incremental) | `fx` | 62.3 ms | **56.7 ms** | **1.1×** |
-| Fallback to system `git` | `ghostty` | 103.1 ms | 105.4 ms | +2.3 ms |
+| Command | `git` | `bgit` | Speedup |
+|---|---:|---:|---:|
+| `status -sb` (with `fsmonitor`) | 36.4 ms | **6.0 ms** | **6.1×** |
+| `status -sb` (no daemon) | 37.9 ms | **21.2 ms** | **1.8×** |
+| `rev-parse HEAD` | 5.7 ms | **2.9 ms** | **2.0×** |
+| `diff` (clean worktree) | 14.6 ms | **11.1 ms** | **1.3×** |
+| `diff --cached` | 8.8 ms | **4.9 ms** | **1.8×** |
+| `diff HEAD~5..HEAD --stat` | 9.6 ms | **4.8 ms** | **2.0×** |
+| `diff HEAD~5..HEAD` | 8.2 ms | **4.3 ms** | **1.9×** |
+| `show HEAD` | 7.8 ms | **3.6 ms** | **2.2×** |
+| `show --stat HEAD` | 7.0 ms | **3.3 ms** | **2.1×** |
+| `log --graph --oneline --decorate -n 15` | 9.9 ms | **5.1 ms** | **1.9×** |
+| `log --oneline -n 500` | 11.9 ms | **5.8 ms** | **2.1×** |
+| `rev-list -n 500 HEAD` | 6.3 ms | **4.8 ms** | **1.3×** |
+| `grep -n "export"` | 99.5 ms | **85.4 ms** | **1.2×** |
+| `add <file>` | 11.3 ms | **9.8 ms** | **1.2×** |
+| `commit -m "..."` | 27.7 ms | **10.0 ms** | **2.8×** |
+| `switch` roundtrip (2 branches, 5 commits apart) | 55.1 ms | **30.6 ms** | **1.8×** |
+| `3-way merge` | 59.3 ms | **17.8 ms** | **3.3×** |
+| `rebase` (2 commits) | 71.0 ms | **31.7 ms** | **2.2×** |
+| `stash push + pop` | 160.7 ms | **56.7 ms** | **2.8×** |
+| `push` (incremental) | 67.5 ms | **58.9 ms** | **1.2×** |
+| `fetch origin main` (incremental) | **58.6 ms** | 64.2 ms | 0.9× |
+| `blame -L 1,30 README.md` *(git uses commit-graph)* | **45.0 ms** | 102.8 ms | 0.4× |
+| Fallback to system `git` (`for-each-ref`) | 8.8 ms | 11.3 ms | +2.5 ms |
 
 ## What's Native
 
@@ -42,7 +46,7 @@ Medians on Apple Silicon (macOS, `BGIT_NO_FALLBACK=1`) against Homebrew C `git 2
 - **Zero-copy `mmap`** for `.git/index`, `.idx` v2, and `.pack` files, plus a 256-entry delta-base cache.
 - **Subtree-skipping & bounded graph walks:** `.git/index` `TREE` cache in `status`/`diff --cached`, recursive tree-OID pruning in `diff`/`show`/`checkout`, and bidirectional `paint_down_to_common` for merge-bases and ahead/behind counts.
 - **Parallelism:** concurrent tracked-file `lstat` + 2-level work-stealing untracked directory walk, parallel multi-file diff formatting, and parallel `grep`.
-- **Streaming `log --graph`:** doesn't force full-history topo-sort for bounded `-n` queries (hence 29× on `ghostty`).
+- **Streaming `log --graph`:** doesn't force full-history topo-sort for bounded `-n` queries (2×–29× faster depending on merge graph density).
 
 ## Caveats & Trade-offs
 
@@ -54,8 +58,8 @@ Be realistic before swapping this in as your `git`:
   - SHA-256 repositories and `reftable` ref storage — auto-detected and delegated.
   - Network operations (`fetch`/`pull`/`push`) on shallow clones (`.git/shallow`) and authenticated HTTPS pushes — auto-delegated.
   - Interactive/advanced flags (`add -p`, `rebase -i`, `commit` with `$EDITOR`, GPG signing, `worktree`, `submodule`, `bisect`, `cherry`, `for-each-ref`, etc.) — auto-delegated.
-- **Not yet optimized for 100k+ file monorepos:** `bgit` does not yet read `.git/objects/info/commit-graph` or `multi-pack-index`, and does not support sparse-checkout or submodule recursion.
-- **Full local clone (`git clone /local/path`):** currently ~1.5× slower than `git` (~273 ms vs ~178 ms on `fx`) because initial worktree file writes run sequentially.
+- **Not yet optimized for 100k+ file monorepos or deep commit-graph walks:** `bgit` does not yet read `.git/objects/info/commit-graph` or `multi-pack-index` (which is why `git blame` on `earendil-works/pi` is currently ~2× faster in C `git`), and does not support sparse-checkout or submodule recursion.
+- **Full local clone (`git clone /local/path`):** currently slower than `git` because initial worktree file writes run sequentially.
 - **Transport safety:** HTTPS uses system `curl` and SSH uses system `ssh` rather than Blood's pre-alpha TLS stack.
 
 ## Build & Test
