@@ -88,12 +88,6 @@ Or as a drop-in `git` wrapper (with `~/.local/bin` ahead of system `git` on `PAT
 ln -sf "$(pwd)/bgit" ~/.local/bin/git
 ```
 
-Optional FSEvents daemon per repo (drops `status` to ~4–5 ms on large repos):
-
-```sh
-git fsmonitor start
-```
-
 ### Environment Variables
 
 - `BGIT_FSMONITOR_AUTO=0` — disable auto-starting the background `fsmonitor` daemon on large repos (≥ 500 tracked files).
