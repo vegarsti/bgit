@@ -21,7 +21,7 @@ Medians on Apple Silicon (macOS, `BGIT_NO_FALLBACK=1`) against Homebrew C `git 2
 | `log --oneline -n 500` | 11.9 ms | **5.8 ms** | **2.1×** |
 | `rev-list -n 500 HEAD` (`commit-graph`) | 7.9 ms | **4.1 ms** | **1.9×** |
 | `rev-list --count HEAD` (16,247 commits) | 9.9 ms | **9.0 ms** | **1.1×** |
-| `blame -L 1,30 README.md` (`commit-graph`) | 42.8 ms | **32.8 ms** | **1.3×** |
+| `blame -L 1,30 README.md` (`commit-graph` + `MIDX`) | 42.4 ms | **31.2 ms** | **1.4×** |
 | `grep -n "export"` | 99.5 ms | **85.4 ms** | **1.2×** |
 | `add <file>` | 11.3 ms | **9.8 ms** | **1.2×** |
 | `commit -m "..."` | 27.7 ms | **10.0 ms** | **2.8×** |
@@ -44,7 +44,7 @@ Medians on Apple Silicon (macOS, `BGIT_NO_FALLBACK=1`) against Homebrew C `git 2
 ## Why It's Fast
 
 - **Low startup overhead** (~3 ms vs ~6 ms for `git`) in a single ~2 MB arm64 binary with no internal helper subprocesses.
-- **Zero-copy `mmap` everywhere:** `.git/index`, `.idx` v2, `.pack` (with `madvise(MADV_RANDOM)` and a 256-entry delta-base cache), and single/split `commit-graph` files (`OIDF`/`OIDL`/`CDAT`/`EDGE`/`GDA2`/`BIDX`/`BDAT` changed-path Murmur3 Bloom filters).
+- **Zero-copy `mmap` + `madvise` everywhere:** `.git/index` (`MADV_SEQUENTIAL`), `multi-pack-index` (`MIDX`, single binary search across all packs with lazy `.pack` mapping and zero `.idx` opens), `.idx` v2, `.pack` (`MADV_RANDOM` + 256-entry delta-base cache), and single/split `commit-graph` files (`OIDF`/`OIDL`/`CDAT`/`EDGE`/`GDA2`/`BIDX`/`BDAT` changed-path Murmur3 Bloom filters).
 - **Zero-parse `fsmonitor` cache:** when `.git/index` and `HEAD` haven't changed and `FSEvents` reports 0 dirty paths, `status` skips parsing `.git/index` and touching packfiles completely (~4 ms on 9,308 files).
 - **Subtree-skipping & bounded graph walks:** `.git/index` `TREE` cache in `status`/`diff --cached`, recursive tree-OID pruning in `diff`/`show`/`checkout`, and bidirectional `paint_down_to_common` for merge-bases and ahead/behind counts.
 - **macOS / APFS native acceleration:** single-pass parallel `getattrlistbulk(2)` worktree scanning (zero per-file `lstat` syscalls), APFS `clonefile(2)` copy-on-write local clones, and an auto-starting macOS `FSEvents` `fsmonitor` daemon (for repos with ≥ 500 tracked files, idle-exiting after 30 minutes) — all linking only `/usr/lib/libSystem.B.dylib`.
@@ -60,7 +60,7 @@ Be realistic before swapping this in as your `git`:
   - SHA-256 repositories and `reftable` ref storage — auto-detected and delegated.
   - Network operations (`fetch`/`pull`/`push`) on shallow clones (`.git/shallow`) and authenticated HTTPS pushes — auto-delegated.
   - Interactive/advanced flags (`add -p`, `rebase -i`, `commit` with `$EDITOR`, GPG signing, `worktree`, `submodule`, `bisect`, `cherry`, `for-each-ref`, etc.) — auto-delegated.
-- **Not yet optimized for 100k+ file monorepos:** `bgit` does not yet read `multi-pack-index` (`MIDX`) or support sparse-checkout or submodule recursion.
+- **Sparse-checkout & submodules:** `bgit` does not yet support sparse-checkout cones or recursive submodule operations.
 - **Transport safety:** HTTPS uses system `curl` and SSH uses system `ssh` rather than Blood's pre-alpha TLS stack.
 
 ## Build & Test
@@ -69,7 +69,7 @@ Requires [Blood](https://github.com/anomalyco/blood) `0.0.28+`:
 
 ```sh
 blood check
-blood test                                                # 120 unit tests (MemFs, deterministic tasks/clock/env)
+blood test                                                # 121 unit tests (MemFs, deterministic tasks/clock/env)
 BLOOD_CPU=native blood build --release --lto=thin -o bgit # native binary (~2 MB)
 python3 scripts/diff_test.py                              # differential tests + git verify-pack + git fsck --full --strict
 ```

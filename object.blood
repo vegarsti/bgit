@@ -50,17 +50,53 @@ pub struct RawObject {
 pub linear struct ObjectStore {
     pub objects_dir: str
     pub packs: Vec<bgit.pack.PackFile>
+    pub midx: Option<bgit.midx.MultiPackIndex>
+    pub midx_packs: Vec<Option<bgit.pack.PackData>>
     pub packs_loaded: bool
 }
 
 pub fn ObjectStore.new(objects_dir: str) -> ObjectStore {
-    ObjectStore { objects_dir: objects_dir.clone(), packs: [], packs_loaded: false }
+    ObjectStore {
+        objects_dir: objects_dir.clone(),
+        packs: [],
+        midx: .None,
+        midx_packs: [],
+        packs_loaded: false,
+    }
 }
 
 pub fn ObjectStore.close(move s: ObjectStore) needs { std.sys.Fs } {
-    let ObjectStore { objects_dir: _, packs, packs_loaded: _ } = move s
+    let ObjectStore { objects_dir: _, packs, midx, midx_packs, packs_loaded: _ } = move s
     for p in move packs {
         bgit.pack.PackFile.close(move p)
+    }
+    if move midx is .Some(m) {
+        bgit.midx.MultiPackIndex.close(move m)
+    }
+    for mp_opt in move midx_packs {
+        if move mp_opt is .Some(mp) {
+            bgit.pack.PackData.close(move mp)
+        }
+    }
+}
+
+priv fn midx_find_entry(
+    midx_opt: Option<bgit.midx.MultiPackIndex>,
+    oid: bgit.oid.Oid,
+) -> Option<(u32, u64, str)> {
+    let .Some(m) = midx_opt else { return .None }
+    let .Some((pid, off)) = m.find(oid) else { return .None }
+    let pack_path = std.path.join(m.pack_dir, m.pack_names[pid.to_u64()])
+    .Some((pid, off, move pack_path))
+}
+
+priv fn midx_collect_prefix(
+    midx_opt: Option<bgit.midx.MultiPackIndex>,
+    prefix: str,
+    mut out: Vec<bgit.oid.Oid>,
+) fails { bgit.Error } {
+    if midx_opt is .Some(m) {
+        m.find_prefix(prefix, mut out)?
     }
 }
 
@@ -70,14 +106,34 @@ pub fn ObjectStore.ensure_packs(mut s: ObjectStore) needs { std.sys.Fs } fails {
     let pack_dir = std.path.join(s.objects_dir, "pack")
     let exists = try { std.sys.Fs.exists(pack_dir)? } catch { _ => false }
     if !exists { return }
+
+    // 1. Load multi-pack-index (MIDX) if present: single binary search across all covered packs,
+    //    opening individual `.pack` files lazily on first hit and NEVER opening `.idx` files!
+    let covered = Set.new<str>()
+    if bgit.midx.MultiPackIndex.open(s.objects_dir) is .Some(m) {
+        let np = m.num_packs.to_u64()
+        for pn in m.pack_names {
+            let _ = covered.insert(pn.clone())
+        }
+        for _ in 0..np {
+            s.midx_packs.push(.None)
+        }
+        let prev_m = std.mem.replace(mut s.midx, .Some(move m))
+        if move prev_m is .Some(old_m) {
+            bgit.midx.MultiPackIndex.close(move old_m)
+        }
+    }
+
+    // 2. Also open any newer `.pack`/`.idx` pairs NOT yet covered by MIDX (newest-mtime first)
     let entries = try { std.sys.Fs.list(pack_dir)? } catch { e => fail bgit.Error.Io { msg: "list $pack_dir: $e" } }
-    // Collect pack pairs and sort newest-mtime first so recent commits hit pack 0 immediately
     let cands: Vec<(i64, str, str)> = []
     for entry in entries {
         if entry.name.ends_with(".idx") {
             let stem = entry.name[0..(entry.name.len() - 4)].clone()
+            let pack_name = "${stem}.pack"
+            if covered.contains(pack_name) { continue }
             let idx_path = std.path.join(pack_dir, entry.name)
-            let pack_path = std.path.join(pack_dir, "${stem}.pack")
+            let pack_path = std.path.join(pack_dir, pack_name)
             let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(pack_path)?) } catch { _ => .None }
             if st_opt is .Some(st) {
                 cands.push((st.modified.ns, move idx_path, move pack_path))
@@ -127,24 +183,49 @@ priv fn read_loose(objects_dir: str, oid: bgit.oid.Oid) -> Option<RawObject> nee
     .Some(RawObject { kind, data: move body })
 }
 
+priv fn resolve_pack_entry(mut s: ObjectStore, move entry: bgit.pack.PackEntry) -> RawObject needs { std.sys.Fs } fails { bgit.Error } {
+    match move entry {
+        .Raw { type_code, data } => {
+            let kind = ObjKind.from_pack_code(type_code)?
+            RawObject { kind, data: move data }
+        }
+        .RefDelta { base_oid, deltas } => {
+            let base_obj = read_object_loaded(mut s, base_oid)?
+            let cur = move base_obj.data
+            for d in move deltas {
+                cur = bgit.pack.apply_delta(cur.view_of(), d.view_of())?
+            }
+            RawObject { kind: base_obj.kind, data: move cur }
+        }
+    }
+}
+
 priv fn read_from_packs(mut s: ObjectStore, oid: bgit.oid.Oid) -> Option<RawObject> needs { std.sys.Fs } fails { bgit.Error } {
+    // 1. Check any uncovered (newer) packfiles first
     for i in 0..s.packs.len() {
         let off_opt = s.packs[i].find_offset(oid)?
         if off_opt is .Some(off) {
             let entry = s.packs[i].read_at(off)?
-            match move entry {
-                .Raw { type_code, data } => {
-                    let kind = ObjKind.from_pack_code(type_code)?
-                    return .Some(RawObject { kind, data: move data })
-                }
-                .RefDelta { base_oid, deltas } => {
-                    let base_obj = read_object_loaded(mut s, base_oid)?
-                    let cur = move base_obj.data
-                    for d in move deltas {
-                        cur = bgit.pack.apply_delta(cur.view_of(), d.view_of())?
-                    }
-                    return .Some(RawObject { kind: base_obj.kind, data: move cur })
-                }
+            return .Some(resolve_pack_entry(mut s, move entry)?)
+        }
+    }
+    // 2. Single binary search across all MIDX-covered packs (lazy `.pack` mmap on first hit!)
+    if midx_find_entry(s.midx, oid) is .Some((pid, off, pack_path)) {
+        let idx = pid.to_u64()
+        if idx < s.midx_packs.len() {
+            let slot_val = std.mem.replace(mut s.midx_packs[idx], .None)
+            let pd = match move slot_val {
+                .Some(existing) => move existing
+                .None => bgit.pack.PackData.open(pack_path)?
+            }
+            let read_res = try pd.read_at(off)
+            let prev_slot = std.mem.replace(mut s.midx_packs[idx], .Some(move pd))
+            if move prev_slot is .Some(old_pd) {
+                bgit.pack.PackData.close(move old_pd)
+            }
+            match move read_res {
+                .Ok(entry) => return .Some(resolve_pack_entry(mut s, move entry)?)
+                .Err(e) => fail e
             }
         }
     }
@@ -203,7 +284,7 @@ pub fn ObjectStore.resolve_prefix(mut s: ObjectStore, prefix: str) -> Option<bgi
             }
         }
     }
-    // 2. Packfiles
+    // 2. Packfiles (uncovered + MIDX)
     s.ensure_packs()?
     for p in s.packs {
         let pmatches: Vec<bgit.oid.Oid> = []
@@ -211,6 +292,11 @@ pub fn ObjectStore.resolve_prefix(mut s: ObjectStore, prefix: str) -> Option<bgi
         for o in pmatches {
             if !matches.contains(o) { matches.push(o) }
         }
+    }
+    let mmatches: Vec<bgit.oid.Oid> = []
+    midx_collect_prefix(s.midx, prefix, mut mmatches)?
+    for o in mmatches {
+        if !matches.contains(o) { matches.push(o) }
     }
     if matches.len() == 0 { return .None }
     if matches.len() > 1 { fail bgit.Error.Ambiguous { prefix: prefix.clone() } }

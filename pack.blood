@@ -322,6 +322,39 @@ priv fn read_at_mapped(
     fail bgit.Error.BadPack { msg: "unknown pack object type $obj_type at $offset" }
 }
 
+/// Standalone zero-copy `mmap`ped `.pack` file (used by `MultiPackIndex` so `.idx` files
+/// are never opened at all!).
+pub linear struct PackData {
+    pub pack_path: str
+    pub pack: std.ReadMap
+    pub delta_cache: Map<u64, CachedRaw>
+}
+
+pub fn PackData.open(pack_path: str) -> PackData needs { std.sys.Fs } fails { bgit.Error } {
+    let pack = try {
+        std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(pack_path))?
+    } catch { e => fail bgit.Error.Io { msg: "mmap $pack_path: $e" } }
+    if pack.len() < 12u64 {
+        let _ = try std.ReadMap.close(move pack)
+        fail bgit.Error.BadPack { msg: "pack too short: $pack_path" }
+    }
+    let _ = try pack.advise(.Random)
+    PackData {
+        pack_path: pack_path.clone(),
+        pack: move pack,
+        delta_cache: Map.new<u64, CachedRaw>(),
+    }
+}
+
+pub fn PackData.close(move pd: PackData) {
+    let PackData { pack_path: _, pack, delta_cache: _ } = move pd
+    let _ = try std.ReadMap.close(move pack)
+}
+
+pub fn PackData.read_at(mut pd: PackData, offset: u64) -> PackEntry fails { bgit.Error } {
+    read_at_mapped(pd.pack.view_of(), offset, mut pd.delta_cache, false)?
+}
+
 /// Read an object at `offset` directly from the zero-copy mmap'd `.pack` (with delta-base caching).
 pub fn PackFile.read_at(mut p: PackFile, offset: u64) -> PackEntry needs { std.sys.Fs } fails { bgit.Error } {
     read_at_mapped(p.pack.view_of(), offset, mut p.delta_cache, false)?

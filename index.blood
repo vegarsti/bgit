@@ -37,6 +37,7 @@ pub fn read_index_full(git_dir: str) -> ParsedIndex needs { std.sys.Fs } fails {
     let mapped = try {
         std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     } catch { e => fail bgit.Error.Io { msg: "mmap index: $e" } }
+    let _ = try mapped.advise(.Sequential)
     defer { let _ = try std.ReadMap.close(move mapped) }
     parse_index_full(mapped.view_of())?
 }
