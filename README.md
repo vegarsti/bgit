@@ -30,7 +30,6 @@ Medians on Apple Silicon (macOS, `BGIT_NO_FALLBACK=1`) against Homebrew C `git 2
 | `push` (incremental) | 67.5 ms | **58.9 ms** | **1.2×** |
 | `fetch origin main` (incremental) | **58.6 ms** | 64.2 ms | 0.9× |
 | `blame -L 1,30 README.md` *(git uses commit-graph)* | **45.0 ms** | 102.8 ms | 0.4× |
-| Fallback to system `git` (`for-each-ref`) | 8.8 ms | 11.3 ms | +2.5 ms |
 
 ## What's Native
 
