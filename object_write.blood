@@ -1,5 +1,204 @@
 namespace bgit.object
 
+/// Strategy for making loose-object batches crash-consistent (mirrors Git's `core.fsyncMethod`).
+/// - `.Ordered`: sync every loose object with `Fs.sync(fd, .Ordered)` before rename, then flush
+///   each unique touched fanout directory once in `flush()` (portable POSIX & `SimFs` safe).
+/// - `.Batch`: C Git's `core.fsyncMethod=batch` — write loose objects into unpublished sibling
+///   temp files, flush a single hardware barrier cookie via `Fs.sync(fd, .Ordered)`
+///   (`F_BARRIERFSYNC` on macOS APFS), then atomically rename all staged objects into place.
+@derive(Copy, Eq, Show)
+pub enum FsyncMethod {
+    Ordered,
+    Batch,
+}
+
+pub struct LooseObjectBatch {
+    pub objects_dir: str
+    pub method: FsyncMethod
+    pub staged_oids: Set<bgit.oid.Oid>
+    pub pending_renames: Vec<(str, str)>
+    pub touched_dirs: Vec<str>
+    pub touched_dir_set: Set<str>
+    pub seq: u64
+}
+
+pub fn LooseObjectBatch.new(objects_dir: str, method: FsyncMethod) -> LooseObjectBatch {
+    LooseObjectBatch {
+        objects_dir: objects_dir.clone(),
+        method,
+        staged_oids: Set.new<bgit.oid.Oid>(),
+        pending_renames: [],
+        touched_dirs: [],
+        touched_dir_set: Set.new<str>(),
+        seq: 0u64,
+    }
+}
+
+priv fn write_temp_file_sync(
+    tmp_path: str,
+    bytes: [u8],
+    sync_file: bool,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let fd = try {
+        std.sys.Fs.open(tmp_path, .CreateNew)?
+    } catch { e => fail bgit.Error.Io { msg: "open $tmp_path: $e" } }
+
+    let wr = try std.sys.Fs.write_all(fd, bytes)
+    match wr {
+        .Ok(_) => ()
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail bgit.Error.Io { msg: "write $tmp_path: $e" }
+        }
+    }
+    if sync_file {
+        let sr = try std.sys.Fs.sync(fd, .Ordered)
+        match sr {
+            .Ok(_) => ()
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move fd)
+                let _ = try std.sys.Fs.remove(tmp_path)
+                fail bgit.Error.Io { msg: "sync $tmp_path: $e" }
+            }
+        }
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail bgit.Error.Io { msg: "close $tmp_path: $e" }
+        }
+    }
+}
+
+pub fn LooseObjectBatch.write(
+    mut b: LooseObjectBatch,
+    kind: ObjKind,
+    body: [u8],
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let oid = bgit.oid.hash_object(kind.name(), body)
+    if b.staged_oids.contains(oid) {
+        return oid
+    }
+    let hex = oid.to_hex()
+    let fanout_dir = std.path.join(b.objects_dir, hex[0..2].clone())
+    let dst_path = std.path.join(fanout_dir, hex[2..40].clone())
+    let exists = try { std.sys.Fs.exists(dst_path)? } catch { _ => false }
+    if exists {
+        let _ = b.staged_oids.insert(oid)
+        return oid
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(body.len() + 32)
+    raw.push_str(kind.name())
+    raw.push_byte(32u8)
+    raw.push_u64(body.len())
+    raw.push_byte(0u8)
+    raw.push_bytes(body)
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+
+    try {
+        std.sys.Fs.make_dir_all(fanout_dir)?
+    } catch { e => fail bgit.Error.Io { msg: "mkdir $fanout_dir: $e" } }
+
+    b.seq = b.seq + 1u64
+    let (pid, nonce) = std.sys.Fs.temp_seed(hex[2..40].clone())
+    let tmp_path = std.path.join(fanout_dir, ".tmp_obj_${pid}_${nonce}_${b.seq}")
+
+    match b.method {
+        .Ordered => {
+            write_temp_file_sync(tmp_path, compressed.view_of(), true)?
+            try {
+                std.sys.Fs.rename(tmp_path, dst_path)?
+            } catch {
+                e => {
+                    let _ = try std.sys.Fs.remove(tmp_path)
+                    fail bgit.Error.Io { msg: "rename $tmp_path -> $dst_path: $e" }
+                }
+            }
+            if b.touched_dir_set.insert(fanout_dir.clone()) {
+                b.touched_dirs.push(move fanout_dir)
+            }
+        }
+        .Batch => {
+            write_temp_file_sync(tmp_path, compressed.view_of(), false)?
+            b.pending_renames.push((move tmp_path, move dst_path))
+        }
+    }
+    let _ = b.staged_oids.insert(oid)
+    oid
+}
+
+pub fn LooseObjectBatch.abort(mut b: LooseObjectBatch) needs { std.sys.Fs } {
+    for pair in b.pending_renames {
+        let (tmp_path, _) = pair
+        let _ = try std.sys.Fs.remove(tmp_path)
+    }
+    b.pending_renames.clear()
+    b.touched_dirs.clear()
+    b.touched_dir_set.clear()
+    b.staged_oids.clear()
+}
+
+pub fn LooseObjectBatch.flush(mut b: LooseObjectBatch) needs { std.sys.Fs } fails { bgit.Error } {
+    match b.method {
+        .Ordered => {
+            for dir in b.touched_dirs {
+                try {
+                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+                } catch { e => fail bgit.Error.Io { msg: "sync_dir $dir: $e" } }
+            }
+            b.touched_dirs.clear()
+            b.touched_dir_set.clear()
+        }
+        .Batch => {
+            if b.pending_renames.len() == 0u64 {
+                return
+            }
+            try {
+                std.sys.Fs.make_dir_all(b.objects_dir)?
+            } catch { e => fail bgit.Error.Io { msg: "mkdir ${b.objects_dir}: $e" } }
+            b.seq = b.seq + 1u64
+            let (pid, nonce) = std.sys.Fs.temp_seed("batch_cookie")
+            let cookie = std.path.join(b.objects_dir, ".tmp_batch_cookie_${pid}_${nonce}_${b.seq}")
+            let one_byte: [u8; 1] = [0u8]
+            let cookie_res = try write_temp_file_sync(cookie, one_byte, true)
+            let _ = try std.sys.Fs.remove(cookie)
+            match cookie_res {
+                .Ok(_) => ()
+                .Err(e) => {
+                    b.abort()
+                    fail e
+                }
+            }
+
+            let i: u64 = 0u64
+            let total = b.pending_renames.len()
+            while i < total {
+                let (tmp_path, dst_path) = b.pending_renames[i]
+                let ren_res = try std.sys.Fs.rename(tmp_path, dst_path)
+                match ren_res {
+                    .Ok(_) => { i = i + 1u64 }
+                    .Err(e) => {
+                        let msg = "rename $tmp_path -> $dst_path: $e"
+                        let j = i
+                        while j < total {
+                            let (rem_tmp, _) = b.pending_renames[j]
+                            let _ = try std.sys.Fs.remove(rem_tmp)
+                            j = j + 1u64
+                        }
+                        b.pending_renames.clear()
+                        fail bgit.Error.Io { msg }
+                    }
+                }
+            }
+            b.pending_renames.clear()
+        }
+    }
+}
+
 /// Write a loose Git object under `<objects_dir>/<xx>/<38-hex>` atomically.
 /// Idempotent: returns the OID immediately if the object file already exists.
 pub fn write_loose_object(
@@ -279,5 +478,52 @@ test "write_loose_object and ObjectStore.write roundtrip with ObjectStore.read i
         assert read_commit.kind == .Commit
         let parsed_commit = parse_commit(commit_oid, read_commit.data.view_of())?
         assert parsed_commit.tree == tree_oid && parsed_commit.subject() == "initial"
+    }
+}
+
+test "LooseObjectBatch Batch mode publishes atomically after cookie barrier and cleans up on abort" {
+    provide { std.sys.MemFs } {
+        let objects_dir = "/repo_batch/.git/objects"
+        let batch = LooseObjectBatch.new(objects_dir, .Batch)
+        let o1 = batch.write(.Blob, std.bytes.of_str("alpha\n").view_of())?
+        let o2 = batch.write(.Blob, std.bytes.of_str("beta\n").view_of())?
+        // Duplicate payload in same batch is deduplicated
+        let o1_dup = batch.write(.Blob, std.bytes.of_str("alpha\n").view_of())?
+        assert o1 == o1_dup
+        assert batch.pending_renames.len() == 2u64
+
+        // Not visible at final object path before flush()
+        let h1 = o1.to_hex()
+        let p1 = std.path.join(std.path.join(objects_dir, h1[0..2].clone()), h1[2..40].clone())
+        assert !std.sys.Fs.exists(p1)?
+
+        batch.flush()?
+        assert batch.pending_renames.len() == 0u64
+        assert std.sys.Fs.exists(p1)?
+
+        // Cookie file was cleaned up
+        let top_entries = std.sys.Fs.list(objects_dir)?
+        for e in top_entries {
+            assert !e.name.starts_with(".tmp_batch_cookie_")
+        }
+
+        let store = ObjectStore.new(objects_dir)
+        defer store.close()
+        assert std.text.from_utf8_slice(store.read(o1)?.data.view_of())? == "alpha\n"
+        assert std.text.from_utf8_slice(store.read(o2)?.data.view_of())? == "beta\n"
+
+        // Abort cleans up unpublished temp files
+        let batch2 = LooseObjectBatch.new(objects_dir, .Batch)
+        let o3 = batch2.write(.Blob, std.bytes.of_str("gamma\n").view_of())?
+        let h3 = o3.to_hex()
+        let fan3 = std.path.join(objects_dir, h3[0..2].clone())
+        let p3 = std.path.join(fan3, h3[2..40].clone())
+        assert !std.sys.Fs.exists(p3)?
+        batch2.abort()
+        assert !std.sys.Fs.exists(p3)?
+        let fan3_entries = std.sys.Fs.list(fan3)?
+        for e in fan3_entries {
+            assert !e.name.starts_with(".tmp_obj_")
+        }
     }
 }

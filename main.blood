@@ -350,7 +350,7 @@ priv fn dispatch_init(start_dir: str, rest: [str]) -> DispatchResult needs { std
     .Done { code: 0u8 }
 }
 
-priv fn dispatch_add(r: bgit.repo.Repo, cwd: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+priv fn dispatch_add(r: bgit.repo.Repo, cwd: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Error } {
     let all = false
     let update = false
     let force = false
@@ -381,8 +381,21 @@ priv fn dispatch_add(r: bgit.repo.Repo, cwd: str, rest: [str]) -> DispatchResult
     if !all && !update && paths.len() == 0 {
         fail Error.Usage { msg: "Nothing specified, nothing added." }
     }
-    bgit.add_cmd.run(r, cwd, bgit.add_cmd.AddOpts { all, update, force, paths })?
+    let fsync_method = resolve_add_fsync_method(r)
+    bgit.add_cmd.run_with_fsync(r, cwd, bgit.add_cmd.AddOpts { all, update, force, paths }, fsync_method)?
     .Done { code: 0u8 }
+}
+
+priv fn resolve_add_fsync_method(r: bgit.repo.Repo) -> bgit.object.FsyncMethod needs { std.sys.Fs, std.sys.Env } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    match cfg.get("core.fsyncmethod") {
+        .Some(v) => {
+            if v == "fsync" { .Ordered } else if v == "batch" { .Batch } else {
+                if std.os.target() is .MacOs { .Batch } else { .Ordered }
+            }
+        }
+        .None => if std.os.target() is .MacOs { .Batch } else { .Ordered }
+    }
 }
 
 priv fn dispatch_rm(r: bgit.repo.Repo, cwd: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Stdio } fails { Error } {

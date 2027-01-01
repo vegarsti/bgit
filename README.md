@@ -69,7 +69,7 @@ Requires [Blood](https://github.com/anomalyco/blood) `0.0.28+`:
 
 ```sh
 blood check
-blood test                                                # 121 unit tests (MemFs, deterministic tasks/clock/env)
+blood test                                                # 126 unit tests (MemFs, SimFs power-loss cut sweeps, deterministic tasks/clock/env)
 BLOOD_CPU=native blood build --release --lto=thin -o bgit # native binary (~2 MB)
 python3 scripts/diff_test.py                              # differential tests + git verify-pack + git fsck --full --strict
 ```

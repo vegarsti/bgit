@@ -313,6 +313,58 @@ layer LockCommitCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
     }
 }
 
+layer BatchAddCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let _ = setup_v1_repo()?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let r = test_repo()
+        let res = try {
+            let parent_oid = match r.resolve_ref("HEAD")? {
+                .Some(o) => o
+                .None => fail bgit.Error.NotFound { what: "HEAD" }
+            }
+            let batch = bgit.object.LooseObjectBatch.new("/repo/.git/objects", .Ordered)
+            let b2_bytes = std.bytes.of_str("hello version 2\n")
+            let b2 = batch.write(.Blob, b2_bytes.view_of())?
+            let extra_bytes = std.bytes.of_str("hello version 2\n")
+            let b3 = batch.write(.Blob, extra_bytes.view_of())?
+            let t2_bytes = bgit.object.format_tree_bytes([
+                bgit.object.TreeEntry { mode: 0o100644u32, name: "README.md", oid: b2 },
+                bgit.object.TreeEntry { mode: 0o100644u32, name: "EXTRA.md", oid: b3 },
+            ])
+            let t2 = batch.write(.Tree, t2_bytes.view_of())?
+            let id = test_ident()
+            let c2_bytes = bgit.object.format_commit_bytes(t2, [parent_oid], id, id, "batch v2\n")
+            let c2 = batch.write(.Commit, c2_bytes.view_of())?
+            batch.flush()?
+
+            bgit.index.write_index(r.git_dir, [
+                bgit.index.IndexEntry {
+                    ctime_s: 0u32, ctime_ns: 0u32,
+                    mtime_s: 1u32, mtime_ns: 0u32,
+                    dev: 0u32, ino: 1u32,
+                    mode: 0o100644u32, uid: 0u32, gid: 0u32,
+                    file_size: b2_bytes.len().to_u32(),
+                    oid: b2, flags: 9u16, stage: 0u8,
+                    path: "README.md",
+                },
+            ], .None)?
+
+            bgit.refs.update_ref(r, "refs/heads/main", c2, .Some(parent_oid), id, "")?
+        }
+        match res {
+            .Ok(_) => ()
+            .Err(e) => fail err_to_io(e)
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        verify_repo_consistent()
+    }
+}
+
 test "commit survives power loss at every syscall edge" {
     let sweep = provide { std.sim.SimDisk(), std.sys.SimFs, CommitCrashTarget } {
         std.sim.sim_fs_cut_sweep()?
@@ -335,6 +387,16 @@ test "pack install + ref update survives power loss at every syscall edge" {
 
 test "lockfile commit survives power loss without publishing torn bytes" {
     let sweep = provide { std.sim.SimDisk(), std.sys.SimFs, LockCommitCrashTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.edges > 0u64
+    assert sweep.checks > 0u64
+    assert sweep.passed()
+}
+
+test "multi-file LooseObjectBatch add + commit survives power loss at every syscall edge" {
+    let sweep = provide { std.sim.SimDisk(), std.sys.SimFs, BatchAddCrashTarget } {
         std.sim.sim_fs_cut_sweep()?
     }
     assert sweep.baseline()
