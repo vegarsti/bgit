@@ -28,7 +28,7 @@ pub fn write_loose_object(
         std.sys.Fs.make_dir_all(fanout_dir)?
     } catch { e => fail bgit.Error.Io { msg: "mkdir $fanout_dir: $e" } }
     try {
-        std.sys.Fs.write_atomic(path, compressed.view_of())?
+        std.sys.Fs.write_durable(path, compressed.view_of(), .Ordered)?
     } catch { e => fail bgit.Error.Io { msg: "write $path: $e" } }
     oid
 }

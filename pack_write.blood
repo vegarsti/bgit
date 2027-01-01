@@ -908,7 +908,7 @@ pub fn index_and_install_pack(
     h_idx.update(idx_out.view_of())
     idx_out.push_bytes(h_idx.finish())
 
-    // Install atomically under `<objects_dir>/pack` (`.pack` first, then `.idx`)
+    // Install durably under `<objects_dir>/pack` (`.pack` MUST be durable before `.idx` is published)
     let pack_dir = std.path.join(objects_dir, "pack")
     try {
         std.sys.Fs.make_dir_all(pack_dir)?
@@ -924,10 +924,10 @@ pub fn index_and_install_pack(
         pack_bytes
     }
     try {
-        std.sys.Fs.write_atomic(pack_path, final_pack_view)?
+        std.sys.Fs.write_durable(pack_path, final_pack_view, .Ordered)?
     } catch { e => fail bgit.Error.Io { msg: "write $pack_path: $e" } }
     try {
-        std.sys.Fs.write_atomic(idx_path, idx_out.view_of())?
+        std.sys.Fs.write_durable(idx_path, idx_out.view_of(), .Ordered)?
     } catch { e => fail bgit.Error.Io { msg: "write $idx_path: $e" } }
 
     if store.packs_loaded {

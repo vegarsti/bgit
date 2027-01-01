@@ -43,7 +43,15 @@ pub fn LockFile.write_all(lk: LockFile, bytes: [u8]) needs { std.sys.Fs } fails 
 
 pub fn LockFile.commit(move lk: LockFile) needs { std.sys.Fs } fails { bgit.Error } {
     let LockFile { target_path, lock_path, fd } = move lk
-    let _ = try std.sys.Fs.sync(fd, .Ordered)
+    let sync_res = try std.sys.Fs.sync(fd, .Ordered)
+    match sync_res {
+        .Ok(_) => ()
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove(lock_path)
+            fail bgit.Error.Io { msg: "sync $lock_path: $e" }
+        }
+    }
     try {
         std.sys.Fs.close(move fd)?
         std.sys.Fs.rename(lock_path, target_path)?
