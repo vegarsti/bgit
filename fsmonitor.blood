@@ -724,11 +724,11 @@ pub fn cmd_status(r: bgit.repo.Repo) -> str needs { std.sys.Fs, std.sys.Env, std
 
 test "fsmonitor cache key and socket/cache paths" {
     provide { std.sys.Env.Test } {
-        let k1 = repo_cache_key("/Users/vegard/dev/bgit")
+        let k1 = repo_cache_key("/tmp/repo")
         assert k1.len() == 16u64
         assert std.enc.is_lower_hex(k1)
-        assert k1 == repo_cache_key("/Users/vegard/dev/bgit")
-        assert k1 != repo_cache_key("/Users/vegard/dev/other")
+        assert k1 == repo_cache_key("/tmp/repo")
+        assert k1 != repo_cache_key("/tmp/other")
 
         assert socket_path("/repo") == .None
         assert status_cache_path("/repo") == .None
