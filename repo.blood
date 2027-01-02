@@ -183,7 +183,63 @@ priv fn resolve_base_rev(r: Repo, mut store: bgit.object.ObjectStore, base: str)
     .None
 }
 
-/// Resolve a revision spec supporting refs, OIDs, short prefixes, `~N`, `^`, `^N`.
+priv fn peel_tags_to_raw(
+    mut store: bgit.object.ObjectStore,
+    oid: bgit.oid.Oid,
+    spec: str,
+) -> (bgit.oid.Oid, bgit.object.RawObject) needs { std.sys.Fs } fails { bgit.Error } {
+    loop (cur: bgit.oid.Oid = oid, depth: u64 = 0u64) {
+        if depth > 16u64 { fail bgit.Error.BadRev { spec: spec.clone() } }
+        let raw = try { store.read(cur)? } catch { _ => fail bgit.Error.BadRev { spec: spec.clone() } }
+        if raw.kind == .Tag {
+            let tag = try { bgit.object.parse_tag(cur, raw.data.view_of())? } catch { _ => fail bgit.Error.BadRev { spec: spec.clone() } }
+            continue(tag.target, depth + 1u64)
+        }
+        return (cur, move raw)
+    }
+}
+
+priv fn peel_rev_brace(
+    mut store: bgit.object.ObjectStore,
+    oid: bgit.oid.Oid,
+    kind_str: str,
+    spec: str,
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    if kind_str == "object" {
+        let _ = try { store.read(oid)? } catch { _ => fail bgit.Error.BadRev { spec: spec.clone() } }
+        return oid
+    }
+    if kind_str == "tag" {
+        let raw = try { store.read(oid)? } catch { _ => fail bgit.Error.BadRev { spec: spec.clone() } }
+        if raw.kind != .Tag { fail bgit.Error.BadRev { spec: spec.clone() } }
+        return oid
+    }
+    let (peeled_oid, raw) = peel_tags_to_raw(mut store, oid, spec)?
+    if kind_str.is_empty() {
+        // `^{}`: peel tags recursively until a non-tag object is reached
+        return peeled_oid
+    }
+    if kind_str == "commit" {
+        if raw.kind != .Commit { fail bgit.Error.BadRev { spec: spec.clone() } }
+        return peeled_oid
+    }
+    if kind_str == "tree" {
+        if raw.kind == .Tree { return peeled_oid }
+        if raw.kind == .Commit {
+            let c = try { bgit.object.parse_commit(peeled_oid, raw.data.view_of())? } catch { _ => fail bgit.Error.BadRev { spec: spec.clone() } }
+            return c.tree
+        }
+        fail bgit.Error.BadRev { spec: spec.clone() }
+    }
+    if kind_str == "blob" {
+        if raw.kind != .Blob { fail bgit.Error.BadRev { spec: spec.clone() } }
+        return peeled_oid
+    }
+    fail bgit.Error.BadRev { spec: spec.clone() }
+}
+
+/// Resolve a revision spec supporting refs, OIDs, short prefixes, `~N`, `^`, `^N`,
+/// and `^{}` / `^{commit}` / `^{tree}` / `^{blob}` / `^{tag}` / `^{object}` peeling.
 pub fn Repo.resolve_rev(r: Repo, mut store: bgit.object.ObjectStore, spec: str) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
     if spec.is_empty() { fail bgit.Error.BadRev { spec: spec.clone() } }
     // Split base from trailing ~ / ^ modifiers
@@ -202,11 +258,26 @@ pub fn Repo.resolve_rev(r: Repo, mut store: bgit.object.ObjectStore, spec: str) 
     if split_pos == spec.len() {
         return start_oid
     }
-    // Apply ~N and ^N modifiers left-to-right
+    // Apply ~N, ^N, and ^{<type>} modifiers left-to-right
     let cur_oid = start_oid
     loop (pos: u64 = split_pos) {
         if pos >= spec.len() { break }
         let op = spec.byte(pos)
+        if op == 94u8 && pos + 1u64 < spec.len() && spec.byte(pos + 1u64) == 123u8 { // "^{"
+            let close_pos = spec.len()
+            for k in (pos + 2u64)..spec.len() {
+                if spec.byte(k) == 125u8 { // '}'
+                    close_pos = k
+                    break
+                }
+            }
+            if close_pos >= spec.len() {
+                fail bgit.Error.BadRev { spec: spec.clone() }
+            }
+            let inner = spec[(pos + 2u64)..close_pos].clone()
+            cur_oid = peel_rev_brace(mut store, cur_oid, inner, spec)?
+            continue(close_pos + 1u64)
+        }
         let num_start = pos + 1
         let num_end = num_start
         loop (k: u64 = num_start) {
@@ -279,5 +350,79 @@ priv fn walk_ref_dir(dir: str, prefix: str, mut out: Set<str>) needs { std.sys.F
         } else {
             let _ = out.insert(move rel)
         }
+    }
+}
+
+test "resolve_rev supports ^{}, ^{commit}, ^{tree}, ^{blob}, ^{tag}, ^{object} and chained peeling" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git/objects")?
+        std.sys.Fs.make_dir_all("/repo/.git/refs/heads")?
+        std.sys.Fs.make_dir_all("/repo/.git/refs/tags")?
+        let r = Repo { root: "/repo", git_dir: "/repo/.git", common_dir: "/repo/.git" }
+        let store = r.object_store()
+        defer store.close()
+
+        let b1 = store.write(.Blob, std.bytes.of_str("v1\n").view_of())?
+        let t1 = store.write(.Tree, bgit.object.format_tree_bytes([
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "a.txt", oid: b1 },
+        ]).view_of())?
+        let id = bgit.object.Identity { name: "T", email: "t@t", timestamp: 1700000000i64, tz: "+0000" }
+        let c1 = store.write(.Commit, bgit.object.format_commit_bytes(t1, [], id, id, "c1\n").view_of())?
+
+        let b2 = store.write(.Blob, std.bytes.of_str("v2\n").view_of())?
+        let t2 = store.write(.Tree, bgit.object.format_tree_bytes([
+            bgit.object.TreeEntry { mode: 0o100644u32, name: "a.txt", oid: b2 },
+        ]).view_of())?
+        let c2 = store.write(.Commit, bgit.object.format_commit_bytes(t2, [c1], id, id, "c2\n").view_of())?
+
+        // Annotated tag pointing to c2, plus nested annotated tag pointing to first tag
+        let tag1 = store.write(.Tag, bgit.object.format_tag_bytes(c2, .Commit, "v1.0", id, "release\n").view_of())?
+        let tag2 = store.write(.Tag, bgit.object.format_tag_bytes(tag1, .Tag, "v1.0-nested", id, "nested\n").view_of())?
+        // Annotated tag pointing to blob
+        let btag = store.write(.Tag, bgit.object.format_tag_bytes(b1, .Blob, "btag", id, "blob tag\n").view_of())?
+
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c2.to_hex()}\n")?
+        std.sys.write_text("/repo/.git/refs/tags/v1.0", "${tag1.to_hex()}\n")?
+        std.sys.write_text("/repo/.git/refs/tags/v1.0-nested", "${tag2.to_hex()}\n")?
+        std.sys.write_text("/repo/.git/refs/tags/btag", "${btag.to_hex()}\n")?
+
+        assert r.resolve_rev(mut store, "HEAD^{commit}")? == c2
+        assert r.resolve_rev(mut store, "main^{commit}")? == c2
+        assert r.resolve_rev(mut store, "HEAD^{tree}")? == t2
+        assert r.resolve_rev(mut store, "HEAD^{}")? == c2
+        assert r.resolve_rev(mut store, "HEAD^{object}")? == c2
+
+        // Tag peeling (single and nested) + chained modifiers
+        assert r.resolve_rev(mut store, "v1.0")? == tag1
+        assert r.resolve_rev(mut store, "v1.0^{tag}")? == tag1
+        assert r.resolve_rev(mut store, "v1.0^{object}")? == tag1
+        assert r.resolve_rev(mut store, "v1.0^{commit}")? == c2
+        assert r.resolve_rev(mut store, "v1.0^{}")? == c2
+        assert r.resolve_rev(mut store, "v1.0^{tree}")? == t2
+        assert r.resolve_rev(mut store, "v1.0-nested^{commit}")? == c2
+        assert r.resolve_rev(mut store, "v1.0^{commit}~1")? == c1
+        assert r.resolve_rev(mut store, "v1.0^{commit}~1^{tree}")? == t1
+        assert r.resolve_rev(mut store, "v1.0~1^{tree}")? == t1
+
+        // Blob peeling
+        assert r.resolve_rev(mut store, "btag^{blob}")? == b1
+        assert r.resolve_rev(mut store, "btag^{}")? == b1
+        assert r.resolve_rev(mut store, "${b1.to_hex()}^{blob}")? == b1
+        assert r.resolve_rev(mut store, "${t1.to_hex()}^{tree}")? == t1
+
+        // Type mismatches and malformed braces fail cleanly
+        let bad1 = try { let _ = r.resolve_rev(mut store, "btag^{commit}")?; false } catch { _ => true }
+        assert bad1
+        let bad2 = try { let _ = r.resolve_rev(mut store, "HEAD^{tag}")?; false } catch { _ => true }
+        assert bad2
+        let bad3 = try { let _ = r.resolve_rev(mut store, "HEAD^{blob}")?; false } catch { _ => true }
+        assert bad3
+        let bad4 = try { let _ = r.resolve_rev(mut store, "${b1.to_hex()}^{tree}")?; false } catch { _ => true }
+        assert bad4
+        let bad5 = try { let _ = r.resolve_rev(mut store, "HEAD^{commit")?; false } catch { _ => true }
+        assert bad5
+        let bad6 = try { let _ = r.resolve_rev(mut store, "HEAD^{unknown}")?; false } catch { _ => true }
+        assert bad6
     }
 }

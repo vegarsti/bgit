@@ -2708,13 +2708,18 @@ priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sy
     }
 
     if cmd == "rev-parse" {
-        // Pre-validate all flags so we cleanly fallback before producing partial output
+        // Pre-validate all flags and special rev expressions so we cleanly fallback before producing partial output
         for a in rest {
             if a.starts_with("-") && a != "--short" && a != "--abbrev-ref"
                 && a != "--show-toplevel" && a != "--git-dir" && a != "--git-common-dir"
                 && a != "--is-inside-work-tree" && a != "--verify" && a != "-q" && a != "--quiet"
             {
                 return .Fallback
+            }
+            if !a.starts_with("-") {
+                if a.contains("^{/") || (a.contains("@{") && a != "@{u}" && a != "@{upstream}") {
+                    return .Fallback
+                }
             }
         }
         let short = false
