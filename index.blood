@@ -160,24 +160,16 @@ pub fn parse_index_full(data: [u8]) -> ParsedIndex fails { bgit.Error } {
                 }
                 continue(cur + 1, next_acc + 1)
             }
-            let nul = pos
-            loop (k: u64 = pos) {
-                if k >= data.len { fail bgit.Error.BadIndex { msg: "truncated v4 path" } }
-                if data[k] == 0u8 { nul = k; break }
-                continue(k + 1)
-            }
+            let nul = std.bytes.find_byte(data, pos, data.len, 0u8)
+            if nul >= data.len { fail bgit.Error.BadIndex { msg: "truncated v4 path" } }
             let suffix = try { std.text.from_utf8_slice(data[pos..nul])? } catch { _ => fail bgit.Error.BadIndex { msg: "non-utf8 v4 path" } }
             let keep = if strip_len <= prev_path.len() { prev_path.len() - strip_len } else { 0 }
             path = "${prev_path[0..keep]}$suffix"
             pos = nul + 1
         } else {
             // v2 / v3: NUL-terminated path padded to 8-byte boundary from entry_start
-            let nul = pos
-            loop (k: u64 = pos) {
-                if k >= data.len { fail bgit.Error.BadIndex { msg: "truncated entry path" } }
-                if data[k] == 0u8 { nul = k; break }
-                continue(k + 1)
-            }
+            let nul = std.bytes.find_byte(data, pos, data.len, 0u8)
+            if nul >= data.len { fail bgit.Error.BadIndex { msg: "truncated entry path" } }
             path = try { std.text.from_utf8_slice(data[pos..nul])? } catch { _ => fail bgit.Error.BadIndex { msg: "non-utf8 entry path" } }
             let raw_len = (nul - entry_start) + 1
             let pad = (8 - (raw_len % 8)) % 8

@@ -268,6 +268,257 @@ priv fn merge_parts(move parts: Vec<FileGrepOut>) -> GrepResult {
     GrepResult { output: move out, matched }
 }
 
+priv struct DirGrepGroup {
+    pub rel_dir: str
+    pub files: Vec<(str, str)> // (basename, full_rel_path)
+}
+
+priv fn split_parent_and_base(rel: str) -> (str, str) {
+    let i = rel.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if rel.byte(i) == 47u8 {
+            return (rel[0..i].clone(), rel[(i + 1u64)..rel.len()].clone())
+        }
+    }
+    ("", rel.clone())
+}
+
+priv fn grep_hybrid_chunk_worker(
+    items: Vec<(str, bgit.oid.Oid, bool)>,
+    root: str,
+    objects_dir: str,
+    m: regex.Matcher,
+    fmt: FormatOpts,
+) -> FileGrepOut needs { std.sys.Fs } {
+    let store = bgit.object.ObjectStore.new(objects_dir)
+    defer store.close()
+    let out = std.bytes.Bytes.new()
+    let any_matched = false
+    for item in items {
+        let (rel_path, oid, from_disk) = item
+        let data_opt: Option<Vec<u8>> = if from_disk {
+            try { .Some(std.sys.Fs.read(std.path.join(root, rel_path))?) } catch { _ => .None }
+        } else {
+            let pk_opt: Option<Vec<u8>> = try { .Some(store.read(oid)?.data) } catch { _ => .None }
+            match move pk_opt {
+                .Some(d) => .Some(move d)
+                .None => try { .Some(std.sys.Fs.read(std.path.join(root, rel_path))?) } catch { _ => .None }
+            }
+        }
+        if move data_opt is .Some(data) {
+            let f_out = search_file_bytes(m, data.view_of(), rel_path, fmt)
+            if f_out.matched {
+                any_matched = true
+                out.push_bytes(f_out.output.view_of())
+            }
+        }
+    }
+    FileGrepOut { matched: any_matched, output: move out }
+}
+
+priv fn grep_rev_chunk_worker(
+    items: Vec<(str, bgit.oid.Oid)>,
+    objects_dir: str,
+    rev_label: str,
+    m: regex.Matcher,
+    fmt: FormatOpts,
+) -> FileGrepOut needs { std.sys.Fs } {
+    let store = bgit.object.ObjectStore.new(objects_dir)
+    defer store.close()
+    let out = std.bytes.Bytes.new()
+    let any_matched = false
+    for pair in items {
+        let (path, oid) = pair
+        let raw_opt: Option<bgit.object.RawObject> = try { .Some(store.read(oid)?) } catch { _ => .None }
+        if move raw_opt is .Some(raw) {
+            let display_path = "$rev_label:$path"
+            let f_out = search_file_bytes(m, raw.data.view_of(), display_path, fmt)
+            if f_out.matched {
+                any_matched = true
+                out.push_bytes(f_out.output.view_of())
+            }
+        }
+    }
+    FileGrepOut { matched: any_matched, output: move out }
+}
+
+priv fn grep_bucket_worker(
+    bk: Vec<DirGrepGroup>,
+    root: str,
+    m: regex.Matcher,
+    fmt: FormatOpts,
+) -> FileGrepOut needs { bgit.darwin_fs.DarwinFs } {
+    provide { std.mem.Arena } {
+        let read_buf = bgit.darwin_fs.new_bulk_buf()
+        let out = std.bytes.Bytes.new()
+        let any_matched = false
+        for grp in bk {
+            let abs_dir = if grp.rel_dir.is_empty() { root.clone() } else { std.path.join(root, grp.rel_dir) }
+            let dir_fd = bgit.darwin_fs.open_dir_raw(abs_dir)
+            if dir_fd < 0i32 { continue }
+            for pair in grp.files {
+                let (base, rel_path) = pair
+                if bgit.darwin_fs.read_file_at_into(dir_fd, base, mut read_buf) is .Some(nread) {
+                    let f_out = search_file_bytes(m, read_buf.view_of()[0..nread], rel_path, fmt)
+                    if f_out.matched {
+                        any_matched = true
+                        out.push_bytes(f_out.output.view_of())
+                    }
+                }
+            }
+            bgit.darwin_fs.close_raw_fd(dir_fd)
+        }
+        FileGrepOut { matched: any_matched, output: move out }
+    }
+}
+
+/// macOS-accelerated worktree grep:
+/// - Fast path (when `fsmonitor` is running and `.git/index` matches cache): knows which 0..K
+///   tracked files are dirty, so reads all clean tracked files straight out of `mmap`ped `.pack`
+///   across 12 parallel cores (ZERO `open()` syscalls, ZERO APFS vnode locks!) while reading the
+///   dirty files from disk!
+/// - Fallback (no `fsmonitor`): groups files by directory, opens each dir once, reads via
+///   `openat(dir_fd, basename)` across 3 file-balanced workers (APFS vnode-lock sweet spot).
+pub fn run_darwin(
+    r: bgit.repo.Repo,
+    opts: GrepOpts,
+) -> GrepResult needs { std.sys.Fs, std.sys.Env, std.sys.Unix, bgit.darwin_fs.DarwinFs, std.tasks.Tasks } fails { bgit.Error } {
+    if opts.rev.is_some() {
+        return run(r, opts)?
+    }
+    let m = compile_pattern(opts)?
+    let fmt = FormatOpts {
+        line_number: opts.line_number,
+        files_with_matches: opts.files_with_matches,
+        count: opts.count,
+        color: opts.color,
+    }
+    let filters: Vec<str> = []
+    for p in opts.paths {
+        filters.push(normalize_path_filter(p))
+    }
+
+    // Check if fsmonitor proves which tracked files are clean (zero-syscall pack-backed grep!)
+    let idx_path = std.path.join(r.git_dir, "index")
+    let idx_st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(idx_path)?) } catch { _ => .None }
+    let dirty_set_opt: Option<Set<str>> = .None
+    if idx_st_opt is .Some(ist) {
+        if bgit.fsmonitor.read_status_cache(r.root) is .Some(cached) {
+            if cached.seq > 0u64 && cached.index_mtime_ns == ist.modified.ns && cached.index_size == ist.len {
+                match bgit.fsmonitor.query_daemon(r.root, cached.seq) {
+                    .Dirty { seq: _, paths, has_dir_event } => {
+                        if !has_dir_event {
+                            let ds = Set.new<str>()
+                            for p in cached.dirty_tracked { let _ = ds.insert(p.clone()) }
+                            for p in paths { let _ = ds.insert(p.clone()) }
+                            dirty_set_opt = .Some(move ds)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+
+    let entries = bgit.index.read_index(r.git_dir)?
+    if dirty_set_opt is .Some(dirty_set) {
+        let items: Vec<(str, bgit.oid.Oid, bool)> = []
+        for e in entries {
+            if e.stage != 0u8 || e.mode == 0o160000u32 { continue }
+            if path_matches_filters(e.path, filters.view_of()) {
+                let from_disk = dirty_set.contains(e.path) || e.mode == 0o120000u32
+                items.push((e.path.clone(), e.oid, from_disk))
+            }
+        }
+        let n = items.len()
+        if n == 0u64 {
+            return GrepResult { output: std.bytes.Bytes.new(), matched: false }
+        }
+        let num_chunks: u64 = if n < 12u64 { n } else { 12u64 }
+        let chunks = Vec.with_capacity<Vec<(str, bgit.oid.Oid, bool)>>(num_chunks)
+        let base_sz = n / num_chunks
+        let rem = n % num_chunks
+        let idx: u64 = 0u64
+        for b in 0..num_chunks {
+            let sz = base_sz + (if b < rem { 1u64 } else { 0u64 })
+            let ck = Vec.with_capacity<(str, bgit.oid.Oid, bool)>(sz)
+            for _ in 0..sz {
+                let (p, o, fd) = items[idx]
+                ck.push((p.clone(), o, fd))
+                idx = idx + 1u64
+            }
+            chunks.push(move ck)
+        }
+        let root = r.root.clone()
+        let obj_dir = r.objects_dir()
+        let parts = std.tasks.par_map(chunks.view_of(), |ck| grep_hybrid_chunk_worker(ck, root, obj_dir, m, fmt))
+        return merge_parts(move parts)
+    }
+
+    let paths: Vec<str> = []
+    for e in entries {
+        if e.stage != 0u8 || e.mode == 0o160000u32 { continue }
+        if path_matches_filters(e.path, filters.view_of()) {
+            paths.push(e.path.clone())
+        }
+    }
+    if paths.len() == 0u64 {
+        return GrepResult { output: std.bytes.Bytes.new(), matched: false }
+    }
+    // Index entries are already sorted by path; group contiguous same-directory files in O(N)
+    let groups: Vec<DirGrepGroup> = []
+    let cur_dir = ""
+    let cur_files: Vec<(str, str)> = []
+    let has_cur = false
+    for rel in move paths {
+        let (pdir, base) = split_parent_and_base(rel)
+        if has_cur && pdir == cur_dir {
+            cur_files.push((move base, move rel))
+        } else {
+            if has_cur {
+                groups.push(DirGrepGroup { rel_dir: move cur_dir, files: move cur_files })
+                cur_files = []
+            }
+            cur_dir = move pdir
+            cur_files.push((move base, move rel))
+            has_cur = true
+        }
+    }
+    if has_cur {
+        groups.push(DirGrepGroup { rel_dir: move cur_dir, files: move cur_files })
+    }
+
+    // Partition into 3 contiguous buckets balanced by FILE COUNT:
+    // Empirically on macOS APFS, 3 threads is the exact VFS vnode-lock throughput peak
+    // (6-12 threads thrash APFS vnode locks and run slower than 1 thread!).
+    let total_files: u64 = 0u64
+    for g in groups { total_files = total_files + g.files.len() }
+    let total_groups = groups.len()
+    let num_buckets: u64 = if total_groups < 3u64 { total_groups } else { 3u64 }
+    let target_per_bucket = (total_files + num_buckets - 1u64) / num_buckets
+    let buckets = Vec.with_capacity<Vec<DirGrepGroup>>(num_buckets)
+    let cur_bk: Vec<DirGrepGroup> = []
+    let cur_count: u64 = 0u64
+    for g in groups {
+        let gsz = g.files.len()
+        if cur_count > 0u64 && cur_count + gsz > target_per_bucket && buckets.len() + 1u64 < num_buckets {
+            buckets.push(move cur_bk)
+            cur_bk = []
+            cur_count = 0u64
+        }
+        cur_bk.push(g.clone())
+        cur_count = cur_count + gsz
+    }
+    if cur_bk.len() > 0u64 {
+        buckets.push(move cur_bk)
+    }
+
+    let root = r.root.clone()
+    let parts = std.tasks.par_map(buckets.view_of(), |bk| grep_bucket_worker(bk, root, m, fmt))
+    merge_parts(move parts)
+}
+
 pub fn run(r: bgit.repo.Repo, opts: GrepOpts) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Error } {
     let m = compile_pattern(opts)?
     let fmt = FormatOpts {
@@ -307,22 +558,33 @@ pub fn run(r: bgit.repo.Repo, opts: GrepOpts) -> GrepResult needs { std.sys.Fs, 
             return GrepResult { output: std.bytes.Bytes.new(), matched: false }
         }
 
-        let blobs = Vec.with_capacity<TreeBlob>(paths.len())
+        let items = Vec.with_capacity<(str, bgit.oid.Oid)>(paths.len())
         for p in paths {
             let .Some(fe) = flat.lookup(p) else { continue }
             if fe.mode == 0o160000u32 { continue }
-            let blob_raw = store.read(fe.oid)?
-            let bgit.object.RawObject { kind: _, data: blob_data } = move blob_raw
-            blobs.push(TreeBlob { path: p.clone(), data: move blob_data })
+            items.push((p.clone(), fe.oid))
         }
-        if blobs.len() == 0u64 {
+        let n = items.len()
+        if n == 0u64 {
             return GrepResult { output: std.bytes.Bytes.new(), matched: false }
         }
-
-        let parts = std.tasks.par_map(blobs.view_of(), |b| {
-            let display_path = "$rev_label:${b.path}"
-            search_file_bytes(m, b.data.view_of(), display_path, fmt)
-        })
+        let num_chunks: u64 = if n < 12u64 { n } else { 12u64 }
+        let chunks = Vec.with_capacity<Vec<(str, bgit.oid.Oid)>>(num_chunks)
+        let base_sz = n / num_chunks
+        let rem = n % num_chunks
+        let idx: u64 = 0u64
+        for b in 0..num_chunks {
+            let sz = base_sz + (if b < rem { 1u64 } else { 0u64 })
+            let ck = Vec.with_capacity<(str, bgit.oid.Oid)>(sz)
+            for _ in 0..sz {
+                let (p, o) = items[idx]
+                ck.push((p.clone(), o))
+                idx = idx + 1u64
+            }
+            chunks.push(move ck)
+        }
+        let obj_dir = r.objects_dir()
+        let parts = std.tasks.par_map(chunks.view_of(), |ck| grep_rev_chunk_worker(ck, obj_dir, rev_label, m, fmt))
         return merge_parts(move parts)
     }
 

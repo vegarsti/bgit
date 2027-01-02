@@ -14,7 +14,9 @@ pub struct AttrList {
 
 /// Thread-safe Darwin kernel syscalls (`libSystem.B.dylib`, zero extra dylibs).
 pub shareable extern service DarwinFs {
-    fn open_dir(path: std.ffi.CStr, flags: i32, mode: i32) -> i32 = "open"
+    fn open_dir(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    fn openat_cstr(dirfd: i32, name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "openat"
+    fn read_buf(fd: i32, mut buf: [u8]) -> i64 = "read"
     fn close_fd(fd: i32) -> i32 = "close"
     fn getattrlistbulk(fd: i32, attrs: AttrList, mut buf: [u8], options: u64) -> i32 = "getattrlistbulk"
     fn clonefile(src: std.ffi.CStr, dst: std.ffi.CStr, flags: u32) -> i32 = "clonefile"
@@ -35,6 +37,7 @@ priv const VREG: u32 = 1u32
 priv const VDIR: u32 = 2u32
 priv const VLNK: u32 = 5u32
 
+priv const DARWIN_O_RDONLY_CLOEXEC: i32 = 0x01000000i32     // O_RDONLY | O_CLOEXEC
 priv const DARWIN_O_RDONLY_DIR_CLOEXEC: i32 = 0x01100000i32 // O_RDONLY | O_DIRECTORY | O_CLOEXEC
 priv const CLONE_NOFOLLOW: u32 = 0x1u32
 
@@ -85,29 +88,83 @@ priv fn read_i64_le(buf: [u8], off: u64) -> i64 {
     read_u64_le(buf, off).to_i64()
 }
 
-/// Allocate an L1-cache-hot 8 KiB scratch buffer for `list_dir_bulk_into` (~120 entries/syscall).
+/// Allocate a 64 KiB scratch buffer for `list_dir_bulk_fd` (~1,000 entries/syscall).
 pub fn new_bulk_buf() -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(8192u64)
+    let b = std.bytes.Bytes.with_capacity(65536u64)
     let zeros: [u8; 256] = [0u8; 256]
-    for _ in 0..32u64 {
+    for _ in 0..256u64 {
         b.push_bytes(zeros)
     }
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Read an entire directory's names + metadata in ~1 syscall via macOS `getattrlistbulk(2)`,
-/// reusing caller's scratch `buf` (zero per-directory buffer allocation!).
-pub fn list_dir_bulk_into(dir_path: str, mut buf: Vec<u8>) -> Option<Vec<BulkEntry>> needs { DarwinFs } {
-    let fd: i32 = provide { std.mem.Arena } {
-        let cs_opt: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(dir_path)?) } catch { _ => .None }
-        let .Some(cs) = cs_opt else { return .None }
-        DarwinFs.open_dir(cs, DARWIN_O_RDONLY_DIR_CLOEXEC, 0i32)
+pub fn open_dir_raw(dir_path: str) -> i32 needs { DarwinFs, std.mem.Arena } {
+    let cs_opt: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(dir_path)?) } catch { _ => .None }
+    let .Some(cs) = cs_opt else { return -1i32 }
+    DarwinFs.open_dir(cs, DARWIN_O_RDONLY_DIR_CLOEXEC, 0u32)
+}
+
+pub fn openat_dir_raw(parent_fd: i32, name: str) -> i32 needs { DarwinFs, std.mem.Arena } {
+    let cs_opt: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(name)?) } catch { _ => .None }
+    let .Some(cs) = cs_opt else { return -1i32 }
+    DarwinFs.openat_cstr(parent_fd, cs, DARWIN_O_RDONLY_DIR_CLOEXEC, 0u32)
+}
+
+pub fn close_raw_fd(fd: i32) needs { DarwinFs } {
+    if fd >= 0i32 {
+        let _ = DarwinFs.close_fd(fd)
     }
+}
+
+/// Fast `openat` + `read` relative to an already-open parent `dir_fd`, reusing caller's
+/// `scratch` buffer (ZERO `fstat`, ZERO full-path `namei`, ZERO per-file `Vec` alloc!).
+pub fn read_file_at_into(
+    dir_fd: i32,
+    name: str,
+    mut scratch: Vec<u8>,
+) -> Option<u64> needs { DarwinFs, std.mem.Arena } {
+    let cs_opt: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(name)?) } catch { _ => .None }
+    let .Some(cs) = cs_opt else { return .None }
+    let fd = DarwinFs.openat_cstr(dir_fd, cs, DARWIN_O_RDONLY_CLOEXEC, 0u32)
     if fd < 0i32 {
         return .None
     }
     defer { let _ = DarwinFs.close_fd(fd) }
 
+    if scratch.len() < 65536u64 {
+        let zeros: [u8; 256] = [0u8; 256]
+        while scratch.len() < 65536u64 {
+            for b in zeros { scratch.push(b) }
+        }
+    }
+
+    let total: u64 = 0u64
+    loop () {
+        if total == scratch.len() {
+            let add = scratch.len()
+            let cap_add = if add < 65536u64 { 65536u64 } else { add }
+            let target = total + cap_add
+            let zeros: [u8; 256] = [0u8; 256]
+            while scratch.len() < target {
+                for b in zeros { scratch.push(b) }
+            }
+        }
+        let n = DarwinFs.read_buf(fd, mut scratch[total..scratch.len()])
+        if n < 0i64 {
+            return .None
+        }
+        if n == 0i64 {
+            return .Some(total)
+        }
+        total = total + n.to_u64()
+        continue()
+    }
+}
+
+/// Read an entire directory's names + metadata from an already-open `fd` via macOS
+/// `getattrlistbulk(2)`, reusing caller's scratch `buf` (zero Arena/mprotect overhead!).
+pub fn list_dir_bulk_fd(fd: i32, mut buf: Vec<u8>) -> Option<Vec<BulkEntry>> needs { DarwinFs } {
+    if fd < 0i32 { return .None }
     let al = AttrList {
         bitmapcount: ATTR_BIT_MAP_COUNT,
         reserved: 0u16,
@@ -230,6 +287,17 @@ pub fn list_dir_bulk_into(dir_path: str, mut buf: Vec<u8>) -> Option<Vec<BulkEnt
         continue()
     }
     .Some(move out)
+}
+
+/// Read an entire directory's names + metadata in ~1 syscall via macOS `getattrlistbulk(2)`,
+/// reusing caller's scratch `buf` (zero per-directory buffer allocation!).
+pub fn list_dir_bulk_into(dir_path: str, mut buf: Vec<u8>) -> Option<Vec<BulkEntry>> needs { DarwinFs } {
+    let fd = provide { std.mem.Arena } { open_dir_raw(dir_path) }
+    if fd < 0i32 {
+        return .None
+    }
+    defer { let _ = DarwinFs.close_fd(fd) }
+    list_dir_bulk_fd(fd, mut buf)
 }
 
 /// Convenience wrapper allocating a scratch buffer once.

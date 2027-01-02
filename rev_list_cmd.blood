@@ -26,6 +26,154 @@ priv struct CollectedCommit {
     pub side: u8
 }
 
+priv fn try_fast_cg_rev_list(
+    cg_opt: Option<bgit.commit_graph.CommitGraph>,
+    includes: [(bgit.oid.Oid, u8)],
+    excludes: [bgit.oid.Oid],
+    shallow: Set<bgit.oid.Oid>,
+    opts: RevListOpts,
+) -> Option<std.bytes.Bytes> {
+    if excludes.len() > 0u64 || shallow.len() > 0u64 || opts.left_right || opts.parents {
+        return .None
+    }
+    let .Some(cg) = cg_opt else { return .None }
+    let total = cg.total_commits.to_u64()
+    if total == 0u64 { return .None }
+
+    let seed_positions: Vec<u32> = []
+    for inc in includes {
+        let (oid, _) = inc
+        let .Some(pos) = cg.find_pos(oid) else { return .None }
+        seed_positions.push(pos)
+    }
+
+    // Ultra-fast DFS count when no limit is set (order does not affect set cardinality!)
+    if opts.count && opts.limit.is_none() {
+        let visited = Vec.with_capacity<u8>(total)
+        for _ in 0..total { visited.push(0u8) }
+        let stack: Vec<u32> = []
+        for sp in seed_positions {
+            let idx = sp.to_u64()
+            if visited[idx] == 0u8 {
+                visited[idx] = 1u8
+                stack.push(sp)
+            }
+        }
+        let count: u64 = 0u64
+        while stack.len() > 0u64 {
+            let pos = try { stack.pop()? } catch { _ => break }
+            let .Some(gc) = cg.read_pos(pos) else { return .None }
+            let plen = gc.parents.len()
+            if !(opts.no_merges && plen > 1u64) {
+                count = count + 1u64
+            }
+            let walk_n = if opts.first_parent && plen > 1u64 { 1u64 } else { plen }
+            for i in 0..walk_n {
+                let pp = gc.parents[i]
+                let pidx = pp.to_u64()
+                if pidx < total && visited[pidx] == 0u8 {
+                    visited[pidx] = 1u8
+                    stack.push(pp)
+                }
+            }
+        }
+        return .Some(format_count(count, 0u64, 0u64, false))
+    }
+
+    // Fast chronological u32-position walk with dense visited array (zero Oid hashing/binary search!)
+    // Use sparse Set<u32> when limit is tiny so `-n 50` on a 1M-commit repo doesn't allocate 1 MB.
+    let use_dense = match opts.limit {
+        .Some(n) => n >= 256u64 || total <= 65536u64
+        .None => true
+    }
+    if !use_dense { return .None }
+
+    let visited = Vec.with_capacity<u8>(total)
+    for _ in 0..total { visited.push(0u8) }
+    // Frontier items: (pos, commit_ts, seq)
+    let frontier: Vec<(u32, i64, u64)> = []
+    let next_seq: u64 = 0u64
+    for sp in seed_positions {
+        let idx = sp.to_u64()
+        if visited[idx] == 0u8 {
+            let .Some(gc) = cg.read_pos(sp) else { return .None }
+            visited[idx] = 1u8
+            frontier.push((sp, gc.commit_ts, next_seq))
+            next_seq = next_seq + 1u64
+        }
+    }
+
+    let emitted_pos: Vec<u32> = []
+    let count: u64 = 0u64
+    while frontier.len() > 0u64 {
+        if opts.limit is .Some(max_n) {
+            if count >= max_n { break }
+        }
+        let best_idx: u64 = 0u64
+        let (_, best_ts_0, best_seq_0) = frontier[0]
+        let best_ts = best_ts_0
+        let best_seq = best_seq_0
+        for i in 1..frontier.len() {
+            let (_, ts, sq) = frontier[i]
+            if ts > best_ts || (ts == best_ts && sq < best_seq) {
+                best_ts = ts
+                best_seq = sq
+                best_idx = i
+            }
+        }
+        let last_idx = frontier.len() - 1u64
+        let picked = if best_idx == last_idx {
+            try { frontier.pop()? } catch { _ => break }
+        } else {
+            let last = try { frontier.pop()? } catch { _ => break }
+            let ch = frontier[best_idx]
+            frontier[best_idx] = last
+            ch
+        }
+        let (pos, _, _) = picked
+        let .Some(gc) = cg.read_pos(pos) else { return .None }
+        let plen = gc.parents.len()
+        if !(opts.no_merges && plen > 1u64) {
+            count = count + 1u64
+            if !opts.count {
+                emitted_pos.push(pos)
+            }
+        }
+        let walk_n = if opts.first_parent && plen > 1u64 { 1u64 } else { plen }
+        for i in 0..walk_n {
+            let pp = gc.parents[i]
+            let pidx = pp.to_u64()
+            if pidx < total && visited[pidx] == 0u8 {
+                let .Some(pgc) = cg.read_pos(pp) else { return .None }
+                visited[pidx] = 1u8
+                frontier.push((pp, pgc.commit_ts, next_seq))
+                next_seq = next_seq + 1u64
+            }
+        }
+    }
+
+    if opts.count {
+        return .Some(format_count(count, 0u64, 0u64, false))
+    }
+    let out = std.bytes.Bytes.with_capacity(emitted_pos.len() * 41u64)
+    if opts.reverse {
+        let idx = emitted_pos.len()
+        while idx > 0u64 {
+            idx = idx - 1u64
+            let .Some(o) = cg.oid_at(emitted_pos[idx]) else { return .None }
+            out.push_str(o.to_hex())
+            out.push_byte(10u8)
+        }
+    } else {
+        for p in emitted_pos {
+            let .Some(o) = cg.oid_at(p) else { return .None }
+            out.push_str(o.to_hex())
+            out.push_byte(10u8)
+        }
+    }
+    .Some(move out)
+}
+
 priv fn peel_commit_light_cg(
     mut store: bgit.object.ObjectStore,
     cg_opt: Option<bgit.commit_graph.CommitGraph>,
@@ -275,6 +423,10 @@ pub fn run(r: bgit.repo.Repo, opts: RevListOpts) -> std.bytes.Bytes needs { std.
         return std.bytes.Bytes.new()
     }
 
+    if try_fast_cg_rev_list(cg_opt, includes.view_of(), excludes.view_of(), shallow, opts) is .Some(fast_out) {
+        return move fast_out
+    }
+
     let frontier: Vec<FrontierItem> = []
     let seen = Set.new<bgit.oid.Oid>()
     let in_frontier = Set.new<bgit.oid.Oid>()
@@ -289,7 +441,7 @@ pub fn run(r: bgit.repo.Repo, opts: RevListOpts) -> std.bytes.Bytes needs { std.
         if !seen.contains(excl_oid) {
             let _ = seen.insert(excl_oid)
             let _ = in_frontier.insert(excl_oid)
-            let c = peel_commit_light(mut store, excl_oid)?
+            let c = peel_commit_light_cg(mut store, cg_opt, excl_oid)?
             frontier.push(FrontierItem { commit: move c, seq: next_seq })
             next_seq = next_seq + 1u64
         }
@@ -302,7 +454,7 @@ pub fn run(r: bgit.repo.Repo, opts: RevListOpts) -> std.bytes.Bytes needs { std.
         if !seen.contains(inc_oid) {
             let _ = seen.insert(inc_oid)
             let _ = in_frontier.insert(inc_oid)
-            let c = peel_commit_light(mut store, inc_oid)?
+            let c = peel_commit_light_cg(mut store, cg_opt, inc_oid)?
             frontier.push(FrontierItem { commit: move c, seq: next_seq })
             next_seq = next_seq + 1u64
         }

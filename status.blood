@@ -667,24 +667,54 @@ priv struct BulkWalkOut {
     pub untracked: Vec<str>
 }
 
-priv fn walk_bulk_dir(
+priv fn find_tracked_idx_range(entries: [bgit.index.IndexEntry], lo_in: u64, hi_in: u64, path: str) -> Option<u64> {
+    loop (lo: u64 = lo_in, hi: u64 = hi_in) {
+        if lo >= hi { break .None }
+        let mid = lo + (hi - lo) / 2u64
+        let p = entries[mid].path
+        if p == path { break .Some(mid) }
+        if p < path { continue(mid + 1u64, hi) } else { continue(lo, mid) }
+    }
+}
+
+priv fn upper_bound_prefix(entries: [bgit.index.IndexEntry], lo_in: u64, hi_in: u64, prefix: str) -> u64 {
+    loop (lo: u64 = lo_in, hi: u64 = hi_in) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2u64
+        if entries[mid].path.starts_with(prefix) { continue(mid + 1u64, hi) } else { continue(lo, mid) }
+    }
+}
+
+priv fn range_for_dir_fast(entries: [bgit.index.IndexEntry], lo: u64, hi: u64, dir_slash: str) -> (u64, u64) {
+    let start = lower_bound_prefix(entries, lo, hi, dir_slash)
+    if start >= hi || !entries[start].path.starts_with(dir_slash) {
+        return (start, start)
+    }
+    let end = upper_bound_prefix(entries, start + 1u64, hi, dir_slash)
+    (start, end)
+}
+
+priv fn walk_bulk_dir_fd(
     root: str,
     rel_dir: str,
+    dir_fd: i32,
     in_ignored: bool,
     stage0: [bgit.index.IndexEntry],
+    dir_lo: u64,
+    dir_hi: u64,
     mut matcher: bgit.ignore.IgnoreMatcher,
     mut buf: Vec<u8>,
     mut seen_indices: Vec<u64>,
     mut dirty_pairs: Vec<(u64, u8)>,
     mut untracked: Vec<str>,
-) needs { std.sys.Fs, bgit.darwin_fs.DarwinFs } {
-    let abs_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
-    let .Some(entries) = bgit.darwin_fs.list_dir_bulk_into(abs_dir, mut buf) else { return }
+) needs { std.sys.Fs, bgit.darwin_fs.DarwinFs, std.mem.Arena } {
+    let .Some(entries) = bgit.darwin_fs.list_dir_bulk_fd(dir_fd, mut buf) else { return }
 
     let prev_rules_len = matcher.rules.len()
     if !in_ignored {
         for e in entries {
             if e.name == ".gitignore" && e.kind != .Dir {
+                let abs_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
                 matcher.load_file(rel_dir, std.path.join(abs_dir, ".gitignore"))
                 break
             }
@@ -695,13 +725,18 @@ priv fn walk_bulk_dir(
         if e.name == ".git" { continue }
         let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
         if e.kind == .Dir {
+            let (sub_lo, sub_hi) = range_for_dir_fast(stage0, dir_lo, dir_hi, "$rel/")
             let dir_ignored = in_ignored || matcher.is_ignored(rel, true)
-            if dir_ignored && !dir_has_tracked_prefix(stage0, "$rel/") {
+            if dir_ignored && sub_lo == sub_hi {
                 continue
             }
-            walk_bulk_dir(root, rel, dir_ignored, stage0, mut matcher, mut buf, mut seen_indices, mut dirty_pairs, mut untracked)
+            let child_fd = bgit.darwin_fs.openat_dir_raw(dir_fd, e.name)
+            if child_fd >= 0i32 {
+                walk_bulk_dir_fd(root, rel, child_fd, dir_ignored, stage0, sub_lo, sub_hi, mut matcher, mut buf, mut seen_indices, mut dirty_pairs, mut untracked)
+                bgit.darwin_fs.close_raw_fd(child_fd)
+            }
         } else {
-            match find_tracked_idx(stage0, rel) {
+            match find_tracked_idx_range(stage0, dir_lo, dir_hi, rel) {
                 .Some(tidx) => {
                     seen_indices.push(tidx)
                     let y = worktree_status_from_stat(root, stage0[tidx], e.to_stat())
@@ -722,6 +757,29 @@ priv fn walk_bulk_dir(
         if matcher.rules.len() <= prev_rules_len { break }
         let _ = try { matcher.rules.pop()? } catch { _ => break }
         continue()
+    }
+}
+
+priv fn scan_bulk_item(
+    item: (str, bool, bgit.ignore.IgnoreMatcher),
+    root: str,
+    stage0: [bgit.index.IndexEntry],
+    n: u64,
+) -> BulkWalkOut needs { std.sys.Fs, bgit.darwin_fs.DarwinFs } {
+    provide { std.mem.Arena } {
+        let (dir_rel, is_ign, m_in) = item
+        let m = m_in.clone()
+        let wbuf = bgit.darwin_fs.new_bulk_buf()
+        let s_idx: Vec<u64> = []
+        let d_pairs: Vec<(u64, u8)> = []
+        let sub_u: Vec<str> = []
+        let (sub_lo, sub_hi) = range_for_dir_fast(stage0, 0u64, n, "$dir_rel/")
+        let fd = bgit.darwin_fs.open_dir_raw(std.path.join(root, dir_rel))
+        if fd >= 0i32 {
+            walk_bulk_dir_fd(root, dir_rel, fd, is_ign, stage0, sub_lo, sub_hi, mut m, mut wbuf, mut s_idx, mut d_pairs, mut sub_u)
+            bgit.darwin_fs.close_raw_fd(fd)
+        }
+        BulkWalkOut { seen_indices: move s_idx, dirty_pairs: move d_pairs, untracked: move sub_u }
     }
 }
 
@@ -850,16 +908,7 @@ priv fn scan_worktree_darwin_bulk(
     }
 
     if work_dirs.len() > 0u64 {
-        let results = std.tasks.par_map_dynamic(work_dirs.view_of(), 1u64, |item| {
-            let (dir_rel, is_ign, m_in) = item
-            let m = m_in.clone()
-            let wbuf = bgit.darwin_fs.new_bulk_buf()
-            let s_idx: Vec<u64> = []
-            let d_pairs: Vec<(u64, u8)> = []
-            let sub_u: Vec<str> = []
-            walk_bulk_dir(root, dir_rel, is_ign, stage0, mut m, mut wbuf, mut s_idx, mut d_pairs, mut sub_u)
-            BulkWalkOut { seen_indices: move s_idx, dirty_pairs: move d_pairs, untracked: move sub_u }
-        })
+        let results = std.tasks.par_map_dynamic(work_dirs.view_of(), 1u64, |item| scan_bulk_item(item, root, stage0, n))
         for r in move results {
             for tidx in r.seen_indices { seen[tidx] = true }
             for dp in r.dirty_pairs {

@@ -613,11 +613,15 @@ pub fn run_with_fsync(
                                 }
                             }
                             let dir_prefix = "$rel/"
-                            let tracked = state.all_paths()
-                            for tp in tracked {
-                                if tp.starts_with(dir_prefix) {
-                                    let _ = state.remove_path(tp)
-                                }
+                            let to_rm: Vec<str> = []
+                            for k in state.stage0.keys_view() {
+                                if k.starts_with(dir_prefix) { to_rm.push(k.clone()) }
+                            }
+                            for k in state.unmerged.keys_view() {
+                                if k.starts_with(dir_prefix) { to_rm.push(k.clone()) }
+                            }
+                            for tp in to_rm {
+                                let _ = state.remove_path(tp)
                             }
                             stage_file(r, rel, index_mtime_ns, mut batch, mut state)?
                         }

@@ -171,13 +171,16 @@ pub fn MultiPackIndex.close(move m: MultiPackIndex) {
     let _ = try std.ReadMap.close(move map)
 }
 
-priv fn cmp_oid_at(data: [u8], base: u64, target: bgit.oid.Oid) -> i64 {
-    for k in 0..20u64 {
-        let a = data[base + k]
-        let b = target.bytes[k]
-        if a < b { return -1 }
-        if a > b { return 1 }
-    }
+priv fn cmp_oid_at(data: [u8], base: u64, t0: u64, t1: u64, t2: u32) -> i64 {
+    let a0 = bgit.oid.read_u64_be(data, base)
+    if a0 < t0 { return -1 }
+    if a0 > t0 { return 1 }
+    let a1 = bgit.oid.read_u64_be(data, base + 8u64)
+    if a1 < t1 { return -1 }
+    if a1 > t1 { return 1 }
+    let a2 = bgit.oid.read_u32_be(data, base + 16u64)
+    if a2 < t2 { return -1 }
+    if a2 > t2 { return 1 }
     0
 }
 
@@ -191,11 +194,14 @@ pub fn MultiPackIndex.find(m: MultiPackIndex, oid: bgit.oid.Oid) -> Option<(u32,
         bgit.oid.read_u32_be(data, m.oidf_off + (first - 1u64) * 4u64).to_u64()
     }
     let hi_init: u64 = bgit.oid.read_u32_be(data, m.oidf_off + first * 4u64).to_u64()
+    let t0 = bgit.oid.read_u64_be(oid.bytes, 0u64)
+    let t1 = bgit.oid.read_u64_be(oid.bytes, 8u64)
+    let t2 = bgit.oid.read_u32_be(oid.bytes, 16u64)
 
     loop (lo: u64 = lo_init, hi: u64 = hi_init) {
         if lo >= hi { break .None }
         let mid = lo + (hi - lo) / 2u64
-        let c = cmp_oid_at(data, m.oidl_off + mid * 20u64, oid)
+        let c = cmp_oid_at(data, m.oidl_off + mid * 20u64, t0, t1, t2)
         if c == 0 {
             let entry_off = m.ooff_off + mid * 8u64
             let pack_id = bgit.oid.read_u32_be(data, entry_off)

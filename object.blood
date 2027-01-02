@@ -535,10 +535,31 @@ priv fn flatten_tree_rec(
     }
 }
 
+/// Fast commit subject extractor when parent OIDs and timestamp already came from `CommitGraph`.
+/// Skips parsing `tree`/`parent`/`author`/`committer` header lines and jumps straight to `\n\n`.
+pub fn parse_commit_subject_only(data: [u8]) -> str {
+    let pos: u64 = 0u64
+    while pos < data.len {
+        let nl = std.bytes.find_byte(data, pos, data.len, 10u8)
+        if nl == pos {
+            let msg_start = nl + 1u64
+            if msg_start >= data.len { return "" }
+            let end_nl = std.bytes.find_byte(data, msg_start, data.len, 10u8)
+            let subj_end = if end_nl > msg_start && data[end_nl - 1u64] == 13u8 { end_nl - 1u64 } else { end_nl }
+            return try { std.text.from_utf8_slice(data[msg_start..subj_end])? } catch { _ => "" }
+        }
+        if nl >= data.len { return "" }
+        pos = nl + 1u64
+    }
+    ""
+}
+
 /// Zero-allocation raw binary tree entry search for one path component (`name`).
 /// Avoids parsing the whole tree into a `Vec<TreeEntry>` or allocating `str`s!
 priv fn find_in_raw_tree(data: [u8], name: str) -> Option<(u32, bgit.oid.Oid)> {
     let nlen = name.len()
+    if nlen == 0u64 { return .None }
+    let target_first = name.byte(0u64)
     let pos: u64 = 0u64
     while pos < data.len {
         let sp = std.bytes.find_byte(data, pos, data.len, 32u8)
@@ -546,24 +567,33 @@ priv fn find_in_raw_tree(data: [u8], name: str) -> Option<(u32, bgit.oid.Oid)> {
         let name_start = sp + 1u64
         let nul = std.bytes.find_byte(data, name_start, data.len, 0u8)
         if nul + 21u64 > data.len { return .None }
-        if (nul - name_start) == nlen {
-            let eq = true
-            for k in 0..nlen {
-                if data[name_start + k] != name.byte(k) {
-                    eq = false
-                    break
-                }
-            }
-            if eq {
-                let mode: u32 = 0u32
-                for m in pos..sp {
-                    mode = (mode << 3u32) | (data[m] - 48u8).to_u32()
-                }
-                let oid_opt: Option<bgit.oid.Oid> = try { .Some(bgit.oid.Oid.from_slice(data, nul + 1u64)?) } catch { _ => .None }
-                if oid_opt is .Some(oid) {
-                    return .Some((mode, oid))
-                }
+        let elen = nul - name_start
+        if elen > 0u64 {
+            let first_b = data[name_start]
+            if first_b > target_first {
+                // Git tree entries are sorted lexicographically by name (dirs append '/');
+                // once first byte exceeds target_first, no later entry can match.
                 return .None
+            }
+            if first_b == target_first && elen == nlen {
+                let eq = true
+                for k in 1..nlen {
+                    if data[name_start + k] != name.byte(k) {
+                        eq = false
+                        break
+                    }
+                }
+                if eq {
+                    let mode: u32 = 0u32
+                    for m in pos..sp {
+                        mode = (mode << 3u32) | (data[m] - 48u8).to_u32()
+                    }
+                    let oid_opt: Option<bgit.oid.Oid> = try { .Some(bgit.oid.Oid.from_slice(data, nul + 1u64)?) } catch { _ => .None }
+                    if oid_opt is .Some(oid) {
+                        return .Some((mode, oid))
+                    }
+                    return .None
+                }
             }
         }
         pos = nul + 21u64

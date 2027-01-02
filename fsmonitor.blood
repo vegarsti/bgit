@@ -144,36 +144,41 @@ priv fn read_len_str(data: [u8], pos: u64) -> Option<(str, u64)> {
 
 priv fn encode_status_cache(cache: CachedStatus) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(128u64)
-    // Magic "BGS2"
+    // Magic "BGS3" (deduplicated: derives dirty_tracked/untracked from entries when present!)
     out.push_byte(66u8)
     out.push_byte(71u8)
     out.push_byte(83u8)
-    out.push_byte(50u8)
+    out.push_byte(51u8)
     out.push_u64_be(cache.seq)
     out.push_u64_be(cache.index_mtime_ns.to_u64())
     out.push_u64_be(cache.index_size)
     push_len_str(mut out, cache.head_hex)
-    out.push_u32_be(cache.dirty_tracked.len().to_u32())
-    for p in cache.dirty_tracked {
-        push_len_str(mut out, p)
-    }
-    out.push_u32_be(cache.untracked.len().to_u32())
-    for p in cache.untracked {
-        push_len_str(mut out, p)
-    }
-    out.push_u32_be(cache.entries.len().to_u32())
-    for ent in cache.entries {
-        let (x, y, p) = ent
-        out.push_byte(x)
-        out.push_byte(y)
-        push_len_str(mut out, p)
+    if cache.entries.len() > 0u64 {
+        out.push_byte(1u8)
+        out.push_u32_be(cache.entries.len().to_u32())
+        for ent in cache.entries {
+            let (x, y, p) = ent
+            out.push_byte(x)
+            out.push_byte(y)
+            push_len_str(mut out, p)
+        }
+    } else {
+        out.push_byte(0u8)
+        out.push_u32_be(cache.dirty_tracked.len().to_u32())
+        for p in cache.dirty_tracked {
+            push_len_str(mut out, p)
+        }
+        out.push_u32_be(cache.untracked.len().to_u32())
+        for p in cache.untracked {
+            push_len_str(mut out, p)
+        }
     }
     move out
 }
 
 priv fn decode_status_cache(data: [u8]) -> Option<CachedStatus> {
-    if data.len < 28u64 { return .None }
-    if data[0] != 66u8 || data[1] != 71u8 || data[2] != 83u8 || data[3] != 50u8 {
+    if data.len < 29u64 { return .None }
+    if data[0] != 66u8 || data[1] != 71u8 || data[2] != 83u8 || data[3] != 51u8 {
         return .None
     }
     let seq = bgit.oid.read_u64_be(data, 4u64)
@@ -181,39 +186,51 @@ priv fn decode_status_cache(data: [u8]) -> Option<CachedStatus> {
     let index_size = bgit.oid.read_u64_be(data, 20u64)
     let .Some((head_hex, p1)) = read_len_str(data, 28u64) else { return .None }
     let pos = p1
+    if pos >= data.len { return .None }
+    let mode = data[pos]
+    pos = pos + 1u64
 
-    if pos + 4u64 > data.len { return .None }
-    let dirty_n = bgit.oid.read_u32_be(data, pos).to_u64()
-    pos = pos + 4u64
-    let dirty_tracked = Vec.with_capacity<str>(dirty_n)
-    for _ in 0..dirty_n {
-        let .Some((s, next_p)) = read_len_str(data, pos) else { return .None }
-        dirty_tracked.push(move s)
-        pos = next_p
-    }
+    let dirty_tracked: Vec<str> = []
+    let untracked: Vec<str> = []
+    let entries: Vec<(u8, u8, str)> = []
 
-    if pos + 4u64 > data.len { return .None }
-    let untracked_n = bgit.oid.read_u32_be(data, pos).to_u64()
-    pos = pos + 4u64
-    let untracked = Vec.with_capacity<str>(untracked_n)
-    for _ in 0..untracked_n {
-        let .Some((s, next_p)) = read_len_str(data, pos) else { return .None }
-        untracked.push(move s)
-        pos = next_p
-    }
-
-    if pos + 4u64 > data.len { return .None }
-    let entries_n = bgit.oid.read_u32_be(data, pos).to_u64()
-    pos = pos + 4u64
-    let entries = Vec.with_capacity<(u8, u8, str)>(entries_n)
-    for _ in 0..entries_n {
-        if pos + 2u64 > data.len { return .None }
-        let x = data[pos]
-        let y = data[pos + 1u64]
-        pos = pos + 2u64
-        let .Some((p, next_p)) = read_len_str(data, pos) else { return .None }
-        entries.push((x, y, move p))
-        pos = next_p
+    if mode == 1u8 {
+        if pos + 4u64 > data.len { return .None }
+        let entries_n = bgit.oid.read_u32_be(data, pos).to_u64()
+        pos = pos + 4u64
+        for _ in 0..entries_n {
+            if pos + 2u64 > data.len { return .None }
+            let x = data[pos]
+            let y = data[pos + 1u64]
+            pos = pos + 2u64
+            let .Some((p, next_p)) = read_len_str(data, pos) else { return .None }
+            if x == 63u8 && y == 63u8 {
+                untracked.push(p.clone())
+            } else if y != 32u8 {
+                dirty_tracked.push(p.clone())
+            }
+            entries.push((x, y, move p))
+            pos = next_p
+        }
+    } else if mode == 0u8 {
+        if pos + 4u64 > data.len { return .None }
+        let dirty_n = bgit.oid.read_u32_be(data, pos).to_u64()
+        pos = pos + 4u64
+        for _ in 0..dirty_n {
+            let .Some((s, next_p)) = read_len_str(data, pos) else { return .None }
+            dirty_tracked.push(move s)
+            pos = next_p
+        }
+        if pos + 4u64 > data.len { return .None }
+        let untracked_n = bgit.oid.read_u32_be(data, pos).to_u64()
+        pos = pos + 4u64
+        for _ in 0..untracked_n {
+            let .Some((s, next_p)) = read_len_str(data, pos) else { return .None }
+            untracked.push(move s)
+            pos = next_p
+        }
+    } else {
+        return .None
     }
 
     if pos != data.len { return .None }

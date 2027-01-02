@@ -8,21 +8,23 @@ Medians on Apple Silicon (macOS, `BGIT_NO_FALLBACK=1`) against Homebrew C `git 2
 
 | Command | `git` | `bgit` | Speedup |
 |---|---:|---:|---:|
-| `status -sb` (zero-parse auto `fsmonitor`) | 37.6 ms | **4.1 ms** | **9.1×** |
-| `status -sb` (daemonless `getattrlistbulk`) | 36.1 ms | **19.8 ms** | **1.8×** |
+| `status -sb` (zero-parse auto `fsmonitor`) | 38.2 ms | **3.7 ms** | **10.3×** |
+| `status -sb` (daemonless `getattrlistbulk`) | 38.6 ms | **18.4 ms** | **2.1×** |
 | `rev-parse HEAD` | 5.7 ms | **2.9 ms** | **2.0×** |
 | `diff` (clean worktree) | 14.6 ms | **11.1 ms** | **1.3×** |
 | `diff --cached` | 8.8 ms | **4.9 ms** | **1.8×** |
 | `diff HEAD~5..HEAD --stat` | 9.6 ms | **4.8 ms** | **2.0×** |
-| `diff HEAD~5..HEAD` | 8.2 ms | **4.3 ms** | **1.9×** |
+| `diff HEAD~200..HEAD` (parallel pack diff) | 526.7 ms | **90.9 ms** | **5.8×** |
+| `diff -M --stat HEAD~500..HEAD` | 563.7 ms | **80.6 ms** | **7.0×** |
 | `show HEAD` | 7.8 ms | **3.6 ms** | **2.2×** |
 | `show --stat HEAD` | 7.0 ms | **3.3 ms** | **2.1×** |
 | `log --graph --oneline --decorate -n 15` | 9.9 ms | **5.1 ms** | **1.9×** |
-| `log --oneline -n 500` | 11.9 ms | **5.8 ms** | **2.1×** |
-| `rev-list -n 500 HEAD` (`commit-graph`) | 7.9 ms | **4.1 ms** | **1.9×** |
-| `rev-list --count HEAD` (16,247 commits) | 9.9 ms | **9.0 ms** | **1.1×** |
-| `blame -L 1,30 README.md` (`commit-graph` + `MIDX`) | 42.4 ms | **31.2 ms** | **1.4×** |
-| `grep -n "export"` | 99.5 ms | **85.4 ms** | **1.2×** |
+| `log --oneline -n 5000` (`commit-graph` + parallel pack) | 49.6 ms | **10.7 ms** | **4.6×** |
+| `log --oneline --no-merges -n 500` | 15.2 ms | **4.9 ms** | **3.1×** |
+| `rev-list --count HEAD` (16,247 commits) | 12.6 ms | **4.4 ms** | **2.8×** |
+| `blame -L 1,120 README.md` (`commit-graph` + `MIDX`) | 48.7 ms | **22.7 ms** | **2.1×** |
+| `grep "export async function"` (fsmonitor pack-backed) | 94.7 ms | **31.9 ms** | **3.0×** |
+| `grep "export async function" HEAD` (12-core pack) | 95.3 ms | **36.9 ms** | **2.6×** |
 | `add <file>` | 11.3 ms | **9.8 ms** | **1.2×** |
 | `commit -m "..."` | 27.7 ms | **10.0 ms** | **2.8×** |
 | `switch` roundtrip (2 branches, 5 commits apart) | 55.1 ms | **30.6 ms** | **1.8×** |
@@ -44,8 +46,8 @@ Medians on Apple Silicon (macOS, `BGIT_NO_FALLBACK=1`) against Homebrew C `git 2
 ## Why It's Fast
 
 - **Low startup overhead** (~3 ms vs ~6 ms for `git`) in a single ~2 MB arm64 binary with no internal helper subprocesses.
-- **Zero-copy `mmap` + `madvise` everywhere:** `.git/index` (`MADV_SEQUENTIAL`), `multi-pack-index` (`MIDX`, single binary search across all packs with lazy `.pack` mapping and zero `.idx` opens), `.idx` v2, `.pack` (`MADV_RANDOM` + 256-entry delta-base cache), and single/split `commit-graph` files (`OIDF`/`OIDL`/`CDAT`/`EDGE`/`GDA2`/`BIDX`/`BDAT` changed-path Murmur3 Bloom filters).
-- **Zero-parse `fsmonitor` cache:** when `.git/index` and `HEAD` haven't changed and `FSEvents` reports 0 dirty paths, `status` skips parsing `.git/index` and touching packfiles completely (~4 ms on 9,308 files).
+- **Zero-copy `mmap` + `madvise` + multi-core pack decompression:** `.git/index` (`MADV_SEQUENTIAL`), `multi-pack-index` (`MIDX`, single word-wide binary search across all packs with lazy `.pack` mapping and zero `.idx` opens), `.idx` v2, `.pack` (`MADV_RANDOM`, reusable `InflateScratch` + exact `size_hint`, and a 2,048-entry / 64 MiB delta-base cache), and single/split `commit-graph` files (`OIDF`/`OIDL`/`CDAT`/`EDGE`/`GDA2`/`BIDX`/`BDAT` changed-path Murmur3 Bloom filters). `log`, `diff`, and `grep` decompress and process objects across parallel read-only `mmap`ped workers sharing the OS page cache.
+- **Zero-parse `fsmonitor` cache & pack-backed `grep`:** when `.git/index` and `HEAD` haven't changed and `FSEvents` reports 0 dirty paths, `status` skips parsing `.git/index` and touching packfiles completely (**3.7 ms** on 9,308 files — **10.3× faster**), and `grep` reads clean tracked files directly from `mmap`ped `.pack` across 12 cores while reading only dirty files from disk (**31.9 ms**, bypassing APFS VFS vnode lock contention).
 - **Subtree-skipping & bounded graph walks:** `.git/index` `TREE` cache in `status`/`diff --cached`, recursive tree-OID pruning in `diff`/`show`/`checkout`, and bidirectional `paint_down_to_common` for merge-bases and ahead/behind counts.
 - **macOS / APFS native acceleration:** single-pass parallel `getattrlistbulk(2)` worktree scanning (zero per-file `lstat` syscalls), APFS `clonefile(2)` copy-on-write local clones, and an auto-starting macOS `FSEvents` `fsmonitor` daemon (for repos with ≥ 500 tracked files, idle-exiting after 30 minutes) — all linking only `/usr/lib/libSystem.B.dylib`.
 - **Streaming `log --graph`:** doesn't force full-history topo-sort for bounded `-n` queries (2×–29× faster depending on merge graph density).

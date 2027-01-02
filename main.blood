@@ -1543,7 +1543,7 @@ priv fn dispatch_rev_list(r: bgit.repo.Repo, rest: [str]) -> DispatchResult need
     .Done { code: 0u8 }
 }
 
-priv fn dispatch_grep(r: bgit.repo.Repo, start_dir: str, rest: [str], no_pager: bool) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } fails { Error } {
+priv fn dispatch_grep(r: bgit.repo.Repo, start_dir: str, rest: [str], no_pager: bool) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.sys.Tty, bgit.darwin_fs.DarwinFs, std.tasks.Tasks } fails { Error } {
     let pattern: Option<str> = .None
     let fixed = false
     let ignore_case = false
@@ -1634,7 +1634,7 @@ priv fn dispatch_grep(r: bgit.repo.Repo, start_dir: str, rest: [str], no_pager: 
         continue()
     }
     let .Some(pat) = pattern else { return .Fallback }
-    let gres = bgit.grep_cmd.run(r, bgit.grep_cmd.GrepOpts {
+    let gres = bgit.grep_cmd.run_darwin(r, bgit.grep_cmd.GrepOpts {
         pattern: pat,
         fixed,
         ignore_case,

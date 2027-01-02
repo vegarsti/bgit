@@ -14,6 +14,8 @@ pub linear struct PackFile {
     pub pack_len: u64
     pub count: u64
     pub delta_cache: Map<u64, CachedRaw>
+    pub delta_cache_bytes: u64
+    pub scratch: std.compress.deflate.InflateScratch
 }
 
 pub fn PackFile.open(idx_path: str, pack_path: str) -> PackFile needs { std.sys.Fs } fails { bgit.Error } {
@@ -65,11 +67,13 @@ pub fn PackFile.open(idx_path: str, pack_path: str) -> PackFile needs { std.sys.
         pack_len,
         count,
         delta_cache: Map.new<u64, CachedRaw>(),
+        delta_cache_bytes: 0u64,
+        scratch: std.compress.deflate.InflateScratch.new(),
     }
 }
 
 pub fn PackFile.close(move p: PackFile) needs { std.sys.Fs } {
-    let PackFile { idx_path: _, pack_path: _, idx, pack, pack_len: _, count: _, delta_cache: _ } = move p
+    let PackFile { idx_path: _, pack_path: _, idx, pack, pack_len: _, count: _, delta_cache: _, delta_cache_bytes: _, scratch: _ } = move p
     let _ = try std.ReadMap.close(move idx)
     let _ = try std.ReadMap.close(move pack)
 }
@@ -220,10 +224,33 @@ pub fn apply_delta(base: [u8], delta: [u8]) -> Vec<u8> fails { bgit.Error } {
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv const DELTA_CACHE_MAX_ENTRIES: u64 = 2048u64
+priv const DELTA_CACHE_MAX_BYTES: u64 = 67108864u64 // 64 MiB
+priv const FAST_OUT_SLACK: u64 = 328u64
+
+priv fn cache_delta_base(
+    mut cache: Map<u64, CachedRaw>,
+    mut cache_bytes: u64,
+    offset: u64,
+    type_code: u8,
+    move data: Vec<u8>,
+) {
+    let dlen = data.len()
+    if dlen > 524288u64 { return }
+    if cache.len() >= DELTA_CACHE_MAX_ENTRIES || cache_bytes + dlen > DELTA_CACHE_MAX_BYTES {
+        cache.clear()
+        cache_bytes = 0u64
+    }
+    cache_bytes = cache_bytes + dlen
+    cache.insert(offset, CachedRaw { type_code, data: move data })
+}
+
 priv fn read_at_mapped(
     pack: [u8],
     offset: u64,
     mut cache: Map<u64, CachedRaw>,
+    mut cache_bytes: u64,
+    mut scratch: std.compress.deflate.InflateScratch,
     cache_result: bool,
 ) -> PackEntry fails { bgit.Error } {
     if cache.lookup(offset) is .Some(hit) {
@@ -251,15 +278,14 @@ priv fn read_at_mapped(
         }
     }
 
-    let opts = std.compress.deflate.Options.default()
+    let opts = std.compress.deflate.Options { max_out: size, size_hint: size }
     if obj_type >= 1u8 && obj_type <= 4u8 {
-        let out = Vec.with_capacity<u8>(size)
+        let out = Vec.with_capacity<u8>(size + FAST_OUT_SLACK)
         let _ = try {
-            std.compress.deflate.inflate_zlib_consumed_into(pack[pos..pack.len], opts, mut out)?
+            std.compress.deflate.inflate_zlib_consumed_with_scratch_into(pack[pos..pack.len], opts, mut scratch, mut out)?
         } catch { _ => fail bgit.Error.BadPack { msg: "inflate pack object at $offset failed" } }
-        if cache_result && out.len() <= 262144 {
-            if cache.len() >= 256 { cache.clear() }
-            cache.insert(offset, CachedRaw { type_code: obj_type, data: out.clone() })
+        if cache_result {
+            cache_delta_base(mut cache, mut cache_bytes, offset, obj_type, move out.clone())
         }
         return .Raw { type_code: obj_type, data: move out }
     }
@@ -285,17 +311,16 @@ priv fn read_at_mapped(
         if neg_off > offset {
             fail bgit.Error.BadPack { msg: "ofs_delta negative offset underflow" }
         }
-        let delta_buf = Vec.with_capacity<u8>(size)
+        let delta_buf = Vec.with_capacity<u8>(size + FAST_OUT_SLACK)
         let _ = try {
-            std.compress.deflate.inflate_zlib_consumed_into(pack[zpos..pack.len], opts, mut delta_buf)?
+            std.compress.deflate.inflate_zlib_consumed_with_scratch_into(pack[zpos..pack.len], opts, mut scratch, mut delta_buf)?
         } catch { _ => fail bgit.Error.BadPack { msg: "inflate ofs_delta at $offset failed" } }
-        let base_entry = read_at_mapped(pack, offset - neg_off, mut cache, true)?
+        let base_entry = read_at_mapped(pack, offset - neg_off, mut cache, mut cache_bytes, mut scratch, true)?
         match move base_entry {
             .Raw { type_code, data: base_data } => {
                 let applied = apply_delta(base_data.view_of(), delta_buf.view_of())?
-                if cache_result && applied.len() <= 262144 {
-                    if cache.len() >= 256 { cache.clear() }
-                    cache.insert(offset, CachedRaw { type_code, data: applied.clone() })
+                if cache_result {
+                    cache_delta_base(mut cache, mut cache_bytes, offset, type_code, move applied.clone())
                 }
                 return .Raw { type_code, data: move applied }
             }
@@ -310,9 +335,9 @@ priv fn read_at_mapped(
     if obj_type == 7u8 {
         let base_oid = bgit.oid.Oid.from_slice(pack, pos)?
         let zpos = pos + 20
-        let delta_buf = Vec.with_capacity<u8>(size)
+        let delta_buf = Vec.with_capacity<u8>(size + FAST_OUT_SLACK)
         let _ = try {
-            std.compress.deflate.inflate_zlib_consumed_into(pack[zpos..pack.len], opts, mut delta_buf)?
+            std.compress.deflate.inflate_zlib_consumed_with_scratch_into(pack[zpos..pack.len], opts, mut scratch, mut delta_buf)?
         } catch { _ => fail bgit.Error.BadPack { msg: "inflate ref_delta at $offset failed" } }
         let deltas: Vec<Vec<u8>> = []
         deltas.push(move delta_buf)
@@ -328,6 +353,8 @@ pub linear struct PackData {
     pub pack_path: str
     pub pack: std.ReadMap
     pub delta_cache: Map<u64, CachedRaw>
+    pub delta_cache_bytes: u64
+    pub scratch: std.compress.deflate.InflateScratch
 }
 
 pub fn PackData.open(pack_path: str) -> PackData needs { std.sys.Fs } fails { bgit.Error } {
@@ -343,21 +370,23 @@ pub fn PackData.open(pack_path: str) -> PackData needs { std.sys.Fs } fails { bg
         pack_path: pack_path.clone(),
         pack: move pack,
         delta_cache: Map.new<u64, CachedRaw>(),
+        delta_cache_bytes: 0u64,
+        scratch: std.compress.deflate.InflateScratch.new(),
     }
 }
 
 pub fn PackData.close(move pd: PackData) {
-    let PackData { pack_path: _, pack, delta_cache: _ } = move pd
+    let PackData { pack_path: _, pack, delta_cache: _, delta_cache_bytes: _, scratch: _ } = move pd
     let _ = try std.ReadMap.close(move pack)
 }
 
 pub fn PackData.read_at(mut pd: PackData, offset: u64) -> PackEntry fails { bgit.Error } {
-    read_at_mapped(pd.pack.view_of(), offset, mut pd.delta_cache, false)?
+    read_at_mapped(pd.pack.view_of(), offset, mut pd.delta_cache, mut pd.delta_cache_bytes, mut pd.scratch, false)?
 }
 
 /// Read an object at `offset` directly from the zero-copy mmap'd `.pack` (with delta-base caching).
 pub fn PackFile.read_at(mut p: PackFile, offset: u64) -> PackEntry needs { std.sys.Fs } fails { bgit.Error } {
-    read_at_mapped(p.pack.view_of(), offset, mut p.delta_cache, false)?
+    read_at_mapped(p.pack.view_of(), offset, mut p.delta_cache, mut p.delta_cache_bytes, mut p.scratch, false)?
 }
 
 test "apply_delta copy and insert" {
