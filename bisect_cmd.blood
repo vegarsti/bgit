@@ -1,0 +1,1353 @@
+namespace bgit.bisect_cmd
+
+pub enum BisectAction {
+    Start { bad: Option<str>, goods: Vec<str> }
+    Bad { rev: Option<str> }
+    Good { revs: Vec<str> }
+    Skip { revs: Vec<str> }
+    Reset { commit: Option<str> }
+    Log
+    Run { cmd: Vec<str> }
+}
+
+pub struct BisectOpts {
+    pub action: BisectAction
+}
+
+priv enum AdvanceResult {
+    Waiting { msg: str }
+    NextStep { msg: str, next_oid: bgit.oid.Oid }
+    Found { msg: str, first_bad: bgit.oid.Oid }
+    OnlySkipped { msg: str }
+}
+
+priv struct FrontierNode {
+    pub oid: bgit.oid.Oid
+    pub commit_ts: i64
+    pub generation: u32
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail bgit.Error.Io { msg: "read $path" }
+    }
+}
+
+priv fn write_file_atomic(path: str, text: str) needs { std.sys.Fs } fails { bgit.Error } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "mkdir $parent: $e" }
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write $path: $e" }
+    }
+}
+
+priv fn append_text_file(path: str, text: str) needs { std.sys.Fs } fails { bgit.Error } {
+    let fd = try {
+        std.sys.Fs.open(path, .Append)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "open $path: $e" }
+    }
+    let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())
+    match move write_res {
+        .Ok(_) => {
+            try {
+                std.sys.Fs.close(move fd)?
+            } catch {
+                e => fail bgit.Error.Io { msg: "close $path: $e" }
+            }
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail bgit.Error.Io { msg: "write $path: $e" }
+        }
+    }
+}
+
+priv fn remove_best_effort(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn resolve_committer_best_effort(
+    r: bgit.repo.Repo,
+) -> bgit.object.Identity needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    try {
+        bgit.config.resolve_identity(cfg, true)?
+    } catch {
+        _ => {
+            let now = std.sys.Clock.wall()
+            let ts: i64 = now.ns / 1_000_000_000i64
+            let off: i64 = try { std.sys.Clock.zone_offset(now)? } catch { _ => 0i64 }
+            let name = (cfg.get("user.name") ?? "").trim()
+            let email = (cfg.get("user.email") ?? "").trim()
+            bgit.object.Identity {
+                name: if name.is_empty() { "bgit" } else { name },
+                email: if email.is_empty() { "bgit@localhost" } else { email },
+                timestamp: ts,
+                tz: bgit.config.format_tz_offset(off),
+            }
+        }
+    }
+}
+
+priv fn bisect_start_path(r: bgit.repo.Repo) -> str {
+    std.path.join(r.git_dir, "BISECT_START")
+}
+
+priv fn bisect_log_path(r: bgit.repo.Repo) -> str {
+    std.path.join(r.git_dir, "BISECT_LOG")
+}
+
+priv fn bisect_names_path(r: bgit.repo.Repo) -> str {
+    std.path.join(r.git_dir, "BISECT_NAMES")
+}
+
+priv fn bisect_expected_path(r: bgit.repo.Repo) -> str {
+    std.path.join(r.git_dir, "BISECT_EXPECTED_REV")
+}
+
+priv fn bisect_refs_dir(r: bgit.repo.Repo) -> str {
+    std.path.join(r.git_dir, "refs/bisect")
+}
+
+priv fn clear_bisect_refs(r: bgit.repo.Repo) needs { std.sys.Fs } {
+    let dir = bisect_refs_dir(r)
+    if !path_exists(dir) {
+        return
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        remove_best_effort(std.path.join(dir, e.name))
+    }
+    remove_best_effort(dir)
+}
+
+priv fn cleanup_all_bisect_state(r: bgit.repo.Repo) needs { std.sys.Fs } {
+    clear_bisect_refs(r)
+    remove_best_effort(bisect_start_path(r))
+    remove_best_effort(bisect_log_path(r))
+    remove_best_effort(bisect_names_path(r))
+    remove_best_effort(bisect_expected_path(r))
+}
+
+priv fn read_bisect_refs(
+    r: bgit.repo.Repo,
+) -> (Option<bgit.oid.Oid>, Vec<bgit.oid.Oid>, Set<bgit.oid.Oid>) needs { std.sys.Fs } fails { bgit.Error } {
+    let bad_opt: Option<bgit.oid.Oid> = .None
+    let goods: Vec<bgit.oid.Oid> = []
+    let skips = Set.new<bgit.oid.Oid>()
+
+    let dir = bisect_refs_dir(r)
+    if !path_exists(dir) {
+        return (bad_opt, move goods, move skips)
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return (bad_opt, move goods, move skips) }
+    for e in entries {
+        if e.kind == .Dir {
+            continue
+        }
+        let full = std.path.join(dir, e.name)
+        let text = read_text_file(full)?.trim()
+        if text.is_empty() {
+            continue
+        }
+        let oid = bgit.oid.Oid.from_hex(text)?
+        if e.name == "bad" {
+            bad_opt = .Some(oid)
+        } else if e.name.starts_with("good-") {
+            goods.push(oid)
+        } else if e.name.starts_with("skip-") {
+            let _ = skips.insert(oid)
+        }
+    }
+    (bad_opt, move goods, move skips)
+}
+
+priv fn write_bisect_bad(
+    r: bgit.repo.Repo,
+    c: bgit.object.Commit,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let hex = c.oid.to_hex()
+    write_file_atomic(bgit.refs.ref_file_path(r, "refs/bisect/bad"), "$hex\n")?
+    append_text_file(
+        bisect_log_path(r),
+        "# bad: [$hex] ${c.subject()}\ngit bisect bad $hex\n",
+    )?
+}
+
+priv fn write_bisect_good(
+    r: bgit.repo.Repo,
+    c: bgit.object.Commit,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let hex = c.oid.to_hex()
+    write_file_atomic(bgit.refs.ref_file_path(r, "refs/bisect/good-$hex"), "$hex\n")?
+    append_text_file(
+        bisect_log_path(r),
+        "# good: [$hex] ${c.subject()}\ngit bisect good $hex\n",
+    )?
+}
+
+priv fn write_bisect_skip(
+    r: bgit.repo.Repo,
+    c: bgit.object.Commit,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let hex = c.oid.to_hex()
+    write_file_atomic(bgit.refs.ref_file_path(r, "refs/bisect/skip-$hex"), "$hex\n")?
+    append_text_file(
+        bisect_log_path(r),
+        "# skip: [$hex] ${c.subject()}\ngit bisect skip $hex\n",
+    )?
+}
+
+priv fn read_commit_meta(
+    mut store: bgit.object.ObjectStore,
+    cg_opt: Option<bgit.commit_graph.CommitGraph>,
+    oid: bgit.oid.Oid,
+) -> (Vec<bgit.oid.Oid>, i64, u32) needs { std.sys.Fs } fails { bgit.Error } {
+    if cg_opt is .Some(cg) {
+        if cg.find_pos(oid) is .Some(pos) {
+            if cg.read_pos(pos) is .Some(gc) {
+                let p_oids = Vec.with_capacity<bgit.oid.Oid>(gc.parents.len())
+                let all_ok = true
+                for pp in gc.parents {
+                    match cg.oid_at(pp) {
+                        .Some(po) => p_oids.push(po)
+                        .None => {
+                            all_ok = false
+                            break
+                        }
+                    }
+                }
+                if all_ok {
+                    return (move p_oids, gc.commit_ts, gc.generation)
+                }
+            }
+        }
+    }
+    let raw = store.read(oid)?
+    if raw.kind != .Commit {
+        let c = bgit.repo.peel_to_commit(mut store, oid)?
+        return (move c.parents, c.committer.timestamp, 0u32)
+    }
+    let cl = bgit.object.parse_commit_light(oid, raw.data.view_of())?
+    (move cl.parents, cl.commit_ts, 0u32)
+}
+
+/// Collect the reachable candidate DAG `V = reachable(bad) \ reachable(goods)`.
+/// Uses CommitGraph generation-ordered painting when available for O(|V|) performance.
+priv fn collect_bisect_dag(
+    mut store: bgit.object.ObjectStore,
+    cg_opt: Option<bgit.commit_graph.CommitGraph>,
+    bad_oid: bgit.oid.Oid,
+    good_oids: [bgit.oid.Oid],
+) -> (Vec<bgit.oid.Oid>, Map<bgit.oid.Oid, Vec<bgit.oid.Oid>>) needs { std.sys.Fs } fails { bgit.Error } {
+    // Bitmask:
+    //   1u8 = BAD_REACH
+    //   2u8 = UNINTERESTING (reachable from a good commit)
+    let flags = Map.new<bgit.oid.Oid, u8>()
+    let parents_map = Map.new<bgit.oid.Oid, Vec<bgit.oid.Oid>>()
+    let in_frontier = Set.new<bgit.oid.Oid>()
+    let frontier: Vec<FrontierNode> = []
+
+    let use_gen = cg_opt.is_some()
+
+    let (bad_p, bad_ts, bad_gen) = read_commit_meta(mut store, cg_opt, bad_oid)?
+    if bad_gen == 0u32 {
+        use_gen = false
+    }
+    let min_bad_ts: i64 = bad_ts
+    flags.insert(bad_oid, 1u8)
+    parents_map.insert(bad_oid, move bad_p)
+    let _ = in_frontier.insert(bad_oid)
+    frontier.push(FrontierNode {
+        oid: bad_oid,
+        commit_ts: bad_ts,
+        generation: bad_gen,
+    })
+
+    for g in good_oids {
+        let old_f = flags.lookup(g) ?? 0u8
+        let new_f = old_f | 2u8
+        flags.insert(g, new_f)
+        if !in_frontier.contains(g) {
+            let (gp, gts, ggen) = read_commit_meta(mut store, cg_opt, g)?
+            if ggen == 0u32 {
+                use_gen = false
+            }
+            parents_map.insert(g, move gp)
+            let _ = in_frontier.insert(g)
+            frontier.push(FrontierNode {
+                oid: g,
+                commit_ts: gts,
+                generation: ggen,
+            })
+        }
+    }
+
+    loop () {
+        if frontier.len() == 0u64 {
+            break
+        }
+        let has_interesting = false
+        let best_idx: u64 = 0u64
+        let best_gen: u32 = frontier[0].generation
+        let best_ts: i64 = frontier[0].commit_ts
+        let max_uninteresting_ts: i64 = -9223372036854775807i64
+
+        for i in 0..frontier.len() {
+            let node = frontier[i]
+            let f = flags.lookup(node.oid) ?? 0u8
+            if (f & 2u8) == 0u8 {
+                has_interesting = true
+            } else if node.commit_ts > max_uninteresting_ts {
+                max_uninteresting_ts = node.commit_ts
+            }
+            if use_gen {
+                if node.generation > best_gen || (node.generation == best_gen && node.commit_ts > best_ts) {
+                    best_gen = node.generation
+                    best_ts = node.commit_ts
+                    best_idx = i
+                }
+            } else {
+                if node.commit_ts > best_ts {
+                    best_ts = node.commit_ts
+                    best_idx = i
+                }
+            }
+        }
+
+        if !has_interesting {
+            if use_gen {
+                // Generation numbers are strictly monotonic: no remaining UNINTERESTING node
+                // can reach any already-expanded node with higher or equal generation.
+                break
+            }
+            if max_uninteresting_ts < min_bad_ts - 86400i64 {
+                break
+            }
+        }
+
+        let last_idx = frontier.len() - 1u64
+        let cur = if best_idx == last_idx {
+            try { frontier.pop()? } catch { _ => break }
+        } else {
+            let last = try { frontier.pop()? } catch { _ => break }
+            let picked = frontier[best_idx]
+            frontier[best_idx] = last
+            picked
+        }
+        let _ = in_frontier.remove(cur.oid)
+
+        let cur_f = flags.lookup(cur.oid) ?? 0u8
+        let cur_parents: Vec<bgit.oid.Oid> = match parents_map.lookup(cur.oid) {
+            .Some(ps) => ps.clone()
+            .None => []
+        }
+
+        for p_oid in cur_parents {
+            let old_pf = flags.lookup(p_oid) ?? 0u8
+            let new_pf = old_pf | cur_f
+            if new_pf != old_pf {
+                flags.insert(p_oid, new_pf)
+                if !in_frontier.contains(p_oid) {
+                    let (pp, pts, pgen) = match parents_map.lookup(p_oid) {
+                        .Some(_) => {
+                            let (_, pts2, pgen2) = read_commit_meta(mut store, cg_opt, p_oid)?
+                            let empty_ps: Vec<bgit.oid.Oid> = []
+                            (move empty_ps, pts2, pgen2)
+                        }
+                        .None => read_commit_meta(mut store, cg_opt, p_oid)?
+                    }
+                    if !parents_map.contains(p_oid) {
+                        parents_map.insert(p_oid, move pp)
+                    }
+                    if pgen == 0u32 {
+                        use_gen = false
+                    }
+                    if (new_pf & 1u8) != 0u8 && (new_pf & 2u8) == 0u8 && pts < min_bad_ts {
+                        min_bad_ts = pts
+                    }
+                    let _ = in_frontier.insert(p_oid)
+                    frontier.push(FrontierNode {
+                        oid: p_oid,
+                        commit_ts: pts,
+                        generation: pgen,
+                    })
+                }
+            }
+        }
+        continue()
+    }
+
+    let candidates: Vec<bgit.oid.Oid> = []
+    for (oid, f) in std.Map.into_entries(move flags) {
+        if (f & 1u8) != 0u8 && (f & 2u8) == 0u8 {
+            candidates.push(oid)
+        }
+    }
+    candidates.sort()
+    (move candidates, move parents_map)
+}
+
+priv fn popcount_u64(x: u64) -> u64 {
+    let v = x
+    let c: u64 = 0u64
+    loop () {
+        if v == 0u64 {
+            break
+        }
+        v = v & (v - 1u64)
+        c += 1u64
+        continue()
+    }
+    c
+}
+
+priv fn count_ancestors_bfs(start: u64, parents_idx: [Vec<u64>]) -> u64 {
+    let visited = Set.new<u64>()
+    let stack: Vec<u64> = [start]
+    let _ = visited.insert(start)
+    let count: u64 = 0u64
+    loop () {
+        if stack.len() == 0u64 {
+            break
+        }
+        let u = try { stack.pop()? } catch { _ => break }
+        count += 1u64
+        for p in parents_idx[u] {
+            if visited.insert(p) {
+                stack.push(p)
+            }
+        }
+        continue()
+    }
+    count
+}
+
+/// Compute exact ancestor weight `w(c)` (number of commits in `candidates` reachable from `c`, inclusive)
+/// and pick the optimal unskipped midpoint maximizing `min(w(c), N - w(c))`.
+priv fn pick_optimal_midpoint(
+    candidates: [bgit.oid.Oid],
+    parents_map: Map<bgit.oid.Oid, Vec<bgit.oid.Oid>>,
+    bad_oid: bgit.oid.Oid,
+    skip_set: Set<bgit.oid.Oid>,
+) -> Option<(bgit.oid.Oid, u64)> {
+    let n = candidates.len()
+    if n <= 1u64 {
+        return .None
+    }
+
+    let idx_of = Map.new<bgit.oid.Oid, u64>()
+    for i in 0..n {
+        idx_of.insert(candidates[i], i)
+    }
+
+    let parents_idx: Vec<Vec<u64>> = []
+    let children_idx: Vec<Vec<u64>> = []
+    let in_deg: Vec<u64> = []
+    for _ in 0..n {
+        parents_idx.push([])
+        children_idx.push([])
+        in_deg.push(0u64)
+    }
+
+    for i in 0..n {
+        let oid = candidates[i]
+        if parents_map.lookup(oid) is .Some(ps) {
+            for p_oid in ps {
+                if idx_of.lookup(p_oid) is .Some(pi) {
+                    parents_idx[i].push(pi)
+                    children_idx[pi].push(i)
+                    in_deg[i] += 1u64
+                }
+            }
+        }
+    }
+
+    // Topological sort (parents before children)
+    let queue: Vec<u64> = []
+    for i in 0..n {
+        if in_deg[i] == 0u64 {
+            queue.push(i)
+        }
+    }
+    let topo: Vec<u64> = []
+    let q_head: u64 = 0u64
+    loop () {
+        if q_head >= queue.len() {
+            break
+        }
+        let u = queue[q_head]
+        q_head += 1u64
+        topo.push(u)
+        for ch in children_idx[u] {
+            in_deg[ch] -= 1u64
+            if in_deg[ch] == 0u64 {
+                queue.push(ch)
+            }
+        }
+        continue()
+    }
+
+    // Compute exact ancestor counts w[u]
+    let weights: Vec<u64> = []
+    for _ in 0..n {
+        weights.push(1u64)
+    }
+
+    if n <= 4096u64 {
+        let words: u64 = (n + 63u64) / 64u64
+        let bits = Vec.with_capacity<u64>(n * words)
+        for _ in 0..(n * words) {
+            bits.push(0u64)
+        }
+        for u in topo {
+            let base_u = u * words
+            bits[base_u + (u / 64u64)] = bits[base_u + (u / 64u64)] | (1u64 << (u % 64u64))
+            for p in parents_idx[u] {
+                let base_p = p * words
+                for w in 0..words {
+                    bits[base_u + w] = bits[base_u + w] | bits[base_p + w]
+                }
+            }
+            let cnt: u64 = 0u64
+            for w in 0..words {
+                cnt += popcount_u64(bits[base_u + w])
+            }
+            weights[u] = cnt
+        }
+    } else {
+        for u in topo {
+            let p_len = parents_idx[u].len()
+            if p_len == 0u64 {
+                weights[u] = 1u64
+            } else if p_len == 1u64 {
+                weights[u] = 1u64 + weights[parents_idx[u][0]]
+            } else {
+                weights[u] = count_ancestors_bfs(u, parents_idx.view_of())
+            }
+        }
+    }
+
+    // Pick unskipped candidate != bad_oid maximizing min(w, N - w)
+    let best_opt: Option<(bgit.oid.Oid, u64)> = .None
+    let best_score: u64 = 0u64
+    for i in 0..n {
+        let oid = candidates[i]
+        if oid == bad_oid || skip_set.contains(oid) {
+            continue
+        }
+        let w = weights[i]
+        let other = if n > w { n - w } else { 0u64 }
+        let score = if w < other { w } else { other }
+        if best_opt.is_none() || score > best_score {
+            best_score = score
+            best_opt = .Some((oid, score))
+        }
+    }
+    best_opt
+}
+
+priv fn approx_steps(revs_left: u64) -> u64 {
+    if revs_left <= 1u64 {
+        return 0u64
+    }
+    let steps: u64 = 0u64
+    let v = revs_left
+    loop () {
+        if v <= 1u64 {
+            break
+        }
+        v = v / 2u64
+        steps += 1u64
+        continue()
+    }
+    steps
+}
+
+priv fn format_first_bad(c: bgit.object.Commit) -> str {
+    let hex = c.oid.to_hex()
+    "$hex is the first bad commit\ncommit $hex\nAuthor: ${c.author.name} <${c.author.email}>\nDate:   ${c.author.timestamp} ${c.author.tz}\n\n    ${c.subject()}\n"
+}
+
+priv fn checkout_detached_commit(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    target_oid: bgit.oid.Oid,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let old_oid_opt = r.resolve_ref("HEAD")?
+    let old_tree_opt: Option<bgit.oid.Oid> = match old_oid_opt {
+        .Some(h) => .Some(bgit.repo.peel_to_commit(mut store, h)?.tree)
+        .None => .None
+    }
+    let target_commit = bgit.repo.peel_to_commit(mut store, target_oid)?
+    bgit.worktree_ops.checkout_tree_transition(
+        r,
+        mut store,
+        old_tree_opt,
+        target_commit.tree,
+        false,
+        false,
+    )?
+    let committer = resolve_committer_best_effort(r)
+    let from_label = match r.read_head()? {
+        .Sym { ref_name } => {
+            if ref_name.starts_with("refs/heads/") {
+                ref_name[11..ref_name.len()].clone()
+            } else {
+                ref_name.clone()
+            }
+        }
+        .Detached { oid } => oid.to_hex()
+    }
+    bgit.refs.update_head_detached(
+        r,
+        old_oid_opt ?? bgit.oid.Oid.zero(),
+        target_commit.oid,
+        committer,
+        "checkout: moving from $from_label to ${target_commit.oid.to_hex()}",
+    )?
+}
+
+priv fn advance_bisect(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    cg_opt: Option<bgit.commit_graph.CommitGraph>,
+) -> AdvanceResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let (bad_opt, goods, skips) = read_bisect_refs(r)?
+    let .Some(bad_oid) = bad_opt else {
+        if goods.len() > 0u64 {
+            return .Waiting { msg: "status: waiting for bad commit, good commit(s) known\n" }
+        }
+        return .Waiting { msg: "status: waiting for both good and bad commits\n" }
+    }
+    if goods.len() == 0u64 {
+        return .Waiting { msg: "status: waiting for good commit(s), bad commit known\n" }
+    }
+
+    let (candidates, parents_map) = collect_bisect_dag(
+        mut store,
+        cg_opt,
+        bad_oid,
+        goods.view_of(),
+    )?
+    let n = candidates.len()
+    if n == 0u64 {
+        fail bgit.Error.Usage {
+            msg: "Some good revs are not ancestors of the bad rev. git bisect cannot work properly in this case.",
+        }
+    }
+    if n == 1u64 {
+        let first_bad = candidates[0]
+        let c = bgit.repo.peel_to_commit(mut store, first_bad)?
+        append_text_file(
+            bisect_log_path(r),
+            "# first bad commit: [${c.oid.to_hex()}] ${c.subject()}\n",
+        )?
+        return .Found {
+            msg: format_first_bad(c),
+            first_bad,
+        }
+    }
+
+    match pick_optimal_midpoint(candidates.view_of(), parents_map, bad_oid, skips) {
+        .None => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("There are only 'skip'ped commits left to test.\n")
+            out.push_str("The first bad commit could be any of:\n")
+            for oid in candidates {
+                out.push_str("${oid.to_hex()}\n")
+            }
+            out.push_str("We cannot bisect more!\n")
+            .OnlySkipped { msg: out.to_str() ?? "" }
+        }
+        .Some((mid_oid, score)) => {
+            checkout_detached_commit(r, mut store, mid_oid)?
+            write_file_atomic(bisect_expected_path(r), "${mid_oid.to_hex()}\n")?
+            let mid_commit = bgit.repo.peel_to_commit(mut store, mid_oid)?
+            let revs_left = if n > score { n - score - 1u64 } else { 0u64 }
+            let steps = approx_steps(revs_left + 1u64)
+            let msg = "Bisecting: $revs_left revisions left to test after this (roughly $steps steps)\n[${mid_commit.oid.to_hex()}] ${mid_commit.subject()}\n"
+            .NextStep { msg, next_oid: mid_oid }
+        }
+    }
+}
+
+priv fn advance_result_msg(res: AdvanceResult) -> str {
+    match res {
+        .Waiting { msg } => msg.clone()
+        .NextStep { msg, .. } => msg.clone()
+        .Found { msg, .. } => msg.clone()
+        .OnlySkipped { msg } => msg.clone()
+    }
+}
+
+priv fn run_start(
+    r: bgit.repo.Repo,
+    bad: Option<str>,
+    goods: Vec<str>,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+    let cg_opt = bgit.commit_graph.CommitGraph.open(r.objects_dir())
+    defer {
+        if move cg_opt is .Some(cg) {
+            bgit.commit_graph.CommitGraph.close(move cg)
+        }
+    }
+
+    let .Some(head_oid) = r.resolve_ref("HEAD")? else {
+        fail bgit.Error.Usage { msg: "cannot bisect on unborn HEAD" }
+    }
+
+    let start_label = match r.read_head()? {
+        .Sym { ref_name } => {
+            if ref_name.starts_with("refs/heads/") {
+                ref_name[11..ref_name.len()].clone()
+            } else {
+                ref_name.clone()
+            }
+        }
+        .Detached { .. } => head_oid.to_hex()
+    }
+
+    clear_bisect_refs(r)
+    remove_best_effort(bisect_expected_path(r))
+    if !path_exists(bisect_start_path(r)) {
+        write_file_atomic(bisect_start_path(r), "$start_label\n")?
+    }
+    write_file_atomic(bisect_names_path(r), "good\nbad\n")?
+    write_file_atomic(bisect_log_path(r), "git bisect start\n")?
+
+    if bad is .Some(b_spec) {
+        let b_oid = r.resolve_rev(mut store, b_spec)?
+        let b_commit = bgit.repo.peel_to_commit(mut store, b_oid)?
+        write_bisect_bad(r, b_commit)?
+    }
+    for g_spec in goods {
+        let g_oid = r.resolve_rev(mut store, g_spec)?
+        let g_commit = bgit.repo.peel_to_commit(mut store, g_oid)?
+        write_bisect_good(r, g_commit)?
+    }
+
+    let adv = advance_bisect(r, mut store, cg_opt)?
+    advance_result_msg(adv)
+}
+
+priv fn ensure_bisect_started(r: bgit.repo.Repo) needs { std.sys.Fs } fails { bgit.Error } {
+    if !path_exists(bisect_start_path(r)) {
+        fail bgit.Error.Usage { msg: "You need to start by \"git bisect start\"" }
+    }
+}
+
+priv fn run_bad(
+    r: bgit.repo.Repo,
+    rev: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    ensure_bisect_started(r)?
+    let store = r.object_store()
+    defer store.close()
+    let cg_opt = bgit.commit_graph.CommitGraph.open(r.objects_dir())
+    defer {
+        if move cg_opt is .Some(cg) {
+            bgit.commit_graph.CommitGraph.close(move cg)
+        }
+    }
+
+    let spec = rev ?? "HEAD"
+    let oid = r.resolve_rev(mut store, spec)?
+    let c = bgit.repo.peel_to_commit(mut store, oid)?
+    write_bisect_bad(r, c)?
+    let adv = advance_bisect(r, mut store, cg_opt)?
+    advance_result_msg(adv)
+}
+
+priv fn run_good(
+    r: bgit.repo.Repo,
+    revs: Vec<str>,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    ensure_bisect_started(r)?
+    let store = r.object_store()
+    defer store.close()
+    let cg_opt = bgit.commit_graph.CommitGraph.open(r.objects_dir())
+    defer {
+        if move cg_opt is .Some(cg) {
+            bgit.commit_graph.CommitGraph.close(move cg)
+        }
+    }
+
+    if revs.len() == 0u64 {
+        let oid = r.resolve_rev(mut store, "HEAD")?
+        let c = bgit.repo.peel_to_commit(mut store, oid)?
+        write_bisect_good(r, c)?
+    } else {
+        for spec in revs {
+            let oid = r.resolve_rev(mut store, spec)?
+            let c = bgit.repo.peel_to_commit(mut store, oid)?
+            write_bisect_good(r, c)?
+        }
+    }
+    let adv = advance_bisect(r, mut store, cg_opt)?
+    advance_result_msg(adv)
+}
+
+priv fn run_skip(
+    r: bgit.repo.Repo,
+    revs: Vec<str>,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    ensure_bisect_started(r)?
+    let store = r.object_store()
+    defer store.close()
+    let cg_opt = bgit.commit_graph.CommitGraph.open(r.objects_dir())
+    defer {
+        if move cg_opt is .Some(cg) {
+            bgit.commit_graph.CommitGraph.close(move cg)
+        }
+    }
+
+    if revs.len() == 0u64 {
+        let oid = r.resolve_rev(mut store, "HEAD")?
+        let c = bgit.repo.peel_to_commit(mut store, oid)?
+        write_bisect_skip(r, c)?
+    } else {
+        for spec in revs {
+            let oid = r.resolve_rev(mut store, spec)?
+            let c = bgit.repo.peel_to_commit(mut store, oid)?
+            write_bisect_skip(r, c)?
+        }
+    }
+    let adv = advance_bisect(r, mut store, cg_opt)?
+    advance_result_msg(adv)
+}
+
+priv fn run_reset(
+    r: bgit.repo.Repo,
+    commit: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let start_p = bisect_start_path(r)
+    if !path_exists(start_p) {
+        return "We are not bisecting.\n"
+    }
+
+    let target = match commit {
+        .Some(c) => c
+        .None => read_text_file(start_p)?.trim()
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    let old_oid_opt = r.resolve_ref("HEAD")?
+    let old_tree_opt: Option<bgit.oid.Oid> = match old_oid_opt {
+        .Some(h) => .Some(bgit.repo.peel_to_commit(mut store, h)?.tree)
+        .None => .None
+    }
+    let committer = resolve_committer_best_effort(r)
+
+    let branch_ref = "refs/heads/$target"
+    let out = match r.resolve_ref(branch_ref)? {
+        .Some(br_oid) => {
+            let target_commit = bgit.repo.peel_to_commit(mut store, br_oid)?
+            bgit.worktree_ops.checkout_tree_transition(
+                r,
+                mut store,
+                old_tree_opt,
+                target_commit.tree,
+                false,
+                false,
+            )?
+            bgit.refs.update_head_sym(
+                r,
+                branch_ref,
+                old_oid_opt ?? bgit.oid.Oid.zero(),
+                target_commit.oid,
+                committer,
+                "checkout: moving from bisect to $target",
+            )?
+            "Switched to branch '$target'\n"
+        }
+        .None => {
+            let target_oid = r.resolve_rev(mut store, target)?
+            let target_commit = bgit.repo.peel_to_commit(mut store, target_oid)?
+            bgit.worktree_ops.checkout_tree_transition(
+                r,
+                mut store,
+                old_tree_opt,
+                target_commit.tree,
+                false,
+                false,
+            )?
+            bgit.refs.update_head_detached(
+                r,
+                old_oid_opt ?? bgit.oid.Oid.zero(),
+                target_commit.oid,
+                committer,
+                "checkout: moving from bisect to ${target_commit.oid.to_hex()}",
+            )?
+            "HEAD is now at ${target_commit.oid.short(7)} ${target_commit.subject()}\n"
+        }
+    }
+
+    cleanup_all_bisect_state(r)
+    out
+}
+
+priv fn run_log(r: bgit.repo.Repo) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let log_p = bisect_log_path(r)
+    if !path_exists(log_p) {
+        fail bgit.Error.Usage { msg: "We are not bisecting." }
+    }
+    read_text_file(log_p)?
+}
+
+priv fn exec_bisect_cmd(
+    r: bgit.repo.Repo,
+    cmd_args: [str],
+) -> u8 needs { std.sys.Process } fails { bgit.Error } {
+    let argv: Vec<std.bytes.Bytes> = []
+    for a in cmd_args {
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a)))
+    }
+    let cmd = std.sys.RawCommand {
+        argv: move argv,
+        cwd: r.root.clone(),
+        env: .None,
+        raw_win_args: .None,
+    }
+    let exit = try {
+        std.sys.run_raw_inherit(cmd, std.sys.SpawnOptions {
+            stdin: .Inherit,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+    } catch {
+        e => fail bgit.Error.Usage { msg: "bisect run failed to execute command: $e" }
+    }
+    match exit {
+        .Code { code } => code
+        .Signal { number } => {
+            if number <= 127u8 { 128u8 + number } else { 255u8 }
+        }
+        .Unknown => 255u8
+    }
+}
+
+priv fn run_auto(
+    r: bgit.repo.Repo,
+    cmd_args: Vec<str>,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Error } {
+    ensure_bisect_started(r)?
+    if cmd_args.len() == 0u64 {
+        fail bgit.Error.Usage { msg: "usage: bgit bisect run <cmd> [<arg>...]" }
+    }
+
+    let store = r.object_store()
+    defer store.close()
+    let cg_opt = bgit.commit_graph.CommitGraph.open(r.objects_dir())
+    defer {
+        if move cg_opt is .Some(cg) {
+            bgit.commit_graph.CommitGraph.close(move cg)
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    loop () {
+        let .Some(cur_oid) = r.resolve_ref("HEAD")? else {
+            fail bgit.Error.Usage { msg: "cannot run bisect on unborn HEAD" }
+        }
+        let cur_commit = bgit.repo.peel_to_commit(mut store, cur_oid)?
+
+        let code = exec_bisect_cmd(r, cmd_args.view_of())?
+        if code >= 128u8 {
+            fail bgit.Error.Usage {
+                msg: "bisect run failed: exit status $code (aborting bisect run)",
+            }
+        }
+        if code == 0u8 {
+            write_bisect_good(r, cur_commit)?
+        } else if code == 125u8 {
+            write_bisect_skip(r, cur_commit)?
+        } else {
+            write_bisect_bad(r, cur_commit)?
+        }
+
+        let adv = advance_bisect(r, mut store, cg_opt)?
+        match adv {
+            .NextStep { msg, .. } => {
+                out.push_str(msg)
+                continue()
+            }
+            .Found { msg, .. } => {
+                out.push_str(msg)
+                out.push_str("bisect found first bad commit\n")
+                break
+            }
+            .OnlySkipped { msg } => {
+                out.push_str(msg)
+                break
+            }
+            .Waiting { msg } => {
+                out.push_str(msg)
+                break
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    opts: BisectOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Error } {
+    match opts.action {
+        .Start { bad, goods } => run_start(r, bad, goods)?
+        .Bad { rev } => run_bad(r, rev)?
+        .Good { revs } => run_good(r, revs)?
+        .Skip { revs } => run_skip(r, revs)?
+        .Reset { commit } => run_reset(r, commit)?
+        .Log => run_log(r)?
+        .Run { cmd } => run_auto(r, cmd)?
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+priv fn setup_bisect_repo(
+    root: str,
+) -> (bgit.repo.Repo, bgit.oid.Oid) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Env.TestControl,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+} fails { bgit.Error } {
+    let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+        target_dir: root.clone(),
+        bare: false,
+        initial_branch: .Some("main"),
+    })?
+    let r = bgit.repo.Repo.discover(root)?
+    std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada Lovelace")
+    std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000000 +0000")
+    std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada Lovelace")
+    std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0000")
+
+    try {
+        std.sys.write_text(std.path.join(root, "ver.txt"), "0\n")?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write ver: $e" }
+    }
+    bgit.add_cmd.run(r, root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: ["v0"],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    let c0 = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+    (r, c0)
+}
+
+priv fn commit_ver(
+    r: bgit.repo.Repo,
+    rel_path: str,
+    content: str,
+    msg: str,
+) -> bgit.oid.Oid needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+} fails { bgit.Error } {
+    try {
+        std.sys.write_text(std.path.join(r.root, rel_path), content)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write $rel_path: $e" }
+    }
+    bgit.add_cmd.run(r, r.root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: [msg.clone()],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+}
+
+test "bisect linear history finds exact first bad commit, logs, and resets to original branch" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, c0) = setup_bisect_repo("/repo_bisect_lin")?
+        let oids: Vec<bgit.oid.Oid> = [c0]
+        // Commits 0..7; bug introduced at commit 5 (ver >= 5 is bad)
+        for i in 1u64..8u64 {
+            let ci = commit_ver(r, "ver.txt", "$i\n", "v$i")?
+            oids.push(ci)
+        }
+        let target_bad = oids[5]
+
+        // Start bisect with bad=HEAD (v7) and good=c0 (v0)
+        let start_out = run(r, BisectOpts {
+            action: .Start {
+                bad: .Some("HEAD"),
+                goods: [c0.to_hex()],
+            },
+        })?
+        assert start_out.contains("Bisecting:")
+        assert std.sys.Fs.read_text("/repo_bisect_lin/.git/BISECT_START")?.trim() == "main"
+        assert std.sys.Fs.read_text("/repo_bisect_lin/.git/BISECT_NAMES")? == "good\nbad\n"
+        assert std.sys.Fs.exists("/repo_bisect_lin/.git/BISECT_EXPECTED_REV")?
+
+        // Drive binary search loop until first bad commit is found
+        let steps: u64 = 0u64
+        let final_out = ""
+        loop () {
+            steps += 1u64
+            assert steps <= 6u64
+            let ver_text = std.sys.Fs.read_text("/repo_bisect_lin/ver.txt")?.trim()
+            let ver = ver_text.parse_u64()?
+            let step_out = if ver >= 5u64 {
+                run(r, BisectOpts { action: .Bad { rev: .None } })?
+            } else {
+                run(r, BisectOpts { action: .Good { revs: [] } })?
+            }
+            if step_out.contains("is the first bad commit") {
+                final_out = step_out
+                break
+            }
+            continue()
+        }
+        assert final_out.starts_with("${target_bad.to_hex()} is the first bad commit\n")
+        assert final_out.contains("v5")
+        assert steps <= 4u64
+
+        // Check bisect log
+        let log_text = run(r, BisectOpts { action: .Log })?
+        assert log_text.contains("git bisect start")
+        assert log_text.contains("git bisect bad")
+        assert log_text.contains("git bisect good")
+        assert log_text.contains("# first bad commit: [${target_bad.to_hex()}] v5")
+
+        // Reset restores original branch 'main' at v7 and cleans up all BISECT_* files
+        let reset_out = run(r, BisectOpts { action: .Reset { commit: .None } })?
+        assert reset_out == "Switched to branch 'main'\n"
+        assert (r.current_branch()?) == .Some("main")
+        assert (r.resolve_ref("HEAD")?) == .Some(oids[7])
+        assert std.sys.Fs.read_text("/repo_bisect_lin/ver.txt")? == "7\n"
+        assert !std.sys.Fs.exists("/repo_bisect_lin/.git/BISECT_START")?
+        assert !std.sys.Fs.exists("/repo_bisect_lin/.git/BISECT_LOG")?
+        assert !std.sys.Fs.exists("/repo_bisect_lin/.git/BISECT_NAMES")?
+        assert !std.sys.Fs.exists("/repo_bisect_lin/.git/BISECT_EXPECTED_REV")?
+        assert !std.sys.Fs.exists("/repo_bisect_lin/.git/refs/bisect/bad")?
+    }
+}
+
+test "bisect merge DAG finds exact first bad commit on side branch" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, c0) = setup_bisect_repo("/repo_bisect_dag")?
+
+        // Create side branch with 3 commits; bug introduced in s2 ("buggy\n")
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .None,
+            create_branch: .Some("feat"),
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        let _ = commit_ver(r, "feat.txt", "ok1\n", "feat 1")?
+        let s2_bug = commit_ver(r, "feat.txt", "buggy\n", "feat 2 introduces bug")?
+        let _ = commit_ver(r, "feat.txt", "buggy\nmore\n", "feat 3")?
+
+        // Advance main cleanly and merge feat into main
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some("main"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        let _ = commit_ver(r, "main.txt", "m1\n", "main 1")?
+        let _ = bgit.merge_cmd.run(r, bgit.merge_cmd.MergeOpts {
+            target: .Some("feat"),
+            no_ff: true,
+            ff_only: false,
+            no_commit: false,
+            abort: false,
+            continue_merge: false,
+            message: .Some("merge feat"),
+        })?
+        let _ = commit_ver(r, "main.txt", "m2\n", "main 2")?
+
+        let _ = run(r, BisectOpts {
+            action: .Start { bad: .None, goods: [] },
+        })?
+        let _ = run(r, BisectOpts {
+            action: .Bad { rev: .Some("HEAD") },
+        })?
+        let _ = run(r, BisectOpts {
+            action: .Good { revs: [c0.to_hex()] },
+        })?
+
+        let found_out = ""
+        for _ in 0..8 {
+            let has_bug = try {
+                std.sys.Fs.read_text("/repo_bisect_dag/feat.txt")?.contains("buggy")
+            } catch {
+                _ => false
+            }
+            let out = if has_bug {
+                run(r, BisectOpts { action: .Bad { rev: .None } })?
+            } else {
+                run(r, BisectOpts { action: .Good { revs: [] } })?
+            }
+            if out.contains("is the first bad commit") {
+                found_out = out
+                break
+            }
+        }
+        assert found_out.starts_with("${s2_bug.to_hex()} is the first bad commit\n")
+        assert found_out.contains("feat 2 introduces bug")
+
+        let _ = run(r, BisectOpts { action: .Reset { commit: .None } })?
+        assert (r.current_branch()?) == .Some("main")
+    }
+}
+
+test "bisect skip avoids skipped commit and reports when only skipped commits remain" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, c0) = setup_bisect_repo("/repo_bisect_skip")?
+        let c1 = commit_ver(r, "ver.txt", "1\n", "v1")?
+        let c2 = commit_ver(r, "ver.txt", "2\n", "v2")?
+        let c3 = commit_ver(r, "ver.txt", "3\n", "v3")?
+
+        let _ = run(r, BisectOpts {
+            action: .Start {
+                bad: .Some(c3.to_hex()),
+                goods: [c0.to_hex()],
+            },
+        })?
+
+        let first_mid = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+        assert first_mid == c1 || first_mid == c2
+
+        // Skip the first midpoint -> should pick the other unskipped commit
+        let skip1 = run(r, BisectOpts { action: .Skip { revs: [] } })?
+        assert skip1.contains("Bisecting:")
+        let second_mid = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+        assert second_mid != first_mid && (second_mid == c1 || second_mid == c2)
+
+        // Skip the second midpoint too -> only skipped commits left!
+        let skip2 = run(r, BisectOpts { action: .Skip { revs: [] } })?
+        assert skip2.contains("There are only 'skip'ped commits left to test.")
+        assert skip2.contains(c1.to_hex())
+        assert skip2.contains(c2.to_hex())
+        assert skip2.contains(c3.to_hex())
+
+        let _ = run(r, BisectOpts { action: .Reset { commit: .None } })?
+        assert (r.current_branch()?) == .Some("main")
+    }
+}
+
+test "bisect edge cases: not-started errors, explicit reset target, and detached HEAD start" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, c0) = setup_bisect_repo("/repo_bisect_edge")?
+        let c1 = commit_ver(r, "ver.txt", "1\n", "v1")?
+        let c2 = commit_ver(r, "ver.txt", "2\n", "v2")?
+
+        // bad before start fails cleanly
+        let not_started = try {
+            let _ = run(r, BisectOpts { action: .Bad { rev: .None } })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("git bisect start")
+            _ => false
+        }
+        assert not_started
+
+        // reset when not bisecting is a clean no-op
+        let idle_reset = run(r, BisectOpts { action: .Reset { commit: .None } })?
+        assert idle_reset == "We are not bisecting.\n"
+
+        // Start from detached HEAD at c2
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some(c2.to_hex()),
+            create_branch: .None,
+            force_create: false,
+            detach: true,
+            force: false,
+        })?
+        let _ = run(r, BisectOpts {
+            action: .Start {
+                bad: .Some(c2.to_hex()),
+                goods: [c0.to_hex()],
+            },
+        })?
+        assert std.sys.Fs.read_text("/repo_bisect_edge/.git/BISECT_START")?.trim() == c2.to_hex()
+
+        // Explicit reset target checks out c1 detached and cleans up state
+        let reset_out = run(r, BisectOpts { action: .Reset { commit: .Some(c1.to_hex()) } })?
+        assert reset_out.contains("HEAD is now at ${c1.short(7)}")
+        assert (r.resolve_ref("HEAD")?) == .Some(c1)
+        assert !std.sys.Fs.exists("/repo_bisect_edge/.git/BISECT_START")?
+    }
+}

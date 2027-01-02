@@ -1,0 +1,912 @@
+namespace bgit.revert_cmd
+
+pub struct RevertOpts {
+    pub commits: Vec<str>
+    pub no_commit: bool
+    pub no_edit: bool
+    pub mainline: Option<u64>
+    pub continue_op: bool
+    pub abort_op: bool
+    pub skip_op: bool
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail bgit.Error.Io { msg: "read $path" }
+    }
+}
+
+priv fn write_file_atomic(path: str, text: str) needs { std.sys.Fs } fails { bgit.Error } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write $path: $e" }
+    }
+}
+
+priv fn remove_best_effort(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn first_line_subject(msg: str) -> str {
+    let nl = try { msg.find("\n")? } catch { _ => return msg.trim() }
+    msg[0..nl].trim()
+}
+
+priv fn branch_label(r: bgit.repo.Repo) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    match r.current_branch()? {
+        .Some(b) => b
+        .None => "detached HEAD"
+    }
+}
+
+priv fn has_unmerged_entries(entries: [bgit.index.IndexEntry]) -> bool {
+    for e in entries {
+        if e.stage != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_unmerged_paths(entries: [bgit.index.IndexEntry]) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for e in entries {
+        if e.stage != 0u8 && seen.insert(e.path.clone()) {
+            out.push(e.path.clone())
+        }
+    }
+    out.sort()
+    move out
+}
+
+priv fn cleanup_state(r: bgit.repo.Repo) needs { std.sys.Fs } {
+    remove_best_effort(std.path.join(r.git_dir, "REVERT_HEAD"))
+    remove_best_effort(std.path.join(r.git_dir, "MERGE_MSG"))
+    remove_best_effort(std.path.join(r.git_dir, "bgit-revert-todo"))
+    remove_best_effort(std.path.join(r.git_dir, "bgit-revert-mainline"))
+}
+
+priv fn read_todo(r: bgit.repo.Repo) -> Vec<bgit.oid.Oid> needs { std.sys.Fs } fails { bgit.Error } {
+    let todo_path = std.path.join(r.git_dir, "bgit-revert-todo")
+    if !path_exists(todo_path) {
+        return []
+    }
+    let text = read_text_file(todo_path)?
+    let out: Vec<bgit.oid.Oid> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(bgit.oid.Oid.from_hex(t)?)
+        }
+    }
+    move out
+}
+
+priv fn write_todo(
+    r: bgit.repo.Repo,
+    oids: [bgit.oid.Oid],
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let todo_path = std.path.join(r.git_dir, "bgit-revert-todo")
+    if oids.len() == 0 {
+        remove_best_effort(todo_path)
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(oids.len() * 41)
+    for o in oids {
+        buf.push_str(o.to_hex())
+        buf.push_byte(10u8)
+    }
+    write_file_atomic(todo_path, buf.to_str() ?? "")?
+}
+
+priv fn read_saved_mainline(r: bgit.repo.Repo) -> Option<u64> needs { std.sys.Fs } {
+    let path = std.path.join(r.git_dir, "bgit-revert-mainline")
+    if !path_exists(path) {
+        return .None
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let t = text.trim()
+    if t.is_empty() {
+        return .None
+    }
+    try { .Some(t.parse_u64()?) } catch { _ => .None }
+}
+
+priv fn write_saved_mainline(
+    r: bgit.repo.Repo,
+    mainline: Option<u64>,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let path = std.path.join(r.git_dir, "bgit-revert-mainline")
+    match mainline {
+        .Some(m) => write_file_atomic(path, "$m\n")?
+        .None => remove_best_effort(path)
+    }
+}
+
+priv fn format_revert_message(oid: bgit.oid.Oid, subject: str) -> str {
+    "Revert \"$subject\"\n\nThis reverts commit ${oid.to_hex()}.\n"
+}
+
+priv fn format_conflict_error(
+    rev_oid: bgit.oid.Oid,
+    subject: str,
+    conflicts: [str],
+) -> str {
+    let out = std.bytes.Bytes.new()
+    for p in conflicts {
+        out.push_str("CONFLICT: Merge conflict in $p\n")
+    }
+    out.push_str("could not revert ${rev_oid.short(7)}... $subject\n")
+    out.push_str("hint: After resolving the conflicts, mark them with 'bgit add <paths>', then run 'bgit revert --continue'.\n")
+    out.push_str("hint: To skip this commit, run 'bgit revert --skip'.\n")
+    out.push_str("hint: To abort and restore the previous state, run 'bgit revert --abort'.")
+    out.to_str() ?? "revert conflict"
+}
+
+priv fn resolve_parent_tree(
+    mut store: bgit.object.ObjectStore,
+    c: bgit.object.Commit,
+    mainline: Option<u64>,
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    if c.parents.len() > 1 {
+        let .Some(m) = mainline else {
+            fail bgit.Error.Usage {
+                msg: "commit ${c.oid.to_hex()} is a merge but no -m option was given",
+            }
+        }
+        if m < 1u64 || m > c.parents.len() {
+            fail bgit.Error.Usage {
+                msg: "commit ${c.oid.to_hex()} does not have parent $m",
+            }
+        }
+        let parent_commit = bgit.repo.peel_to_commit(mut store, c.parents[m - 1u64])?
+        return parent_commit.tree
+    }
+    if mainline.is_some() {
+        fail bgit.Error.Usage {
+            msg: "mainline was specified but commit ${c.oid.to_hex()} is not a merge",
+        }
+    }
+    if c.parents.len() == 1 {
+        let parent_commit = bgit.repo.peel_to_commit(mut store, c.parents[0])?
+        return parent_commit.tree
+    }
+    // Root commit (0 parents): revert against empty tree
+    let empty: Vec<u8> = []
+    store.write(.Tree, empty.view_of())?
+}
+
+priv fn restore_head_tree(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let .Some(head_oid) = r.resolve_ref("HEAD")? else {
+        fail bgit.Error.Usage { msg: "cannot restore worktree on unborn HEAD" }
+    }
+    let head_commit = bgit.repo.peel_to_commit(mut store, head_oid)?
+
+    let prev_entries = bgit.index.read_index(r.git_dir)?
+    let prev_unmerged = collect_unmerged_paths(prev_entries.view_of())
+
+    bgit.worktree_ops.checkout_tree_transition(
+        r,
+        mut store,
+        .Some(head_commit.tree),
+        head_commit.tree,
+        true,
+        true,
+    )?
+
+    if prev_unmerged.len() > 0 {
+        let head_flat = bgit.object.flatten_tree(mut store, head_commit.tree)?
+        for p in prev_unmerged {
+            if !head_flat.contains(p) {
+                bgit.worktree_ops.remove_worktree_file(r.root, p)
+            }
+        }
+    }
+}
+
+priv fn replay_reverts(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    oids: [bgit.oid.Oid],
+    no_commit: bool,
+    mainline: Option<u64>,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    for idx in 0..oids.len() {
+        let rev_oid = oids[idx]
+        let c = bgit.repo.peel_to_commit(mut store, rev_oid)?
+        let parent_tree = resolve_parent_tree(mut store, c, mainline)?
+
+        let .Some(head_oid) = r.resolve_ref("HEAD")? else {
+            fail bgit.Error.Usage { msg: "cannot revert onto unborn HEAD" }
+        }
+        let head_commit = bgit.repo.peel_to_commit(mut store, head_oid)?
+
+        let ours_tree = if no_commit && idx > 0 {
+            let parsed = bgit.index.read_index_full(r.git_dir)?
+            let (idx_tree, _) = bgit.index.build_tree_from_index(
+                mut store,
+                parsed.entries.view_of(),
+                parsed.cache_tree,
+            )?
+            idx_tree
+        } else {
+            head_commit.tree
+        }
+
+        let subject = c.subject()
+        let theirs_label = "parent of ${c.oid.short(7)} ($subject)"
+        let res = bgit.merge_engine.merge_trees_3way(
+            mut store,
+            .Some(c.tree),
+            ours_tree,
+            parent_tree,
+            "HEAD",
+            theirs_label,
+        )?
+        let (tree_opt, conflicts) = bgit.merge_engine.apply_merge_result(r, mut store, res)?
+
+        let revert_msg = format_revert_message(c.oid, subject)
+
+        match tree_opt {
+            .None => {
+                bgit.refs.write_orig_head(r, head_commit.oid)?
+                write_file_atomic(
+                    std.path.join(r.git_dir, "REVERT_HEAD"),
+                    "${c.oid.to_hex()}\n",
+                )?
+                write_file_atomic(std.path.join(r.git_dir, "MERGE_MSG"), revert_msg)?
+                let remaining: Vec<bgit.oid.Oid> = []
+                for k in (idx + 1)..oids.len() {
+                    remaining.push(oids[k])
+                }
+                write_todo(r, remaining.view_of())?
+                write_saved_mainline(r, mainline)?
+                fail bgit.Error.Usage {
+                    msg: format_conflict_error(c.oid, subject, conflicts.view_of()),
+                }
+            }
+            .Some(tree_oid) => {
+                if no_commit {
+                    continue
+                }
+                if tree_oid == head_commit.tree {
+                    fail bgit.Error.NothingToCommit {
+                        msg: "The previous revert is now empty, possibly due to conflict resolution.",
+                    }
+                }
+                let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+                let author = bgit.config.resolve_identity(cfg, false)?
+                let committer = bgit.config.resolve_identity(cfg, true)?
+                let parents: Vec<bgit.oid.Oid> = [head_commit.oid]
+                let commit_bytes = bgit.object.format_commit_bytes(
+                    tree_oid,
+                    parents.view_of(),
+                    author,
+                    committer,
+                    revert_msg,
+                )
+                let new_oid = store.write(.Commit, commit_bytes.view_of())?
+                let rev_subject = first_line_subject(revert_msg)
+                bgit.refs.update_head_commit(
+                    r,
+                    new_oid,
+                    .Some(head_commit.oid),
+                    committer,
+                    "revert: $rev_subject",
+                )?
+                let branch = branch_label(r)?
+                out.push_str("[$branch ${new_oid.short(7)}] $rev_subject\n")
+            }
+        }
+    }
+}
+
+priv fn run_abort(r: bgit.repo.Repo) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let rev_head_path = std.path.join(r.git_dir, "REVERT_HEAD")
+    if !path_exists(rev_head_path) {
+        fail bgit.Error.Usage { msg: "no revert in progress" }
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    restore_head_tree(r, mut store)?
+    cleanup_state(r)
+    ""
+}
+
+priv fn run_skip(
+    r: bgit.repo.Repo,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let rev_head_path = std.path.join(r.git_dir, "REVERT_HEAD")
+    if !path_exists(rev_head_path) {
+        fail bgit.Error.Usage { msg: "no revert in progress" }
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    restore_head_tree(r, mut store)?
+
+    let remaining = read_todo(r)?
+    let saved_mainline = read_saved_mainline(r)
+    cleanup_state(r)
+
+    let out = std.bytes.Bytes.new()
+    if remaining.len() > 0 {
+        replay_reverts(r, mut store, remaining.view_of(), false, saved_mainline, mut out)?
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_continue(
+    r: bgit.repo.Repo,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let rev_head_path = std.path.join(r.git_dir, "REVERT_HEAD")
+    if !path_exists(rev_head_path) {
+        fail bgit.Error.Usage { msg: "no revert in progress" }
+    }
+
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    if has_unmerged_entries(parsed.entries.view_of()) {
+        fail bgit.Error.Usage {
+            msg: "Committing is not possible because you have unmerged files. Resolve them, run 'bgit add', then run 'bgit revert --continue'.",
+        }
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    let rev_oid = bgit.oid.Oid.from_hex(read_text_file(rev_head_path)?.trim())?
+    let orig_rev = bgit.repo.peel_to_commit(mut store, rev_oid)?
+
+    let msg_path = std.path.join(r.git_dir, "MERGE_MSG")
+    let raw_msg = if path_exists(msg_path) {
+        read_text_file(msg_path)?
+    } else {
+        format_revert_message(orig_rev.oid, orig_rev.subject())
+    }
+    let msg = if raw_msg.is_empty() || raw_msg.ends_with("\n") {
+        raw_msg
+    } else {
+        "${raw_msg}\n"
+    }
+
+    let (tree_oid, new_ct) = bgit.index.build_tree_from_index(
+        mut store,
+        parsed.entries.view_of(),
+        parsed.cache_tree,
+    )?
+
+    let .Some(head_oid) = r.resolve_ref("HEAD")? else {
+        fail bgit.Error.Usage { msg: "cannot continue revert on unborn HEAD" }
+    }
+    let head_commit = bgit.repo.peel_to_commit(mut store, head_oid)?
+
+    if tree_oid == head_commit.tree {
+        fail bgit.Error.NothingToCommit {
+            msg: "The previous revert is now empty, possibly due to conflict resolution.",
+        }
+    }
+
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    let author = bgit.config.resolve_identity(cfg, false)?
+    let committer = bgit.config.resolve_identity(cfg, true)?
+    let parents: Vec<bgit.oid.Oid> = [head_commit.oid]
+    let commit_bytes = bgit.object.format_commit_bytes(
+        tree_oid,
+        parents.view_of(),
+        author,
+        committer,
+        msg,
+    )
+    let new_oid = store.write(.Commit, commit_bytes.view_of())?
+    let subject = first_line_subject(msg)
+    bgit.refs.update_head_commit(
+        r,
+        new_oid,
+        .Some(head_commit.oid),
+        committer,
+        "revert: $subject",
+    )?
+    bgit.index.write_index(r.git_dir, parsed.entries.view_of(), .Some(move new_ct))?
+
+    let out = std.bytes.Bytes.new()
+    let branch = branch_label(r)?
+    out.push_str("[$branch ${new_oid.short(7)}] $subject\n")
+
+    let remaining = read_todo(r)?
+    let saved_mainline = read_saved_mainline(r)
+    cleanup_state(r)
+
+    if remaining.len() > 0 {
+        replay_reverts(r, mut store, remaining.view_of(), false, saved_mainline, mut out)?
+    }
+    out.to_str() ?? ""
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    opts: RevertOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    let op_count: u64 = (if opts.abort_op { 1u64 } else { 0u64 })
+        + (if opts.continue_op { 1u64 } else { 0u64 })
+        + (if opts.skip_op { 1u64 } else { 0u64 })
+    if op_count > 1u64 {
+        fail bgit.Error.Usage {
+            msg: "options '--abort', '--continue', and '--skip' cannot be used together",
+        }
+    }
+    if opts.abort_op {
+        return run_abort(r)?
+    }
+    if opts.skip_op {
+        return run_skip(r)?
+    }
+    if opts.continue_op {
+        return run_continue(r)?
+    }
+    if opts.commits.len() == 0 {
+        fail bgit.Error.Usage {
+            msg: "usage: bgit revert [-n|--no-commit] [--no-edit] [-m <parent-number>] <commit>... | --continue | --skip | --abort",
+        }
+    }
+
+    if path_exists(std.path.join(r.git_dir, "REVERT_HEAD")) {
+        fail bgit.Error.Usage {
+            msg: "a revert is already in progress; run 'bgit revert --continue', 'bgit revert --skip', or 'bgit revert --abort'",
+        }
+    }
+    let idx_entries = bgit.index.read_index(r.git_dir)?
+    if has_unmerged_entries(idx_entries.view_of()) {
+        fail bgit.Error.Usage { msg: "you need to resolve your current index first" }
+    }
+
+    let store = r.object_store()
+    defer store.close()
+
+    let .Some(_) = r.resolve_ref("HEAD")? else {
+        fail bgit.Error.Usage { msg: "cannot revert onto unborn HEAD" }
+    }
+
+    let target_oids: Vec<bgit.oid.Oid> = []
+    for spec in opts.commits {
+        let oid = r.resolve_rev(mut store, spec)?
+        let c = bgit.repo.peel_to_commit(mut store, oid)?
+        let _ = resolve_parent_tree(mut store, c, opts.mainline)?
+        target_oids.push(c.oid)
+    }
+
+    let out = std.bytes.Bytes.new()
+    replay_reverts(r, mut store, target_oids.view_of(), opts.no_commit, opts.mainline, mut out)?
+    out.to_str() ?? ""
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+priv fn setup_revert_repo(
+    root: str,
+) -> (bgit.repo.Repo, bgit.oid.Oid) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Env.TestControl,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+} fails { bgit.Error } {
+    let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+        target_dir: root.clone(),
+        bare: false,
+        initial_branch: .Some("main"),
+    })?
+    let r = bgit.repo.Repo.discover(root)?
+    std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada Lovelace")
+    std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000000 +0000")
+    std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada Lovelace")
+    std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0000")
+
+    try {
+        std.sys.write_text(std.path.join(root, "base.txt"), "line1\nline2\nline3\n")?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write base: $e" }
+    }
+    bgit.add_cmd.run(r, root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: ["initial base"],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    let c0 = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+    (r, c0)
+}
+
+priv fn commit_file(
+    r: bgit.repo.Repo,
+    rel_path: str,
+    content: str,
+    msg: str,
+) -> bgit.oid.Oid needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+} fails { bgit.Error } {
+    try {
+        std.sys.write_text(std.path.join(r.root, rel_path), content)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write $rel_path: $e" }
+    }
+    bgit.add_cmd.run(r, r.root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: [msg.clone()],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+}
+
+test "revert clean single commit and multi-commit revert" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, _) = setup_revert_repo("/repo_rev_clean")?
+        let c1 = commit_file(r, "a.txt", "alpha\n", "add a.txt")?
+        let c2 = commit_file(r, "b.txt", "beta\n", "add b.txt")?
+        let c3 = commit_file(r, "c.txt", "gamma\n", "add c.txt")?
+
+        // Single commit revert (c2)
+        let out = run(r, RevertOpts {
+            commits: [c2.to_hex()],
+            no_commit: false,
+            no_edit: true,
+            mainline: .None,
+            continue_op: false,
+            abort_op: false,
+            skip_op: false,
+        })?
+        let h1 = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+        assert h1 != c3
+        assert out == "[main ${h1.short(7)}] Revert \"add b.txt\"\n"
+        assert !std.sys.Fs.exists("/repo_rev_clean/b.txt")?
+        assert std.sys.Fs.read_text("/repo_rev_clean/a.txt")? == "alpha\n"
+        assert std.sys.Fs.read_text("/repo_rev_clean/c.txt")? == "gamma\n"
+
+        let store = r.object_store()
+        defer store.close()
+        let rev_c = bgit.repo.peel_to_commit(mut store, h1)?
+        assert rev_c.parents.len() == 1 && rev_c.parents[0] == c3
+        assert rev_c.message == "Revert \"add b.txt\"\n\nThis reverts commit ${c2.to_hex()}.\n"
+
+        let head_log = std.sys.Fs.read_text("/repo_rev_clean/.git/logs/HEAD")?
+        assert head_log.contains("revert: Revert \"add b.txt\"")
+
+        // Multi-commit revert (c3 then c1)
+        let out2 = run(r, RevertOpts {
+            commits: [c3.to_hex(), c1.to_hex()],
+            no_commit: false,
+            no_edit: true,
+            mainline: .None,
+            continue_op: false,
+            abort_op: false,
+            skip_op: false,
+        })?
+        assert out2.contains("Revert \"add c.txt\"")
+        assert out2.contains("Revert \"add a.txt\"")
+        assert !std.sys.Fs.exists("/repo_rev_clean/c.txt")?
+        assert !std.sys.Fs.exists("/repo_rev_clean/a.txt")?
+        assert std.sys.Fs.read_text("/repo_rev_clean/base.txt")? == "line1\nline2\nline3\n"
+    }
+}
+
+test "revert --no-commit stages inverse changes without advancing HEAD" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, _) = setup_revert_repo("/repo_rev_nc")?
+        let c1 = commit_file(r, "f1.txt", "one\n", "add f1")?
+        let c2 = commit_file(r, "f2.txt", "two\n", "add f2")?
+
+        let out = run(r, RevertOpts {
+            commits: [c2.to_hex(), c1.to_hex()],
+            no_commit: true,
+            no_edit: true,
+            mainline: .None,
+            continue_op: false,
+            abort_op: false,
+            skip_op: false,
+        })?
+        assert out == ""
+        assert (r.resolve_ref("HEAD")?) == .Some(c2)
+        assert !std.sys.Fs.exists("/repo_rev_nc/f1.txt")?
+        assert !std.sys.Fs.exists("/repo_rev_nc/f2.txt")?
+        assert std.sys.Fs.read_text("/repo_rev_nc/base.txt")? == "line1\nline2\nline3\n"
+    }
+}
+
+test "revert merge commit requires -m and reverts against selected mainline parent" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, _) = setup_revert_repo("/repo_rev_merge")?
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .None,
+            create_branch: .Some("side"),
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        let side_oid = commit_file(r, "side.txt", "from side\n", "side work")?
+
+        let _ = bgit.switch_cmd.run(r, bgit.switch_cmd.SwitchOpts {
+            target: .Some("main"),
+            create_branch: .None,
+            force_create: false,
+            detach: false,
+            force: false,
+        })?
+        let main_oid = commit_file(r, "main.txt", "from main\n", "main work")?
+
+        // Create a merge commit with parents [main_oid, side_oid] containing both files
+        let _ = bgit.merge_cmd.run(r, bgit.merge_cmd.MergeOpts {
+            target: .Some("side"),
+            no_ff: true,
+            ff_only: false,
+            no_commit: false,
+            abort: false,
+            continue_merge: false,
+            message: .Some("merge side into main"),
+        })?
+        let merge_oid = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+        assert merge_oid != main_oid && merge_oid != side_oid
+        assert std.sys.Fs.read_text("/repo_rev_merge/side.txt")? == "from side\n"
+        assert std.sys.Fs.read_text("/repo_rev_merge/main.txt")? == "from main\n"
+
+        // Without -m -> fails cleanly
+        let no_m_err = try {
+            let _ = run(r, RevertOpts {
+                commits: [merge_oid.to_hex()],
+                no_commit: false,
+                no_edit: true,
+                mainline: .None,
+                continue_op: false,
+                abort_op: false,
+                skip_op: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("no -m option")
+            _ => false
+        }
+        assert no_m_err
+
+        // Out-of-range -m 3 -> fails cleanly
+        let bad_m_err = try {
+            let _ = run(r, RevertOpts {
+                commits: [merge_oid.to_hex()],
+                no_commit: false,
+                no_edit: true,
+                mainline: .Some(3u64),
+                continue_op: false,
+                abort_op: false,
+                skip_op: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("does not have parent 3")
+            _ => false
+        }
+        assert bad_m_err
+
+        // With -m 1 (keep main, undo side) -> removes side.txt, keeps main.txt
+        let out = run(r, RevertOpts {
+            commits: [merge_oid.to_hex()],
+            no_commit: false,
+            no_edit: true,
+            mainline: .Some(1u64),
+            continue_op: false,
+            abort_op: false,
+            skip_op: false,
+        })?
+        assert out.contains("Revert \"merge side into main\"")
+        assert !std.sys.Fs.exists("/repo_rev_merge/side.txt")?
+        assert std.sys.Fs.read_text("/repo_rev_merge/main.txt")? == "from main\n"
+    }
+}
+
+test "revert conflict supports --abort, --skip, and resolve + --continue" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, _) = setup_revert_repo("/repo_rev_conflict")?
+        let c1 = commit_file(r, "base.txt", "line1\nedit-1\nline3\n", "first edit")?
+        let c2 = commit_file(r, "extra.txt", "extra\n", "add extra")?
+        let c3 = commit_file(r, "base.txt", "line1\nedit-2\nline3\n", "second edit")?
+
+        // Reverting [c1, c2] on top of c3 conflicts on base.txt at c1, with c2 queued in todo
+        let got_conflict = try {
+            let _ = run(r, RevertOpts {
+                commits: [c1.to_hex(), c2.to_hex()],
+                no_commit: false,
+                no_edit: true,
+                mainline: .None,
+                continue_op: false,
+                abort_op: false,
+                skip_op: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("base.txt") && msg.contains("--continue") && msg.contains("--abort") && msg.contains("--skip")
+            _ => false
+        }
+        assert got_conflict
+        assert std.sys.Fs.exists("/repo_rev_conflict/.git/REVERT_HEAD")?
+        assert std.sys.Fs.read_text("/repo_rev_conflict/.git/REVERT_HEAD")?.trim() == c1.to_hex()
+        assert std.sys.Fs.exists("/repo_rev_conflict/.git/MERGE_MSG")?
+        assert std.sys.Fs.read_text("/repo_rev_conflict/.git/bgit-revert-todo")?.trim() == c2.to_hex()
+        assert (r.resolve_ref("ORIG_HEAD")?) == .Some(c3)
+
+        // 1. Test --abort restores c3 and cleans state
+        let abort_out = run(r, RevertOpts {
+            commits: [],
+            no_commit: false,
+            no_edit: true,
+            mainline: .None,
+            continue_op: false,
+            abort_op: true,
+            skip_op: false,
+        })?
+        assert abort_out == ""
+        assert (r.resolve_ref("HEAD")?) == .Some(c3)
+        assert std.sys.Fs.read_text("/repo_rev_conflict/base.txt")? == "line1\nedit-2\nline3\n"
+        assert !std.sys.Fs.exists("/repo_rev_conflict/.git/REVERT_HEAD")?
+        assert !std.sys.Fs.exists("/repo_rev_conflict/.git/bgit-revert-todo")?
+
+        // 2. Trigger conflict again, resolve, and --continue (replays c2)
+        let got_conflict2 = try {
+            let _ = run(r, RevertOpts {
+                commits: [c1.to_hex(), c2.to_hex()],
+                no_commit: false,
+                no_edit: true,
+                mainline: .None,
+                continue_op: false,
+                abort_op: false,
+                skip_op: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { .. } => true
+            _ => false
+        }
+        assert got_conflict2
+
+        std.sys.write_text("/repo_rev_conflict/base.txt", "line1\nresolved\nline3\n")?
+        bgit.add_cmd.run(r, "/repo_rev_conflict", bgit.add_cmd.AddOpts {
+            all: false,
+            update: false,
+            force: false,
+            paths: ["base.txt"],
+        })?
+        let cont_out = run(r, RevertOpts {
+            commits: [],
+            no_commit: false,
+            no_edit: true,
+            mainline: .None,
+            continue_op: true,
+            abort_op: false,
+            skip_op: false,
+        })?
+        assert cont_out.contains("Revert \"first edit\"")
+        assert cont_out.contains("Revert \"add extra\"")
+        assert std.sys.Fs.read_text("/repo_rev_conflict/base.txt")? == "line1\nresolved\nline3\n"
+        assert !std.sys.Fs.exists("/repo_rev_conflict/extra.txt")?
+        assert !std.sys.Fs.exists("/repo_rev_conflict/.git/REVERT_HEAD")?
+
+        // 3. Test --skip on a conflict skips conflicting commit and runs remaining todo
+        let c4 = commit_file(r, "d.txt", "delta\n", "add d")?
+        let got_conflict3 = try {
+            let _ = run(r, RevertOpts {
+                commits: [c1.to_hex(), c4.to_hex()],
+                no_commit: false,
+                no_edit: true,
+                mainline: .None,
+                continue_op: false,
+                abort_op: false,
+                skip_op: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { .. } => true
+            _ => false
+        }
+        assert got_conflict3
+
+        let skip_out = run(r, RevertOpts {
+            commits: [],
+            no_commit: false,
+            no_edit: true,
+            mainline: .None,
+            continue_op: false,
+            abort_op: false,
+            skip_op: true,
+        })?
+        assert skip_out.contains("Revert \"add d\"")
+        assert !std.sys.Fs.exists("/repo_rev_conflict/d.txt")?
+        assert std.sys.Fs.read_text("/repo_rev_conflict/base.txt")? == "line1\nresolved\nline3\n"
+        assert !std.sys.Fs.exists("/repo_rev_conflict/.git/REVERT_HEAD")?
+    }
+}
+
+test "revert root commit removes initial files against empty tree" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (r, c0) = setup_revert_repo("/repo_rev_root")?
+        let _ = commit_file(r, "later.txt", "keep me\n", "add later")?
+
+        let out = run(r, RevertOpts {
+            commits: [c0.to_hex()],
+            no_commit: false,
+            no_edit: true,
+            mainline: .None,
+            continue_op: false,
+            abort_op: false,
+            skip_op: false,
+        })?
+        assert out.contains("Revert \"initial base\"")
+        assert !std.sys.Fs.exists("/repo_rev_root/base.txt")?
+        assert std.sys.Fs.read_text("/repo_rev_root/later.txt")? == "keep me\n"
+    }
+}

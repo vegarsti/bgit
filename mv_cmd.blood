@@ -1,0 +1,611 @@
+namespace bgit.mv_cmd
+
+pub struct MvOpts {
+    pub force: bool
+    pub dry_run: bool
+    pub skip_errors: bool
+    pub sources: Vec<str>
+    pub dest: str
+}
+
+priv struct PlannedMove {
+    src_rel: str
+    dst_rel: str
+    is_dir: bool
+    tracked_children: Vec<str>
+}
+
+priv fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn is_under_dir(path: str, dir_rel: str) -> bool {
+    path.len() > dir_rel.len()
+        && path.starts_with(dir_rel)
+        && path.byte(dir_rel.len()) == 47u8
+}
+
+priv fn make_moved_entry(
+    root: str,
+    old_entry: bgit.index.IndexEntry,
+    new_rel: str,
+) -> bgit.index.IndexEntry needs { std.sys.Fs } {
+    let full = std.path.join(root, new_rel)
+    if lstat_opt(full) is .Some(st) {
+        let content_len: u64 = if old_entry.mode == 0o120000u32 {
+            old_entry.file_size.to_u64()
+        } else {
+            st.len
+        }
+        return bgit.worktree_ops.index_entry_from_stat(
+            new_rel,
+            old_entry.mode,
+            old_entry.oid,
+            st,
+            content_len,
+        )
+    }
+    let assume_valid: u16 = old_entry.flags & 0x8000u16
+    let name_len: u16 = if new_rel.len() < 4095 { new_rel.len().to_u16() } else { 4095u16 }
+    let stage_bits: u16 = (old_entry.stage.to_u16() & 3u16) << 12
+    bgit.index.IndexEntry {
+        ctime_s: old_entry.ctime_s,
+        ctime_ns: old_entry.ctime_ns,
+        mtime_s: old_entry.mtime_s,
+        mtime_ns: old_entry.mtime_ns,
+        dev: old_entry.dev,
+        ino: old_entry.ino,
+        mode: old_entry.mode,
+        uid: old_entry.uid,
+        gid: old_entry.gid,
+        file_size: old_entry.file_size,
+        oid: old_entry.oid,
+        flags: assume_valid | stage_bits | name_len,
+        stage: old_entry.stage,
+        path: new_rel.clone(),
+    }
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    cwd: str,
+    opts: MvOpts,
+) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    if opts.sources.len() == 0 || opts.dest.is_empty() {
+        fail bgit.Error.Usage { msg: "usage: bgit mv [-f] [-n] [-k] <source>... <destination>" }
+    }
+
+    let dest_rel = bgit.worktree_ops.normalize_pathspec(r.root, cwd, opts.dest)?
+    let dest_full = if dest_rel.is_empty() {
+        r.root.clone()
+    } else {
+        std.path.join(r.root, dest_rel)
+    }
+    let dest_st_opt = lstat_opt(dest_full)
+    let dest_is_dir = match dest_st_opt {
+        .Some(st) => st.kind == .Dir
+        .None => false
+    }
+
+    if opts.sources.len() > 1 && !dest_is_dir {
+        fail bgit.Error.Usage { msg: "destination '${opts.dest}' is not a directory" }
+    }
+    if opts.dest.ends_with("/") && !dest_is_dir {
+        fail bgit.Error.Usage { msg: "destination '${opts.dest}' is not a directory" }
+    }
+
+    let parsed = bgit.index.read_index_full(r.git_dir)?
+    let parsed_ct = move parsed.cache_tree
+
+    let stage0 = Map.new<str, bgit.index.IndexEntry>()
+    let other_entries: Vec<bgit.index.IndexEntry> = []
+    for e in move parsed.entries {
+        if e.stage == 0u8 {
+            stage0.insert(e.path.clone(), move e)
+        } else {
+            other_entries.push(move e)
+        }
+    }
+
+    // Collect sorted stage-0 paths for deterministic directory matching
+    let all_stage0_paths: Vec<str> = []
+    for k in stage0.keys_view() {
+        all_stage0_paths.push(k.clone())
+    }
+    all_stage0_paths.sort()
+
+    // Planning pass: validate all moves before modifying disk or index
+    let plans: Vec<PlannedMove> = []
+    let planned_dsts = Set.new<str>()
+
+    for raw_src in opts.sources {
+        let src_rel_res = try bgit.worktree_ops.normalize_pathspec(r.root, cwd, raw_src)
+        let src_rel = match move src_rel_res {
+            .Ok(s) => s
+            .Err(e) => {
+                if opts.skip_errors { continue }
+                fail e
+            }
+        }
+        if src_rel.is_empty() {
+            if opts.skip_errors { continue }
+            fail bgit.Error.Usage { msg: "cannot move repository root" }
+        }
+
+        let src_full = std.path.join(r.root, src_rel)
+        let src_st_opt = lstat_opt(src_full)
+        let .Some(src_st) = src_st_opt else {
+            if opts.skip_errors { continue }
+            fail bgit.Error.Usage { msg: "bad source, source=$src_rel, destination=${opts.dest}" }
+        }
+
+        let dst_rel = if dest_is_dir {
+            let base = try { std.path.file_name(src_rel)? } catch { _ => src_rel.clone() }
+            if dest_rel.is_empty() { base } else { "$dest_rel/$base" }
+        } else {
+            dest_rel.clone()
+        }
+
+        if src_rel == dst_rel {
+            if opts.skip_errors { continue }
+            fail bgit.Error.Usage { msg: "destination already exists, source=$src_rel, destination=$dst_rel" }
+        }
+
+        if planned_dsts.contains(dst_rel) {
+            if opts.skip_errors { continue }
+            fail bgit.Error.Usage { msg: "multiple sources target the same destination '$dst_rel'" }
+        }
+
+        let dst_full = std.path.join(r.root, dst_rel)
+        let dst_exists_st = lstat_opt(dst_full)
+
+        if src_st.kind == .Dir {
+            if is_under_dir(dst_rel, src_rel) {
+                if opts.skip_errors { continue }
+                fail bgit.Error.Usage { msg: "can not move directory into itself, source=$src_rel, destination=$dst_rel" }
+            }
+
+            let children: Vec<str> = []
+            for p in all_stage0_paths {
+                if is_under_dir(p, src_rel) {
+                    children.push(p.clone())
+                }
+            }
+            if children.len() == 0 {
+                if opts.skip_errors { continue }
+                fail bgit.Error.Usage { msg: "not under version control, source=$src_rel, destination=$dst_rel" }
+            }
+
+            if dst_exists_st is .Some(dst_st) {
+                if !opts.force {
+                    if opts.skip_errors { continue }
+                    fail bgit.Error.Usage { msg: "destination exists, source=$src_rel, destination=$dst_rel" }
+                }
+                if dst_st.kind == .Dir {
+                    let entries = try { std.sys.Fs.list(dst_full)? } catch { _ => [] }
+                    if entries.len() > 0 {
+                        if opts.skip_errors { continue }
+                        fail bgit.Error.Usage { msg: "destination directory '$dst_rel' is not empty" }
+                    }
+                }
+            }
+
+            let _ = planned_dsts.insert(dst_rel.clone())
+            plans.push(PlannedMove {
+                src_rel,
+                dst_rel,
+                is_dir: true,
+                tracked_children: move children,
+            })
+        } else {
+            if !stage0.contains(src_rel) {
+                if opts.skip_errors { continue }
+                fail bgit.Error.Usage { msg: "not under version control, source=$src_rel, destination=$dst_rel" }
+            }
+
+            if dst_exists_st is .Some(dst_st) {
+                if dst_st.kind == .Dir {
+                    if opts.skip_errors { continue }
+                    fail bgit.Error.Usage { msg: "destination '$dst_rel' is a directory" }
+                }
+                if !opts.force {
+                    if opts.skip_errors { continue }
+                    fail bgit.Error.Usage { msg: "destination exists, source=$src_rel, destination=$dst_rel" }
+                }
+            } else if stage0.contains(dst_rel) && !opts.force {
+                if opts.skip_errors { continue }
+                fail bgit.Error.Usage { msg: "destination exists in index, source=$src_rel, destination=$dst_rel" }
+            }
+
+            let _ = planned_dsts.insert(dst_rel.clone())
+            plans.push(PlannedMove {
+                src_rel,
+                dst_rel,
+                is_dir: false,
+                tracked_children: [],
+            })
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    if opts.dry_run {
+        for plan in plans {
+            out.push_str("Checking rename of '${plan.src_rel}' to '${plan.dst_rel}'\n")
+            out.push_str("Renaming ${plan.src_rel} to ${plan.dst_rel}\n")
+        }
+        return out.to_str() ?? ""
+    }
+
+    if plans.len() == 0 {
+        return ""
+    }
+
+    let changed_paths: Vec<str> = []
+
+    for plan in plans {
+        let src_full = std.path.join(r.root, plan.src_rel)
+        let dst_full = std.path.join(r.root, plan.dst_rel)
+
+        let parent = std.path.parent(dst_full) ?? ""
+        if !parent.is_empty() && parent != "/" {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail bgit.Error.Io { msg: "mkdir $parent: $e" }
+            }
+        }
+
+        if opts.force {
+            if lstat_opt(dst_full) is .Some(dst_st) {
+                if dst_st.kind == .Dir {
+                    try {
+                        std.sys.Fs.remove(dst_full)?
+                    } catch {
+                        e => fail bgit.Error.Io { msg: "remove $dst_full: $e" }
+                    }
+                } else {
+                    try {
+                        std.sys.Fs.remove(dst_full)?
+                    } catch {
+                        e => fail bgit.Error.Io { msg: "remove $dst_full: $e" }
+                    }
+                }
+            }
+        }
+
+        try {
+            std.sys.Fs.rename(src_full, dst_full)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "renaming '${plan.src_rel}' to '${plan.dst_rel}': $e" }
+        }
+
+        if plan.is_dir {
+            for old_path in plan.tracked_children {
+                let suffix = old_path[plan.src_rel.len()..old_path.len()].clone()
+                let new_path = "${plan.dst_rel}$suffix"
+                if stage0.remove(old_path) is .Some(old_entry) {
+                    let updated = make_moved_entry(r.root, old_entry, new_path)
+                    stage0.insert(new_path.clone(), move updated)
+                    changed_paths.push(old_path.clone())
+                    changed_paths.push(move new_path)
+                }
+            }
+        } else {
+            if stage0.remove(plan.src_rel) is .Some(old_entry) {
+                let updated = make_moved_entry(r.root, old_entry, plan.dst_rel)
+                stage0.insert(plan.dst_rel.clone(), move updated)
+                changed_paths.push(plan.src_rel.clone())
+                changed_paths.push(plan.dst_rel.clone())
+            }
+        }
+    }
+
+    let new_entries = Vec.with_capacity<bgit.index.IndexEntry>(stage0.len() + other_entries.len())
+    let pairs = std.Map.into_entries(move stage0)
+    for pair in move pairs {
+        let (_, e) = move pair
+        new_entries.push(move e)
+    }
+    for e in move other_entries {
+        new_entries.push(move e)
+    }
+    bgit.index.sort_index_entries(mut new_entries)
+
+    let new_ct: Option<bgit.index.CacheTree> = match parsed_ct {
+        .Some(ct) => .Some(bgit.index.invalidate_cache_tree(ct, changed_paths.view_of()))
+        .None => .None
+    }
+    bgit.index.write_index(r.git_dir, new_entries.view_of(), new_ct)?
+    ""
+}
+
+priv fn setup_mv_test_repo(
+    root: str,
+) -> bgit.repo.Repo needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { bgit.Error } {
+    let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+        target_dir: root.clone(),
+        bare: false,
+        initial_branch: .Some("main"),
+    })?
+    let r = bgit.repo.Repo.discover(root)?
+    std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada")
+    std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000000 +0000")
+    std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada")
+    std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0000")
+
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(root, "src/sub"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "dest_dir"))?
+        std.sys.write_text(std.path.join(root, "a.txt"), "alpha\n")?
+        std.sys.write_text(std.path.join(root, "b.txt"), "beta\n")?
+        std.sys.write_text(std.path.join(root, "src/one.txt"), "one\n")?
+        std.sys.write_text(std.path.join(root, "src/sub/two.txt"), "two\n")?
+    } catch {
+        e => fail bgit.Error.Io { msg: "setup: $e" }
+    }
+
+    bgit.add_cmd.run(r, root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: ["initial"],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    r
+}
+
+priv fn index_paths(git_dir: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Error } {
+    let entries = bgit.index.read_index(git_dir)?
+    let out: Vec<str> = []
+    for e in entries {
+        out.push(e.path.clone())
+    }
+    move out
+}
+
+test "mv single tracked file creates parent dirs and updates index" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let r = setup_mv_test_repo("/repo")?
+
+        let out = run(r, "/repo", MvOpts {
+            force: false,
+            dry_run: false,
+            skip_errors: false,
+            sources: ["a.txt"],
+            dest: "nested/dir/renamed.txt",
+        })?
+        assert out == ""
+        assert !std.sys.Fs.exists("/repo/a.txt")?
+        assert std.sys.Fs.read_text("/repo/nested/dir/renamed.txt")? == "alpha\n"
+
+        let paths = index_paths(r.git_dir)?
+        assert !paths.contains("a.txt")
+        assert paths.contains("nested/dir/renamed.txt")
+        assert paths.contains("b.txt")
+    }
+}
+
+test "mv multiple tracked files into existing directory" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let r = setup_mv_test_repo("/repo")?
+
+        let _ = run(r, "/repo", MvOpts {
+            force: false,
+            dry_run: false,
+            skip_errors: false,
+            sources: ["a.txt", "b.txt"],
+            dest: "dest_dir",
+        })?
+        assert !std.sys.Fs.exists("/repo/a.txt")?
+        assert !std.sys.Fs.exists("/repo/b.txt")?
+        assert std.sys.Fs.read_text("/repo/dest_dir/a.txt")? == "alpha\n"
+        assert std.sys.Fs.read_text("/repo/dest_dir/b.txt")? == "beta\n"
+
+        let paths = index_paths(r.git_dir)?
+        assert !paths.contains("a.txt")
+        assert !paths.contains("b.txt")
+        assert paths.contains("dest_dir/a.txt")
+        assert paths.contains("dest_dir/b.txt")
+    }
+}
+
+test "mv tracked directory renames on disk and updates all child index entries" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let r = setup_mv_test_repo("/repo")?
+
+        // Move directory to a new path
+        let _ = run(r, "/repo", MvOpts {
+            force: false,
+            dry_run: false,
+            skip_errors: false,
+            sources: ["src"],
+            dest: "lib",
+        })?
+        assert !std.sys.Fs.exists("/repo/src")?
+        assert std.sys.Fs.read_text("/repo/lib/one.txt")? == "one\n"
+        assert std.sys.Fs.read_text("/repo/lib/sub/two.txt")? == "two\n"
+
+        let paths = index_paths(r.git_dir)?
+        assert !paths.contains("src/one.txt")
+        assert !paths.contains("src/sub/two.txt")
+        assert paths.contains("lib/one.txt")
+        assert paths.contains("lib/sub/two.txt")
+
+        // Move directory into an existing directory
+        let _ = run(r, "/repo", MvOpts {
+            force: false,
+            dry_run: false,
+            skip_errors: false,
+            sources: ["lib"],
+            dest: "dest_dir",
+        })?
+        assert !std.sys.Fs.exists("/repo/lib")?
+        assert std.sys.Fs.read_text("/repo/dest_dir/lib/one.txt")? == "one\n"
+        assert std.sys.Fs.read_text("/repo/dest_dir/lib/sub/two.txt")? == "two\n"
+
+        let paths2 = index_paths(r.git_dir)?
+        assert !paths2.contains("lib/one.txt")
+        assert !paths2.contains("lib/sub/two.txt")
+        assert paths2.contains("dest_dir/lib/one.txt")
+        assert paths2.contains("dest_dir/lib/sub/two.txt")
+    }
+}
+
+test "mv overwrite rejection and force flag" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let r = setup_mv_test_repo("/repo")?
+
+        let rejected = try {
+            let _ = run(r, "/repo", MvOpts {
+                force: false,
+                dry_run: false,
+                skip_errors: false,
+                sources: ["a.txt"],
+                dest: "b.txt",
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("destination exists")
+            _ => false
+        }
+        assert rejected
+        assert std.sys.Fs.read_text("/repo/a.txt")? == "alpha\n"
+        assert std.sys.Fs.read_text("/repo/b.txt")? == "beta\n"
+
+        // With -f, overwrites b.txt on disk and in index
+        let _ = run(r, "/repo", MvOpts {
+            force: true,
+            dry_run: false,
+            skip_errors: false,
+            sources: ["a.txt"],
+            dest: "b.txt",
+        })?
+        assert !std.sys.Fs.exists("/repo/a.txt")?
+        assert std.sys.Fs.read_text("/repo/b.txt")? == "alpha\n"
+        let paths = index_paths(r.git_dir)?
+        assert !paths.contains("a.txt")
+        assert paths.contains("b.txt")
+    }
+}
+
+test "mv dry-run prints expected messages without modifying disk or index" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let r = setup_mv_test_repo("/repo")?
+
+        let out = run(r, "/repo", MvOpts {
+            force: false,
+            dry_run: true,
+            skip_errors: false,
+            sources: ["a.txt"],
+            dest: "moved.txt",
+        })?
+        assert out == "Checking rename of 'a.txt' to 'moved.txt'\nRenaming a.txt to moved.txt\n"
+        assert std.sys.Fs.exists("/repo/a.txt")?
+        assert !std.sys.Fs.exists("/repo/moved.txt")?
+        let paths = index_paths(r.git_dir)?
+        assert paths.contains("a.txt")
+        assert !paths.contains("moved.txt")
+    }
+}
+
+test "mv untracked source fails without -k and skips cleanly with -k" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let r = setup_mv_test_repo("/repo")?
+        std.sys.write_text("/repo/untracked.txt", "loose\n")?
+
+        let failed = try {
+            let _ = run(r, "/repo", MvOpts {
+                force: false,
+                dry_run: false,
+                skip_errors: false,
+                sources: ["untracked.txt"],
+                dest: "dest_dir",
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("not under version control")
+            _ => false
+        }
+        assert failed
+
+        // With -k, skips untracked and missing sources while moving tracked source
+        let _ = run(r, "/repo", MvOpts {
+            force: false,
+            dry_run: false,
+            skip_errors: true,
+            sources: ["untracked.txt", "nonexistent.txt", "a.txt"],
+            dest: "dest_dir",
+        })?
+        assert std.sys.Fs.exists("/repo/untracked.txt")?
+        assert !std.sys.Fs.exists("/repo/a.txt")?
+        assert std.sys.Fs.read_text("/repo/dest_dir/a.txt")? == "alpha\n"
+        let paths = index_paths(r.git_dir)?
+        assert !paths.contains("a.txt")
+        assert paths.contains("dest_dir/a.txt")
+    }
+}
+
+test "mv subdirectory cwd, directory-into-self rejection, and multi-source non-dir rejection" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let r = setup_mv_test_repo("/repo")?
+
+        // Move file using relative paths from subdirectory cwd
+        let _ = run(r, "/repo/src", MvOpts {
+            force: false,
+            dry_run: false,
+            skip_errors: false,
+            sources: ["one.txt"],
+            dest: "sub/one_moved.txt",
+        })?
+        assert !std.sys.Fs.exists("/repo/src/one.txt")?
+        assert std.sys.Fs.read_text("/repo/src/sub/one_moved.txt")? == "one\n"
+        let paths = index_paths(r.git_dir)?
+        assert !paths.contains("src/one.txt")
+        assert paths.contains("src/sub/one_moved.txt")
+
+        // Moving directory into itself is rejected
+        let self_err = try {
+            let _ = run(r, "/repo", MvOpts {
+                force: false,
+                dry_run: false,
+                skip_errors: false,
+                sources: ["src"],
+                dest: "src/sub",
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("into itself")
+            _ => false
+        }
+        assert self_err
+
+        // Multiple sources targeting a non-directory is rejected
+        let nondir_err = try {
+            let _ = run(r, "/repo", MvOpts {
+                force: false,
+                dry_run: false,
+                skip_errors: false,
+                sources: ["a.txt", "b.txt"],
+                dest: "not_a_dir.txt",
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("not a directory")
+            _ => false
+        }
+        assert nondir_err
+    }
+}

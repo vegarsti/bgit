@@ -1,0 +1,1066 @@
+namespace bgit.worktree_cmd
+
+pub struct WorktreeInfo {
+    pub path: str
+    pub admin_dir: str
+    pub name: str
+    pub is_main: bool
+    pub is_bare: bool
+    pub head_oid: Option<bgit.oid.Oid>
+    pub branch: Option<str>
+    pub detached: bool
+    pub locked: bool
+    pub lock_reason: Option<str>
+    pub prunable: bool
+    pub prunable_reason: Option<str>
+}
+
+pub enum WorktreeAction {
+    List { porcelain: bool }
+    Add {
+        path: str
+        commit_ish: Option<str>
+        new_branch: Option<str>
+        force_branch: bool
+        detach: bool
+        force: bool
+    }
+    Remove {
+        worktree: str
+        force: bool
+    }
+    Prune {
+        dry_run: bool
+        verbose: bool
+    }
+    Lock {
+        worktree: str
+        reason: Option<str>
+    }
+    Unlock {
+        worktree: str
+    }
+}
+
+priv fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn resolve_committer_best_effort(
+    r: bgit.repo.Repo,
+) -> bgit.object.Identity needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    try {
+        bgit.config.resolve_identity(cfg, true)?
+    } catch {
+        _ => {
+            let now = std.sys.Clock.wall()
+            let ts: i64 = now.ns / 1_000_000_000i64
+            let off: i64 = try { std.sys.Clock.zone_offset(now)? } catch { _ => 0i64 }
+            let name = (cfg.get("user.name") ?? "").trim()
+            let email = (cfg.get("user.email") ?? "").trim()
+            bgit.object.Identity {
+                name: if name.is_empty() { "bgit" } else { name },
+                email: if email.is_empty() { "bgit@localhost" } else { email },
+                timestamp: ts,
+                tz: bgit.config.format_tz_offset(off),
+            }
+        }
+    }
+}
+
+priv fn read_head_info(
+    wt_repo: bgit.repo.Repo,
+) -> (Option<bgit.oid.Oid>, Option<str>, bool) needs { std.sys.Fs } {
+    let head_res = try wt_repo.read_head()
+    match move head_res {
+        .Ok(h) => match h {
+            .Sym { ref_name } => {
+                let oid = try { wt_repo.resolve_ref("HEAD")? } catch { _ => .None }
+                (oid, .Some(ref_name), false)
+            }
+            .Detached { oid } => (.Some(oid), .None, true)
+        }
+        .Err(_) => (.None, .None, false)
+    }
+}
+
+priv fn main_worktree_info(r: bgit.repo.Repo) -> WorktreeInfo needs { std.sys.Fs } {
+    let norm_common = std.path.normalize(r.common_dir)
+    let base = try { std.path.file_name(norm_common)? } catch { _ => "" }
+    let is_bare = base != ".git"
+    let wt_path = if is_bare {
+        norm_common.clone()
+    } else {
+        try { std.path.parent(norm_common)? } catch { _ => norm_common.clone() }
+    }
+    let main_repo = bgit.repo.Repo {
+        root: wt_path.clone(),
+        git_dir: norm_common.clone(),
+        common_dir: norm_common.clone(),
+    }
+    let (head_oid, branch, detached) = read_head_info(main_repo)
+    WorktreeInfo {
+        path: wt_path,
+        admin_dir: norm_common,
+        name: "",
+        is_main: true,
+        is_bare,
+        head_oid,
+        branch,
+        detached,
+        locked: false,
+        lock_reason: .None,
+        prunable: false,
+        prunable_reason: .None,
+    }
+}
+
+priv fn linked_worktree_info(
+    common_dir: str,
+    admin_dir: str,
+    name: str,
+) -> WorktreeInfo needs { std.sys.Fs } {
+    let gitdir_file = std.path.join(admin_dir, "gitdir")
+    let gitdir_text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(gitdir_file)?)
+    } catch {
+        _ => .None
+    }
+
+    let wt_path = ""
+    let prunable = false
+    let prunable_reason: Option<str> = .None
+
+    match gitdir_text_opt {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                prunable = true
+                prunable_reason = .Some("invalid gitdir file")
+            } else {
+                let target_gitdir = if trimmed.starts_with("/") {
+                    std.path.normalize(trimmed)
+                } else {
+                    std.path.normalize(std.path.join(admin_dir, trimmed))
+                }
+                let leaf = try { std.path.file_name(target_gitdir)? } catch { _ => "" }
+                wt_path = if leaf == ".git" {
+                    try { std.path.parent(target_gitdir)? } catch { _ => target_gitdir.clone() }
+                } else {
+                    target_gitdir.clone()
+                }
+                let target_exists = lstat_opt(target_gitdir).is_some()
+                let wt_exists = lstat_opt(wt_path).is_some()
+                if !target_exists || !wt_exists {
+                    prunable = true
+                    prunable_reason = .Some("gitdir file points to non-existent location")
+                }
+            }
+        }
+        .None => {
+            prunable = true
+            prunable_reason = .Some("missing gitdir file")
+        }
+    }
+
+    let locked_file = std.path.join(admin_dir, "locked")
+    let locked = lstat_opt(locked_file).is_some()
+    let lock_reason: Option<str> = if locked {
+        let txt = try { std.sys.Fs.read_text(locked_file)? } catch { _ => "" }
+        let t = txt.trim()
+        if t.is_empty() { .None } else { .Some(t) }
+    } else {
+        .None
+    }
+
+    let wt_repo = bgit.repo.Repo {
+        root: wt_path.clone(),
+        git_dir: admin_dir.clone(),
+        common_dir: common_dir.clone(),
+    }
+    let (head_oid, branch, detached) = read_head_info(wt_repo)
+
+    WorktreeInfo {
+        path: wt_path,
+        admin_dir: admin_dir.clone(),
+        name: name.clone(),
+        is_main: false,
+        is_bare: false,
+        head_oid,
+        branch,
+        detached,
+        locked,
+        lock_reason,
+        prunable,
+        prunable_reason,
+    }
+}
+
+/// List the main worktree and all linked worktrees under `<common_dir>/worktrees/*`.
+pub fn list_worktrees(r: bgit.repo.Repo) -> Vec<WorktreeInfo> needs { std.sys.Fs } fails { bgit.Error } {
+    let out: Vec<WorktreeInfo> = []
+    out.push(main_worktree_info(r))
+
+    let wt_root = std.path.join(r.common_dir, "worktrees")
+    if lstat_opt(wt_root) is .Some(st) && st.kind == .Dir {
+        let entries = try {
+            std.sys.Fs.list(wt_root)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "list $wt_root: $e" }
+        }
+        let names: Vec<str> = []
+        for e in entries {
+            if e.kind == .Dir {
+                names.push(e.name.clone())
+            }
+        }
+        names.sort()
+        for name in names {
+            let admin_dir = std.path.join(wt_root, name)
+            out.push(linked_worktree_info(r.common_dir, admin_dir, name))
+        }
+    }
+    move out
+}
+
+priv fn run_list(r: bgit.repo.Repo, porcelain: bool) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let wts = list_worktrees(r)?
+    let out = std.bytes.Bytes.new()
+
+    if porcelain {
+        for wt in wts {
+            out.push_str("worktree ${wt.path}\n")
+            if wt.is_bare {
+                out.push_str("bare\n\n")
+                continue
+            }
+            let head_hex = match wt.head_oid {
+                .Some(o) => o.to_hex()
+                .None => bgit.oid.Oid.zero().to_hex()
+            }
+            out.push_str("HEAD $head_hex\n")
+            if wt.branch is .Some(br) {
+                out.push_str("branch $br\n")
+            } else {
+                out.push_str("detached\n")
+            }
+            if wt.locked {
+                match wt.lock_reason {
+                    .Some(reason) => out.push_str("locked $reason\n")
+                    .None => out.push_str("locked\n")
+                }
+            }
+            if wt.prunable {
+                match wt.prunable_reason {
+                    .Some(reason) => out.push_str("prunable $reason\n")
+                    .None => out.push_str("prunable\n")
+                }
+            }
+            out.push_str("\n")
+        }
+        return out.to_str() ?? ""
+    }
+
+    let max_path_len: u64 = 0
+    for wt in wts {
+        if wt.path.len() > max_path_len {
+            max_path_len = wt.path.len()
+        }
+    }
+
+    for wt in wts {
+        out.push_str(wt.path)
+        let pad = (max_path_len - wt.path.len()) + 2
+        for _ in 0..pad {
+            out.push_byte(32u8)
+        }
+        if wt.is_bare {
+            out.push_str("(bare)\n")
+            continue
+        }
+        let short_oid = match wt.head_oid {
+            .Some(o) => o.short(7)
+            .None => "0000000"
+        }
+        out.push_str(short_oid)
+        out.push_byte(32u8)
+        if wt.branch is .Some(br) {
+            let short_br = if br.starts_with("refs/heads/") {
+                br[11..br.len()].clone()
+            } else {
+                br.clone()
+            }
+            out.push_str("[$short_br]")
+        } else {
+            out.push_str("(detached HEAD)")
+        }
+        if wt.locked {
+            out.push_str(" locked")
+        }
+        if wt.prunable {
+            out.push_str(" prunable")
+        }
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_branch_in_worktrees(wts: [WorktreeInfo], full_ref: str) -> Option<str> {
+    for wt in wts {
+        if wt.prunable { continue }
+        if wt.branch is .Some(br) && br == full_ref {
+            return .Some(wt.path.clone())
+        }
+    }
+    .None
+}
+
+priv fn allocate_admin_name(common_dir: str, abs_path: str) -> str needs { std.sys.Fs } {
+    let raw_base = try { std.path.file_name(abs_path)? } catch { _ => "worktree" }
+    let base = if raw_base.is_empty() || raw_base == "." || raw_base == ".." {
+        "worktree"
+    } else {
+        raw_base
+    }
+    let wt_root = std.path.join(common_dir, "worktrees")
+    let cand = base.clone()
+    let idx: u64 = 1
+    loop () {
+        let admin_path = std.path.join(wt_root, cand)
+        if lstat_opt(admin_path).is_none() {
+            return cand
+        }
+        cand = "${base}${idx}"
+        idx = idx + 1
+        continue()
+    }
+}
+
+priv fn resolve_abs_path(cwd: str, raw: str) -> str {
+    let joined = if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        std.path.join(cwd, raw)
+    }
+    std.path.normalize(joined)
+}
+
+priv fn checkout_fresh_worktree(
+    mut store: bgit.object.ObjectStore,
+    wt_root: str,
+    admin_dir: str,
+    tree_oid: bgit.oid.Oid,
+) needs { std.sys.Fs } fails { bgit.Error } {
+    let flat = bgit.object.flatten_tree(mut store, tree_oid)?
+    let paths: Vec<str> = []
+    for k in flat.keys_view() {
+        paths.push(k.clone())
+    }
+    paths.sort()
+
+    let entries = Vec.with_capacity<bgit.index.IndexEntry>(paths.len())
+    for rel_path in paths {
+        let .Some(fe) = flat.lookup(rel_path) else { continue }
+        let data: Vec<u8> = if fe.mode == 0o160000u32 {
+            []
+        } else {
+            store.read(fe.oid)?.data
+        }
+        let st = bgit.worktree_ops.write_worktree_entry(wt_root, rel_path, fe.mode, data.view_of())?
+        let ie = bgit.worktree_ops.index_entry_from_stat(rel_path, fe.mode, fe.oid, st, data.len())
+        entries.push(move ie)
+    }
+    bgit.index.sort_index_entries(mut entries)
+    bgit.index.write_index(admin_dir, entries.view_of(), .None)?
+}
+
+priv fn run_add(
+    r: bgit.repo.Repo,
+    cwd: str,
+    path: str,
+    commit_ish: Option<str>,
+    new_branch: Option<str>,
+    force_branch: bool,
+    detach: bool,
+    force: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Error } {
+    if path.is_empty() {
+        fail bgit.Error.Usage { msg: "usage: bgit worktree add [-b <branch>] [-B <branch>] [-d] [-f] <path> [<commit-ish>]" }
+    }
+    if new_branch.is_some() && detach {
+        fail bgit.Error.Usage { msg: "options '-b'/'-B' and '--detach' cannot be used together" }
+    }
+
+    let abs_path = resolve_abs_path(cwd, path)
+    if lstat_opt(abs_path) is .Some(st) {
+        if st.kind != .Dir {
+            fail bgit.Error.Usage { msg: "'$abs_path' already exists" }
+        }
+        let existing = try { std.sys.Fs.list(abs_path)? } catch { _ => [] }
+        if existing.len() > 0 {
+            fail bgit.Error.Usage { msg: "'$abs_path' already exists and is not empty" }
+        }
+    }
+
+    let wts = list_worktrees(r)?
+    let store = r.object_store()
+    defer store.close()
+    let committer = resolve_committer_best_effort(r)
+
+    let target_commit_oid = bgit.oid.Oid.zero()
+    let target_tree_oid = bgit.oid.Oid.zero()
+    let target_subject = ""
+    let head_content = ""
+    let prep_msg = ""
+    let create_ref_name: Option<str> = .None
+    let create_ref_log = ""
+
+    if new_branch is .Some(br_name) {
+        if !bgit.branch_cmd.validate_ref_name(br_name) {
+            fail bgit.Error.Usage { msg: "'$br_name' is not a valid branch name" }
+        }
+        let full_ref = "refs/heads/$br_name"
+        let already_exists = (r.resolve_ref(full_ref)?).is_some()
+        if !force_branch && already_exists {
+            fail bgit.Error.Usage { msg: "a branch named '$br_name' already exists" }
+        }
+        if !force {
+            if find_branch_in_worktrees(wts.view_of(), full_ref) is .Some(used_at) {
+                fail bgit.Error.Usage { msg: "'$br_name' is already used by worktree at '$used_at'" }
+            }
+        }
+        let start_spec = match commit_ish {
+            .Some(s) => s.clone()
+            .None => "HEAD"
+        }
+        let oid = r.resolve_rev(mut store, start_spec)?
+        let commit = bgit.repo.peel_to_commit(mut store, oid)?
+        target_commit_oid = commit.oid
+        target_tree_oid = commit.tree
+        target_subject = commit.subject()
+        head_content = "ref: $full_ref\n"
+        create_ref_name = .Some(full_ref)
+        create_ref_log = if already_exists {
+            "branch: Reset to $start_spec"
+        } else {
+            "branch: Created from $start_spec"
+        }
+        prep_msg = if already_exists {
+            "Preparing worktree (resetting branch '$br_name'; was at ${commit.oid.short(7)})\n"
+        } else {
+            "Preparing worktree (new branch '$br_name')\n"
+        }
+    } else if detach {
+        let start_spec = match commit_ish {
+            .Some(s) => s.clone()
+            .None => "HEAD"
+        }
+        let oid = r.resolve_rev(mut store, start_spec)?
+        let commit = bgit.repo.peel_to_commit(mut store, oid)?
+        target_commit_oid = commit.oid
+        target_tree_oid = commit.tree
+        target_subject = commit.subject()
+        head_content = "${commit.oid.to_hex()}\n"
+        prep_msg = "Preparing worktree (detached HEAD ${commit.oid.short(7)})\n"
+    } else if commit_ish is .Some(spec) {
+        let cand_ref = "refs/heads/$spec"
+        if r.resolve_ref(cand_ref)? is .Some(br_oid) {
+            if !force {
+                if find_branch_in_worktrees(wts.view_of(), cand_ref) is .Some(used_at) {
+                    fail bgit.Error.Usage { msg: "'$spec' is already used by worktree at '$used_at'" }
+                }
+            }
+            let commit = bgit.repo.peel_to_commit(mut store, br_oid)?
+            target_commit_oid = commit.oid
+            target_tree_oid = commit.tree
+            target_subject = commit.subject()
+            head_content = "ref: $cand_ref\n"
+            prep_msg = "Preparing worktree (checking out '$spec')\n"
+        } else {
+            let oid = r.resolve_rev(mut store, spec)?
+            let commit = bgit.repo.peel_to_commit(mut store, oid)?
+            target_commit_oid = commit.oid
+            target_tree_oid = commit.tree
+            target_subject = commit.subject()
+            head_content = "${commit.oid.to_hex()}\n"
+            prep_msg = "Preparing worktree (detached HEAD ${commit.oid.short(7)})\n"
+        }
+    } else {
+        // Default: create a new branch named after the basename of <path> at HEAD
+        let auto_br = try { std.path.file_name(abs_path)? } catch { _ => "" }
+        if !bgit.branch_cmd.validate_ref_name(auto_br) {
+            fail bgit.Error.Usage { msg: "'$auto_br' is not a valid branch name" }
+        }
+        let full_ref = "refs/heads/$auto_br"
+        if (r.resolve_ref(full_ref)?).is_some() {
+            fail bgit.Error.Usage { msg: "a branch named '$auto_br' already exists" }
+        }
+        let oid = r.resolve_rev(mut store, "HEAD")?
+        let commit = bgit.repo.peel_to_commit(mut store, oid)?
+        target_commit_oid = commit.oid
+        target_tree_oid = commit.tree
+        target_subject = commit.subject()
+        head_content = "ref: $full_ref\n"
+        create_ref_name = .Some(full_ref)
+        create_ref_log = "branch: Created from HEAD"
+        prep_msg = "Preparing worktree (new branch '$auto_br')\n"
+    }
+
+    if create_ref_name is .Some(ref_name) {
+        bgit.refs.update_ref(r, ref_name, target_commit_oid, .None, committer, create_ref_log)?
+    }
+
+    let admin_name = allocate_admin_name(r.common_dir, abs_path)
+    let admin_dir = std.path.join(std.path.join(r.common_dir, "worktrees"), admin_name)
+    let wt_dotgit = std.path.join(abs_path, ".git")
+
+    try {
+        std.sys.Fs.make_dir_all(admin_dir)?
+        std.sys.Fs.make_dir_all(abs_path)?
+        std.sys.write_text(std.path.join(admin_dir, "gitdir"), "${wt_dotgit}\n")?
+        std.sys.write_text(std.path.join(admin_dir, "commondir"), "../..\n")?
+        std.sys.write_text(std.path.join(admin_dir, "HEAD"), head_content)?
+        std.sys.write_text(wt_dotgit, "gitdir: ${admin_dir}\n")?
+    } catch {
+        e => fail bgit.Error.Io { msg: "creating worktree metadata: $e" }
+    }
+
+    checkout_fresh_worktree(mut store, abs_path, admin_dir, target_tree_oid)?
+    "${prep_msg}HEAD is now at ${target_commit_oid.short(7)} ${target_subject}\n"
+}
+
+priv fn resolve_worktree_arg(
+    wts: [WorktreeInfo],
+    cwd: str,
+    arg: str,
+) -> WorktreeInfo fails { bgit.Error } {
+    let abs_arg = resolve_abs_path(cwd, arg)
+
+    // 1. Exact path match
+    for wt in wts {
+        if wt.path == abs_arg || wt.path == arg {
+            return wt.clone()
+        }
+    }
+
+    // 2. Exact admin name match (for linked worktrees)
+    for wt in wts {
+        if !wt.is_main && wt.name == arg {
+            return wt.clone()
+        }
+    }
+
+    // 3. Basename match
+    let matches: Vec<WorktreeInfo> = []
+    for wt in wts {
+        let base = try { std.path.file_name(wt.path)? } catch { _ => "" }
+        if base == arg {
+            matches.push(wt.clone())
+        }
+    }
+    if matches.len() == 1 {
+        return matches[0].clone()
+    }
+    if matches.len() > 1 {
+        fail bgit.Error.Usage { msg: "worktree '$arg' is ambiguous" }
+    }
+    fail bgit.Error.NotFound { what: "'$arg' is not a working tree" }
+}
+
+priv fn run_remove(
+    r: bgit.repo.Repo,
+    cwd: str,
+    worktree: str,
+    force: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
+    let wts = list_worktrees(r)?
+    let wt = resolve_worktree_arg(wts.view_of(), cwd, worktree)?
+
+    if wt.is_main {
+        fail bgit.Error.Usage { msg: "'$worktree' is a main working tree" }
+    }
+    if wt.locked && !force {
+        fail bgit.Error.Usage { msg: "cannot remove a locked working tree; use '--force' to override" }
+    }
+    if !force && !wt.prunable && !wt.path.is_empty() {
+        let wt_repo = bgit.repo.Repo {
+            root: wt.path.clone(),
+            git_dir: wt.admin_dir.clone(),
+            common_dir: r.common_dir.clone(),
+        }
+        let status = bgit.status.compute_status(wt_repo)?
+        if status.len() > 0 {
+            fail bgit.Error.Usage {
+                msg: "'${wt.path}' contains modified or untracked files, use --force to delete it",
+            }
+        }
+    }
+
+    if !wt.path.is_empty() && lstat_opt(wt.path).is_some() {
+        try {
+            std.sys.Fs.remove_tree(wt.path)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "remove worktree '${wt.path}': $e" }
+        }
+    }
+    if lstat_opt(wt.admin_dir).is_some() {
+        try {
+            std.sys.Fs.remove_tree(wt.admin_dir)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "remove admin dir '${wt.admin_dir}': $e" }
+        }
+    }
+    ""
+}
+
+priv fn run_prune(
+    r: bgit.repo.Repo,
+    dry_run: bool,
+    verbose: bool,
+) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let wt_root = std.path.join(r.common_dir, "worktrees")
+    let out = std.bytes.Bytes.new()
+    if lstat_opt(wt_root) is .Some(st) && st.kind == .Dir {
+        let entries = try {
+            std.sys.Fs.list(wt_root)?
+        } catch {
+            e => fail bgit.Error.Io { msg: "list $wt_root: $e" }
+        }
+        let names: Vec<str> = []
+        for e in entries {
+            if e.kind == .Dir {
+                names.push(e.name.clone())
+            }
+        }
+        names.sort()
+        for name in names {
+            let admin_dir = std.path.join(wt_root, name)
+            let info = linked_worktree_info(r.common_dir, admin_dir, name)
+            if info.locked {
+                continue
+            }
+            if info.prunable {
+                let reason = info.prunable_reason ?? "gitdir file points to non-existent location"
+                if dry_run || verbose {
+                    out.push_str("Removing worktrees/$name: $reason\n")
+                }
+                if !dry_run {
+                    try {
+                        std.sys.Fs.remove_tree(admin_dir)?
+                    } catch {
+                        e => fail bgit.Error.Io { msg: "prune $admin_dir: $e" }
+                    }
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_lock(
+    r: bgit.repo.Repo,
+    cwd: str,
+    worktree: str,
+    reason: Option<str>,
+) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let wts = list_worktrees(r)?
+    let wt = resolve_worktree_arg(wts.view_of(), cwd, worktree)?
+    if wt.is_main {
+        fail bgit.Error.Usage { msg: "cannot lock main working tree" }
+    }
+    if wt.locked {
+        fail bgit.Error.Usage { msg: "'${wt.path}' is already locked" }
+    }
+    let lock_file = std.path.join(wt.admin_dir, "locked")
+    let body = match reason {
+        .Some(s) => if s.is_empty() { "" } else { "$s\n" }
+        .None => ""
+    }
+    try {
+        std.sys.write_text(lock_file, body)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "write $lock_file: $e" }
+    }
+    ""
+}
+
+priv fn run_unlock(
+    r: bgit.repo.Repo,
+    cwd: str,
+    worktree: str,
+) -> str needs { std.sys.Fs } fails { bgit.Error } {
+    let wts = list_worktrees(r)?
+    let wt = resolve_worktree_arg(wts.view_of(), cwd, worktree)?
+    if wt.is_main {
+        fail bgit.Error.Usage { msg: "cannot unlock main working tree" }
+    }
+    if !wt.locked {
+        fail bgit.Error.Usage { msg: "'${wt.path}' is not locked" }
+    }
+    let lock_file = std.path.join(wt.admin_dir, "locked")
+    try {
+        std.sys.Fs.remove(lock_file)?
+    } catch {
+        e => fail bgit.Error.Io { msg: "remove $lock_file: $e" }
+    }
+    ""
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    cwd: str,
+    action: WorktreeAction,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { bgit.Error } {
+    match action {
+        .List { porcelain } => run_list(r, porcelain)?
+        .Add { path, commit_ish, new_branch, force_branch, detach, force } =>
+            run_add(r, cwd, path, commit_ish, new_branch, force_branch, detach, force)?
+        .Remove { worktree, force } => run_remove(r, cwd, worktree, force)?
+        .Prune { dry_run, verbose } => run_prune(r, dry_run, verbose)?
+        .Lock { worktree, reason } => run_lock(r, cwd, worktree, reason)?
+        .Unlock { worktree } => run_unlock(r, cwd, worktree)?
+    }
+}
+
+priv fn setup_worktree_test_repo(
+    root: str,
+) -> (bgit.repo.Repo, bgit.oid.Oid) needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { bgit.Error } {
+    let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+        target_dir: root.clone(),
+        bare: false,
+        initial_branch: .Some("main"),
+    })?
+    let r = bgit.repo.Repo.discover(root)?
+    std.sys.Env.Test.set("GIT_AUTHOR_NAME", "Ada")
+    std.sys.Env.Test.set("GIT_AUTHOR_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_AUTHOR_DATE", "1700000000 +0000")
+    std.sys.Env.Test.set("GIT_COMMITTER_NAME", "Ada")
+    std.sys.Env.Test.set("GIT_COMMITTER_EMAIL", "ada@ex.org")
+    std.sys.Env.Test.set("GIT_COMMITTER_DATE", "1700000000 +0000")
+
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        std.sys.write_text(std.path.join(root, "hello.txt"), "hello world\n")?
+        std.sys.write_text(std.path.join(root, "sub/nested.txt"), "nested\n")?
+    } catch {
+        e => fail bgit.Error.Io { msg: "setup: $e" }
+    }
+    bgit.add_cmd.run(r, root, bgit.add_cmd.AddOpts {
+        all: true,
+        update: false,
+        force: false,
+        paths: [],
+    })?
+    let _ = bgit.commit_cmd.run(r, bgit.commit_cmd.CommitOpts {
+        messages: ["initial commit"],
+        all: false,
+        amend: false,
+        allow_empty: false,
+        no_verify: true,
+        trailers: [],
+    })?
+    let head_oid = (r.resolve_ref("HEAD")?) ?? bgit.oid.Oid.zero()
+    (r, head_oid)
+}
+
+test "worktree add, list, list --porcelain, and Repo.discover from inside linked worktree" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let (r, head_oid) = setup_worktree_test_repo("/repo")?
+
+        // Add linked worktree with -b feat
+        let add_out = run(r, "/repo", .Add {
+            path: "/wt_feat",
+            commit_ish: .None,
+            new_branch: .Some("feat"),
+            force_branch: false,
+            detach: false,
+            force: false,
+        })?
+        assert add_out.contains("new branch 'feat'")
+        assert add_out.contains(head_oid.short(7))
+
+        // Verify checked-out files and index
+        assert std.sys.Fs.read_text("/wt_feat/hello.txt")? == "hello world\n"
+        assert std.sys.Fs.read_text("/wt_feat/sub/nested.txt")? == "nested\n"
+        assert std.sys.Fs.read_text("/wt_feat/.git")?.starts_with("gitdir: ")
+
+        // Repo.discover from inside linked worktree and its subdirectory
+        let discovered = bgit.repo.Repo.discover("/wt_feat")?
+        assert discovered.root == "/wt_feat"
+        assert discovered.common_dir == "/repo/.git"
+        assert discovered.git_dir == "/repo/.git/worktrees/wt_feat"
+        assert discovered.current_branch()? == .Some("feat")
+
+        let discovered_sub = bgit.repo.Repo.discover("/wt_feat/sub")?
+        assert discovered_sub.root == "/wt_feat"
+        assert discovered_sub.common_dir == "/repo/.git"
+
+        // Index in linked worktree is populated and status is clean
+        let wt_entries = bgit.index.read_index(discovered.git_dir)?
+        assert wt_entries.len() == 2
+        let st = bgit.status.compute_status(discovered)?
+        assert st.len() == 0
+
+        // Add detached worktree
+        let _ = run(r, "/repo", .Add {
+            path: "/wt_det",
+            commit_ish: .Some("HEAD"),
+            new_branch: .None,
+            force_branch: false,
+            detach: true,
+            force: false,
+        })?
+
+        // Default list output
+        let list_out = run(r, "/repo", .List { porcelain: false })?
+        assert list_out.contains("/repo")
+        assert list_out.contains("[main]")
+        assert list_out.contains("/wt_feat")
+        assert list_out.contains("[feat]")
+        assert list_out.contains("/wt_det")
+        assert list_out.contains("(detached HEAD)")
+
+        // Porcelain output
+        let porc = run(r, "/repo", .List { porcelain: true })?
+        let expected_main = "worktree /repo\nHEAD ${head_oid.to_hex()}\nbranch refs/heads/main\n\n"
+        let expected_det = "worktree /wt_det\nHEAD ${head_oid.to_hex()}\ndetached\n\n"
+        let expected_feat = "worktree /wt_feat\nHEAD ${head_oid.to_hex()}\nbranch refs/heads/feat\n\n"
+        assert porc == "${expected_main}${expected_det}${expected_feat}"
+
+        // Refuses checking out a branch already checked out in another worktree unless --force
+        let dup_rejected = try {
+            let _ = run(r, "/repo", .Add {
+                path: "/wt_dup",
+                commit_ish: .Some("feat"),
+                new_branch: .None,
+                force_branch: false,
+                detach: false,
+                force: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("already used by worktree")
+            _ => false
+        }
+        assert dup_rejected
+
+        // With --force, checking out same branch succeeds
+        let _ = run(r, "/repo", .Add {
+            path: "/wt_dup",
+            commit_ish: .Some("feat"),
+            new_branch: .None,
+            force_branch: false,
+            detach: false,
+            force: true,
+        })?
+        assert std.sys.Fs.exists("/wt_dup/hello.txt")?
+    }
+}
+
+test "worktree lock, unlock, and remove (clean, dirty, locked, main)" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let (r, _) = setup_worktree_test_repo("/repo")?
+
+        let _ = run(r, "/repo", .Add {
+            path: "/wt_work",
+            commit_ish: .None,
+            new_branch: .Some("work"),
+            force_branch: false,
+            detach: false,
+            force: false,
+        })?
+
+        // Lock with reason
+        let _ = run(r, "/repo", .Lock {
+            worktree: "/wt_work",
+            reason: .Some("on portable drive"),
+        })?
+        let porc_locked = run(r, "/repo", .List { porcelain: true })?
+        assert porc_locked.contains("locked on portable drive\n")
+        let list_locked = run(r, "/repo", .List { porcelain: false })?
+        assert list_locked.contains("locked")
+
+        // Remove refuses locked worktree without --force
+        let locked_rm_err = try {
+            let _ = run(r, "/repo", .Remove { worktree: "wt_work", force: false })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("locked")
+            _ => false
+        }
+        assert locked_rm_err
+
+        // Unlock
+        let _ = run(r, "/repo", .Unlock { worktree: "wt_work" })?
+        let porc_unlocked = run(r, "/repo", .List { porcelain: true })?
+        assert !porc_unlocked.contains("locked")
+
+        // Dirty worktree refused without --force
+        std.sys.write_text("/wt_work/untracked.txt", "dirty\n")?
+        let dirty_rm_err = try {
+            let _ = run(r, "/repo", .Remove { worktree: "/wt_work", force: false })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("modified or untracked")
+            _ => false
+        }
+        assert dirty_rm_err
+
+        // Refuses removing main worktree
+        let main_rm_err = try {
+            let _ = run(r, "/repo", .Remove { worktree: "/repo", force: true })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("main working tree")
+            _ => false
+        }
+        assert main_rm_err
+
+        // Remove with --force succeeds and cleans both worktree dir and admin dir
+        let _ = run(r, "/repo", .Remove { worktree: "wt_work", force: true })?
+        assert !std.sys.Fs.exists("/wt_work")?
+        assert !std.sys.Fs.exists("/repo/.git/worktrees/wt_work")?
+
+        let wts = list_worktrees(r)?
+        assert wts.len() == 1
+    }
+}
+
+test "worktree prune dry-run, verbose, and skips locked worktrees" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let (r, _) = setup_worktree_test_repo("/repo")?
+
+        let _ = run(r, "/repo", .Add {
+            path: "/wt_gone",
+            commit_ish: .None,
+            new_branch: .Some("gone"),
+            force_branch: false,
+            detach: false,
+            force: false,
+        })?
+        let _ = run(r, "/repo", .Add {
+            path: "/wt_locked_gone",
+            commit_ish: .None,
+            new_branch: .Some("locked_gone"),
+            force_branch: false,
+            detach: false,
+            force: false,
+        })?
+        let _ = run(r, "/repo", .Lock {
+            worktree: "/wt_locked_gone",
+            reason: .None,
+        })?
+
+        // Manually delete both worktree directories to make them prunable
+        std.sys.Fs.remove_tree("/wt_gone")?
+        std.sys.Fs.remove_tree("/wt_locked_gone")?
+
+        // List marks them prunable
+        let list_out = run(r, "/repo", .List { porcelain: false })?
+        assert list_out.contains("prunable")
+        let porc = run(r, "/repo", .List { porcelain: true })?
+        assert porc.contains("prunable gitdir file points to non-existent location\n")
+
+        // Dry-run reports without deleting
+        let dry = run(r, "/repo", .Prune { dry_run: true, verbose: false })?
+        assert dry.contains("Removing worktrees/wt_gone:")
+        assert !dry.contains("wt_locked_gone")
+        assert std.sys.Fs.exists("/repo/.git/worktrees/wt_gone")?
+
+        // Real prune removes wt_gone but keeps locked wt_locked_gone
+        let pruned = run(r, "/repo", .Prune { dry_run: false, verbose: true })?
+        assert pruned.contains("Removing worktrees/wt_gone:")
+        assert !std.sys.Fs.exists("/repo/.git/worktrees/wt_gone")?
+        assert std.sys.Fs.exists("/repo/.git/worktrees/wt_locked_gone")?
+    }
+}
+
+test "worktree add default branch from path, -B reset, and error cases" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let (r, head_oid) = setup_worktree_test_repo("/repo")?
+
+        // Default add without -b or commit-ish creates branch named after basename
+        let out_auto = run(r, "/repo", .Add {
+            path: "/wt_auto",
+            commit_ish: .None,
+            new_branch: .None,
+            force_branch: false,
+            detach: false,
+            force: false,
+        })?
+        assert out_auto.contains("new branch 'wt_auto'")
+        assert r.resolve_ref("refs/heads/wt_auto")? == .Some(head_oid)
+
+        // Non-empty target dir rejected
+        std.sys.Fs.make_dir_all("/nonempty")?
+        std.sys.write_text("/nonempty/f.txt", "x")?
+        let nonempty_err = try {
+            let _ = run(r, "/repo", .Add {
+                path: "/nonempty",
+                commit_ish: .None,
+                new_branch: .Some("nb"),
+                force_branch: false,
+                detach: false,
+                force: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("not empty")
+            _ => false
+        }
+        assert nonempty_err
+
+        // Existing branch without -B rejected, with -B succeeds (when not checked out)
+        let _ = bgit.branch_cmd.run(r, .Create {
+            name: "existing_br",
+            start_point: .None,
+            force: false,
+        })?
+        let dup_br_err = try {
+            let _ = run(r, "/repo", .Add {
+                path: "/wt_reset",
+                commit_ish: .None,
+                new_branch: .Some("existing_br"),
+                force_branch: false,
+                detach: false,
+                force: false,
+            })?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg.contains("already exists")
+            _ => false
+        }
+        assert dup_br_err
+
+        let reset_out = run(r, "/repo", .Add {
+            path: "/wt_reset",
+            commit_ish: .Some("HEAD"),
+            new_branch: .Some("existing_br"),
+            force_branch: true,
+            detach: false,
+            force: false,
+        })?
+        assert reset_out.contains("resetting branch 'existing_br'")
+        assert std.sys.Fs.exists("/wt_reset/hello.txt")?
+    }
+}
+
+test "worktree list formats bare repo properly" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let _ = bgit.init_cmd.run(bgit.init_cmd.InitOpts {
+            target_dir: "/bare.git",
+            bare: true,
+            initial_branch: .Some("main"),
+        })?
+        let r = bgit.repo.Repo.discover("/bare.git")?
+        let list_out = run(r, "/bare.git", .List { porcelain: false })?
+        assert list_out == "/bare.git  (bare)\n"
+        let porc = run(r, "/bare.git", .List { porcelain: true })?
+        assert porc == "worktree /bare.git\nbare\n\n"
+    }
+}

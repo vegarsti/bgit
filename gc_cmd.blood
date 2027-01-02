@@ -1,0 +1,995 @@
+namespace bgit.gc_cmd
+
+pub struct GcOpts {
+    pub auto: bool
+    pub prune_now: bool
+    pub quiet: bool
+}
+
+pub fn GcOpts.default() -> GcOpts {
+    GcOpts {
+        auto: false,
+        prune_now: false,
+        quiet: false,
+    }
+}
+
+priv const AUTO_LOOSE_THRESHOLD: u64 = 6700u64
+priv const AUTO_PACK_THRESHOLD: u64 = 50u64
+priv const MAX_CONSOLIDATE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+priv const PRUNE_AGE_NS: i64 = 14i64 * 86400i64 * 1_000_000_000i64
+
+priv fn is_two_hex(s: str) -> bool {
+    s.len() == 2u64 && bgit.oid.is_hex_str(s)
+}
+
+priv fn is_stale_tmp_name(name: str) -> bool {
+    name.starts_with(".tmp_obj_")
+        || name.starts_with("tmp_obj_")
+        || name.starts_with("tmp_pack_")
+        || name.starts_with("tmp_idx_")
+}
+
+/// Fast `--auto` threshold check: returns true if GC should run.
+priv fn needs_auto_gc(objects_dir: str) -> bool needs { std.sys.Fs } {
+    // 1. Count `.pack` files in `objects/pack/`
+    let pack_dir = std.path.join(objects_dir, "pack")
+    let pack_count: u64 = 0u64
+    if (try { std.sys.Fs.exists(pack_dir)? } catch { _ => false }) {
+        let entries = try { std.sys.Fs.list(pack_dir)? } catch { _ => [] }
+        for e in entries {
+            if e.name.ends_with(".pack") {
+                pack_count = pack_count + 1u64
+                if pack_count >= AUTO_PACK_THRESHOLD {
+                    return true
+                }
+            }
+        }
+    }
+
+    // 2. Count loose objects in `objects/00..ff`
+    let loose_count: u64 = 0u64
+    let top = try { std.sys.Fs.list(objects_dir)? } catch { _ => [] }
+    for d in top {
+        if d.kind != .Dir || !is_two_hex(d.name) { continue }
+        let sub = std.path.join(objects_dir, d.name)
+        let files = try { std.sys.Fs.list(sub)? } catch { _ => continue }
+        for f in files {
+            if f.kind != .Dir && f.name.len() == 38u64 && bgit.oid.is_hex_str(f.name) {
+                loose_count = loose_count + 1u64
+                if loose_count >= AUTO_LOOSE_THRESHOLD {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn read_packed_refs_full(
+    common_dir: str,
+    mut refs_map: Map<str, bgit.oid.Oid>,
+    mut peeled_map: Map<str, bgit.oid.Oid>,
+) needs { std.sys.Fs } {
+    let path = std.path.join(common_dir, "packed-refs")
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return }
+    let last_ref: Option<str> = .None
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") {
+            last_ref = .None
+            continue
+        }
+        if t.starts_with("^") {
+            if last_ref is .Some(rn) {
+                let p_hex = t[1..t.len()].trim()
+                let p_opt: Option<bgit.oid.Oid> = try { .Some(bgit.oid.Oid.from_hex(p_hex)?) } catch { _ => .None }
+                if p_opt is .Some(p_oid) {
+                    peeled_map.insert(rn.clone(), p_oid)
+                }
+            }
+            last_ref = .None
+            continue
+        }
+        let sp = try { t.find(" ")? } catch { _ => { last_ref = .None; continue } }
+        let hex = t[0..sp].clone()
+        let name = t[(sp + 1)..t.len()].trim()
+        let oid_opt: Option<bgit.oid.Oid> = try { .Some(bgit.oid.Oid.from_hex(hex)?) } catch { _ => .None }
+        if oid_opt is .Some(oid) {
+            refs_map.insert(name.clone(), oid)
+            last_ref = .Some(move name)
+        } else {
+            last_ref = .None
+        }
+    }
+}
+
+priv fn walk_packable_loose_refs(
+    dir: str,
+    ref_prefix: str,
+    mut refs_map: Map<str, bgit.oid.Oid>,
+    mut peeled_map: Map<str, bgit.oid.Oid>,
+    mut loose_paths: Vec<str>,
+) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if !exists { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        let ref_name = "${ref_prefix}${e.name}"
+        if e.kind == .Dir {
+            walk_packable_loose_refs(full, "${ref_name}/", mut refs_map, mut peeled_map, mut loose_paths)
+        } else {
+            let text = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+            let trimmed = text.trim()
+            // Keep symbolic refs loose!
+            if trimmed.starts_with("ref:") { continue }
+            let oid_opt: Option<bgit.oid.Oid> = try {
+                .Some(bgit.oid.Oid.from_hex(trimmed)?)
+            } catch { _ => .None }
+            if oid_opt is .Some(oid) {
+                refs_map.insert(ref_name.clone(), oid)
+                let _ = peeled_map.remove(ref_name)
+                loose_paths.push(move full)
+            }
+        }
+    }
+}
+
+priv fn prune_empty_subdirs(dir: str, remove_self: bool) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if !exists { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        if e.kind == .Dir {
+            prune_empty_subdirs(std.path.join(dir, e.name), true)
+        }
+    }
+    if remove_self {
+        let after = try { std.sys.Fs.list(dir)? } catch { _ => return }
+        if after.len() == 0u64 {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+    }
+}
+
+/// Peel a tag object chain to its non-tag target OID (returns `.None` if not a tag).
+priv fn peel_tag_target(
+    mut store: bgit.object.ObjectStore,
+    oid: bgit.oid.Oid,
+) -> Option<bgit.oid.Oid> needs { std.sys.Fs } {
+    let cur = oid
+    let saw_tag = false
+    for _ in 0..16u64 {
+        let raw = try { store.read(cur)? } catch { _ => return .None }
+        match raw.kind {
+            .Tag => {
+                let tag = try {
+                    bgit.object.parse_tag(cur, raw.data.view_of())?
+                } catch { _ => return .None }
+                saw_tag = true
+                cur = tag.target
+            }
+            _ => {
+                return if saw_tag { .Some(cur) } else { .None }
+            }
+        }
+    }
+    .None
+}
+
+/// Step 1: Atomically pack loose refs under `refs/heads/`, `refs/tags/`, `refs/remotes/`
+/// into `<common_dir>/packed-refs` (preserving peeled `^<oid>` lines), then remove
+/// redundant loose ref files and empty ref directories.
+priv fn pack_loose_refs(r: bgit.repo.Repo) -> u64 needs { std.sys.Fs } fails { bgit.Error } {
+    let refs_map = Map.new<str, bgit.oid.Oid>()
+    let peeled_map = Map.new<str, bgit.oid.Oid>()
+    read_packed_refs_full(r.common_dir, mut refs_map, mut peeled_map)
+
+    let loose_paths: Vec<str> = []
+    walk_packable_loose_refs(
+        std.path.join(r.common_dir, "refs/heads"),
+        "refs/heads/",
+        mut refs_map,
+        mut peeled_map,
+        mut loose_paths,
+    )
+    walk_packable_loose_refs(
+        std.path.join(r.common_dir, "refs/tags"),
+        "refs/tags/",
+        mut refs_map,
+        mut peeled_map,
+        mut loose_paths,
+    )
+    walk_packable_loose_refs(
+        std.path.join(r.common_dir, "refs/remotes"),
+        "refs/remotes/",
+        mut refs_map,
+        mut peeled_map,
+        mut loose_paths,
+    )
+
+    if loose_paths.len() == 0u64 {
+        return 0u64
+    }
+
+    // Peel any annotated tags whose peeled OID isn't already known
+    let store = r.object_store()
+    defer store.close()
+    let names: Vec<str> = []
+    for k in refs_map.keys_view() {
+        names.push(k.clone())
+    }
+    names.sort()
+
+    for name in names {
+        if !peeled_map.contains(name) {
+            if refs_map.lookup(name) is .Some(oid) {
+                if peel_tag_target(mut store, oid) is .Some(peeled) {
+                    peeled_map.insert(name.clone(), peeled)
+                }
+            }
+        }
+    }
+
+    // Format packed-refs deterministically
+    let out = std.bytes.Bytes.with_capacity(64u64 + names.len() * 80u64)
+    out.push_str("# pack-refs with: peeled fully-peeled sorted\n")
+    for name in names {
+        if refs_map.lookup(name) is .Some(oid) {
+            out.push_str("${oid.to_hex()} $name\n")
+            if peeled_map.lookup(name) is .Some(peeled) {
+                out.push_str("^${peeled.to_hex()}\n")
+            }
+        }
+    }
+
+    // Crash-safe atomic write with Ordered fsync BEFORE removing any loose ref!
+    let packed_path = std.path.join(r.common_dir, "packed-refs")
+    bgit.lock.write_locked(packed_path, out.view_of())?
+
+    // Now safe to remove redundant loose ref files and empty subdirs
+    let removed: u64 = 0u64
+    for lp in loose_paths {
+        if (try { std.sys.Fs.remove(lp)?; true } catch { _ => false }) {
+            removed = removed + 1u64
+        }
+    }
+    prune_empty_subdirs(std.path.join(r.common_dir, "refs/heads"), false)
+    prune_empty_subdirs(std.path.join(r.common_dir, "refs/tags"), false)
+    prune_empty_subdirs(std.path.join(r.common_dir, "refs/remotes"), false)
+    removed
+}
+
+priv fn walk_all_loose_ref_oids(
+    r: bgit.repo.Repo,
+    dir: str,
+    mut roots: Set<bgit.oid.Oid>,
+) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if !exists { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        if e.kind == .Dir {
+            walk_all_loose_ref_oids(r, full, mut roots)
+        } else {
+            let text = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+            let trimmed = text.trim()
+            if trimmed.starts_with("ref:") {
+                let target = trimmed[4..trimmed.len()].trim()
+                if (try { r.resolve_ref(target)? } catch { _ => .None }) is .Some(oid) {
+                    let _ = roots.insert(oid)
+                }
+            } else {
+                let oid_opt: Option<bgit.oid.Oid> = try { .Some(bgit.oid.Oid.from_hex(trimmed)?) } catch { _ => .None }
+                if oid_opt is .Some(oid) {
+                    let _ = roots.insert(oid)
+                }
+            }
+        }
+    }
+}
+
+priv fn add_head_file_root(
+    r: bgit.repo.Repo,
+    head_path: str,
+    mut roots: Set<bgit.oid.Oid>,
+) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(head_path)? } catch { _ => return }
+    let trimmed = text.trim()
+    if trimmed.starts_with("ref:") {
+        let target = trimmed[4..trimmed.len()].trim()
+        if (try { r.resolve_ref(target)? } catch { _ => .None }) is .Some(oid) {
+            let _ = roots.insert(oid)
+        }
+    } else {
+        let oid_opt: Option<bgit.oid.Oid> = try { .Some(bgit.oid.Oid.from_hex(trimmed)?) } catch { _ => .None }
+        if oid_opt is .Some(oid) {
+            let _ = roots.insert(oid)
+        }
+    }
+}
+
+/// Step 2: Collect all reachable root OIDs from HEAD, all refs/* (loose + packed),
+/// refs/stash, special refs, and all linked worktrees' HEADs.
+priv fn collect_root_oids(r: bgit.repo.Repo) -> Vec<bgit.oid.Oid> needs { std.sys.Fs } {
+    let roots = Set.new<bgit.oid.Oid>()
+
+    // 1. Current worktree HEAD and special refs
+    let specials: Vec<str> = [
+        "HEAD",
+        "ORIG_HEAD",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ]
+    for sp in specials {
+        add_head_file_root(r, std.path.join(r.git_dir, sp), mut roots)
+    }
+
+    // 2. Main repo HEAD if we're running inside a linked worktree
+    if r.common_dir != r.git_dir {
+        add_head_file_root(r, std.path.join(r.common_dir, "HEAD"), mut roots)
+    }
+
+    // 3. All packed-refs
+    let packed_refs = Map.new<str, bgit.oid.Oid>()
+    let packed_peeled = Map.new<str, bgit.oid.Oid>()
+    read_packed_refs_full(r.common_dir, mut packed_refs, mut packed_peeled)
+    for k in packed_refs.keys_view() {
+        if packed_refs.lookup(k) is .Some(oid) {
+            let _ = roots.insert(oid)
+        }
+    }
+
+    // 4. All loose refs under common_dir/refs/ (including refs/stash, refs/notes, etc.)
+    walk_all_loose_ref_oids(r, std.path.join(r.common_dir, "refs"), mut roots)
+    if r.git_dir != r.common_dir {
+        walk_all_loose_ref_oids(r, std.path.join(r.git_dir, "refs"), mut roots)
+    }
+
+    // 5. All linked worktrees' HEADs under <common_dir>/worktrees/*/HEAD
+    let wt_root = std.path.join(r.common_dir, "worktrees")
+    if (try { std.sys.Fs.exists(wt_root)? } catch { _ => false }) {
+        let wt_entries = try { std.sys.Fs.list(wt_root)? } catch { _ => [] }
+        for we in wt_entries {
+            if we.kind == .Dir {
+                let wt_head = std.path.join(std.path.join(wt_root, we.name), "HEAD")
+                add_head_file_root(r, wt_head, mut roots)
+            }
+        }
+    }
+
+    let out: Vec<bgit.oid.Oid> = []
+    for oid in roots.items_view() {
+        out.push(oid)
+    }
+    move out
+}
+
+/// Step 3: Walk all reachable commits, trees, blobs, and tags from `roots`.
+priv fn walk_reachable_objects(
+    mut store: bgit.object.ObjectStore,
+    roots: [bgit.oid.Oid],
+) -> Set<bgit.oid.Oid> needs { std.sys.Fs } fails { bgit.Error } {
+    let reachable = Set.new<bgit.oid.Oid>()
+    let stack: Vec<bgit.oid.Oid> = []
+    for root in roots {
+        if !reachable.contains(root) {
+            let _ = reachable.insert(root)
+            stack.push(root)
+        }
+    }
+
+    while stack.len() > 0u64 {
+        let oid = try { stack.pop()? } catch { _ => break }
+        let raw_opt: Option<bgit.object.RawObject> = try {
+            .Some(store.read(oid)?)
+        } catch {
+            bgit.Error.NotFound { .. } => .None
+            e => fail e
+        }
+        let .Some(raw) = move raw_opt else { continue }
+        match raw.kind {
+            .Commit => {
+                let c = bgit.object.parse_commit(oid, raw.data.view_of())?
+                if !reachable.contains(c.tree) {
+                    let _ = reachable.insert(c.tree)
+                    stack.push(c.tree)
+                }
+                for p in c.parents {
+                    if !reachable.contains(p) {
+                        let _ = reachable.insert(p)
+                        stack.push(p)
+                    }
+                }
+            }
+            .Tree => {
+                let entries = bgit.object.parse_tree(raw.data.view_of())?
+                for e in entries {
+                    // Skip submodule gitlinks (mode 160000); they live in another repo
+                    if e.mode == 0o160000u32 { continue }
+                    if !reachable.contains(e.oid) {
+                        let _ = reachable.insert(e.oid)
+                        stack.push(e.oid)
+                    }
+                }
+            }
+            .Tag => {
+                let t = bgit.object.parse_tag(oid, raw.data.view_of())?
+                if !reachable.contains(t.target) {
+                    let _ = reachable.insert(t.target)
+                    stack.push(t.target)
+                }
+            }
+            .Blob => {}
+        }
+    }
+
+    move reachable
+}
+
+priv fn list_loose_objects(objects_dir: str) -> Vec<(bgit.oid.Oid, str)> needs { std.sys.Fs } {
+    let out: Vec<(bgit.oid.Oid, str)> = []
+    let top = try { std.sys.Fs.list(objects_dir)? } catch { _ => return move out }
+    for d in top {
+        if d.kind != .Dir || !is_two_hex(d.name) { continue }
+        let sub = std.path.join(objects_dir, d.name)
+        let files = try { std.sys.Fs.list(sub)? } catch { _ => continue }
+        for f in files {
+            if f.kind != .Dir && f.name.len() == 38u64 && bgit.oid.is_hex_str(f.name) {
+                let full_hex = "${d.name}${f.name}"
+                let oid_opt: Option<bgit.oid.Oid> = try { .Some(bgit.oid.Oid.from_hex(full_hex)?) } catch { _ => .None }
+                if oid_opt is .Some(oid) {
+                    out.push((oid, std.path.join(sub, f.name)))
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn list_existing_packs(pack_dir: str) -> (Vec<str>, u64) needs { std.sys.Fs } {
+    let stems: Vec<str> = []
+    let total_bytes: u64 = 0u64
+    if !(try { std.sys.Fs.exists(pack_dir)? } catch { _ => false }) {
+        return (move stems, 0u64)
+    }
+    let entries = try { std.sys.Fs.list(pack_dir)? } catch { _ => return (move stems, 0u64) }
+    for e in entries {
+        if e.name.ends_with(".pack") {
+            let stem = e.name[0..(e.name.len() - 5u64)].clone()
+            let full = std.path.join(pack_dir, e.name)
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full)?) } catch { _ => .None }
+            if st_opt is .Some(st) {
+                total_bytes = total_bytes + st.len
+            }
+            stems.push(move stem)
+        }
+    }
+    (move stems, total_bytes)
+}
+
+priv fn midx_contains_oid(
+    midx_opt: Option<bgit.midx.MultiPackIndex>,
+    oid: bgit.oid.Oid,
+) -> bool {
+    let .Some(m) = midx_opt else { return false }
+    m.find(oid).is_some()
+}
+
+priv fn is_oid_in_packs(
+    s: bgit.object.ObjectStore,
+    oid: bgit.oid.Oid,
+) -> bool fails { bgit.Error } {
+    for i in 0..s.packs.len() {
+        if s.packs[i].find_offset(oid)?.is_some() {
+            return true
+        }
+    }
+    midx_contains_oid(s.midx, oid)
+}
+
+priv struct PackPhaseResult {
+    pub reachable: Set<bgit.oid.Oid>
+    pub packed_objects: u64
+    pub consolidated_new_stem: Option<str>
+    pub old_stems: Vec<str>
+}
+
+/// Steps 3 & 4 inside a scoped ObjectStore so all mmap'd pack handles are closed
+/// before any superseded packfiles are deleted.
+priv fn run_pack_phase(
+    r: bgit.repo.Repo,
+    roots: [bgit.oid.Oid],
+    loose_list: [(bgit.oid.Oid, str)],
+    opts: GcOpts,
+) -> PackPhaseResult needs { std.sys.Fs } fails { bgit.Error } {
+    let objects_dir = r.objects_dir()
+    let pack_dir = std.path.join(objects_dir, "pack")
+    let (old_stems, existing_pack_bytes) = list_existing_packs(pack_dir)
+
+    let store = r.object_store()
+    defer store.close()
+
+    let reachable = walk_reachable_objects(mut store, roots)?
+
+    let should_consolidate = old_stems.len() > 0u64
+        && existing_pack_bytes <= MAX_CONSOLIDATE_BYTES
+        && (old_stems.len() >= 2u64 || opts.prune_now)
+
+    let packed_objects: u64 = 0u64
+    let consolidated_new_stem: Option<str> = .None
+
+    if should_consolidate {
+        let to_pack: Vec<bgit.oid.Oid> = []
+        for oid in reachable.items_view() {
+            to_pack.push(oid)
+        }
+        if to_pack.len() > 0u64 {
+            let pack_bytes = bgit.pack_write.build_pack_v2(mut store, to_pack.view_of())?
+            let installed = bgit.pack_write.index_and_install_pack(
+                objects_dir,
+                mut store,
+                pack_bytes.view_of(),
+            )?
+            packed_objects = installed.object_count
+            consolidated_new_stem = .Some("pack-${installed.pack_oid.to_hex()}")
+        }
+    } else {
+        // Keep existing packs intact; pack only reachable loose objects not yet in any pack
+        store.ensure_packs()?
+        let to_pack: Vec<bgit.oid.Oid> = []
+        for item in loose_list {
+            let (oid, _) = item
+            if reachable.contains(oid) && !is_oid_in_packs(store, oid)? {
+                to_pack.push(oid)
+            }
+        }
+        if to_pack.len() > 0u64 {
+            let pack_bytes = bgit.pack_write.build_pack_v2(mut store, to_pack.view_of())?
+            let installed = bgit.pack_write.index_and_install_pack(
+                objects_dir,
+                mut store,
+                pack_bytes.view_of(),
+            )?
+            packed_objects = installed.object_count
+        }
+    }
+
+    PackPhaseResult {
+        reachable: move reachable,
+        packed_objects,
+        consolidated_new_stem: move consolidated_new_stem,
+        old_stems: move old_stems,
+    }
+}
+
+/// Remove superseded old packs and stale multi-pack-index after consolidation.
+priv fn remove_superseded_packs(
+    pack_dir: str,
+    old_stems: [str],
+    new_stem: str,
+) needs { std.sys.Fs } {
+    for stem in old_stems {
+        if stem == new_stem { continue }
+        let exts: Vec<str> = [".pack", ".idx", ".bitmap", ".rev"]
+        for ext in exts {
+            let _ = try std.sys.Fs.remove(std.path.join(pack_dir, "${stem}${ext}"))
+        }
+    }
+    let _ = try std.sys.Fs.remove(std.path.join(pack_dir, "multi-pack-index"))
+}
+
+/// Step 5: Remove loose objects safely present in packfiles, and prune unreachable
+/// loose objects (immediately if `prune_now`, else if mtime > 14 days old).
+priv fn clean_loose_objects(
+    r: bgit.repo.Repo,
+    loose_list: [(bgit.oid.Oid, str)],
+    reachable: Set<bgit.oid.Oid>,
+    prune_now: bool,
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock } fails { bgit.Error } {
+    let verify_store = r.object_store()
+    defer verify_store.close()
+    verify_store.ensure_packs()?
+
+    let now_ns = std.sys.Clock.wall().ns
+    let removed_packed: u64 = 0u64
+    let pruned_unreachable: u64 = 0u64
+
+    for item in loose_list {
+        let (oid, path) = item
+        if is_oid_in_packs(verify_store, oid)? {
+            if (try { std.sys.Fs.remove(path)?; true } catch { _ => false }) {
+                removed_packed = removed_packed + 1u64
+            }
+        } else if !reachable.contains(oid) {
+            let should_prune = if prune_now {
+                true
+            } else {
+                let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+                match st_opt {
+                    .Some(st) => st.modified.ns > 0i64 && (now_ns - st.modified.ns) > PRUNE_AGE_NS
+                    .None => false
+                }
+            }
+            if should_prune {
+                if (try { std.sys.Fs.remove(path)?; true } catch { _ => false }) {
+                    pruned_unreachable = pruned_unreachable + 1u64
+                }
+            }
+        }
+    }
+
+    // Prune empty `objects/<xx>` fanout directories
+    let objects_dir = r.objects_dir()
+    let top = try { std.sys.Fs.list(objects_dir)? } catch { _ => [] }
+    for d in top {
+        if d.kind != .Dir || !is_two_hex(d.name) { continue }
+        let sub = std.path.join(objects_dir, d.name)
+        let files = try { std.sys.Fs.list(sub)? } catch { _ => continue }
+        if files.len() == 0u64 {
+            let _ = try std.sys.Fs.remove(sub)
+        }
+    }
+
+    (removed_packed, pruned_unreachable)
+}
+
+/// Step 6: Prune stale worktree metadata and stale `.tmp_obj_*` temp files.
+priv fn prune_stale_worktrees_and_temps(r: bgit.repo.Repo) -> u64 needs { std.sys.Fs } {
+    let pruned_wt: u64 = 0u64
+    let wt_root = std.path.join(r.common_dir, "worktrees")
+    if (try { std.sys.Fs.exists(wt_root)? } catch { _ => false }) {
+        let entries = try { std.sys.Fs.list(wt_root)? } catch { _ => [] }
+        for e in entries {
+            if e.kind != .Dir { continue }
+            let wt_dir = std.path.join(wt_root, e.name)
+            // Respect locked worktrees
+            if (try { std.sys.Fs.exists(std.path.join(wt_dir, "locked"))? } catch { _ => false }) {
+                continue
+            }
+            let gitdir_file = std.path.join(wt_dir, "gitdir")
+            let target_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(gitdir_file)?)
+            } catch { _ => .None }
+            let is_stale = match target_opt {
+                .Some(raw) => {
+                    let t = raw.trim()
+                    if t.is_empty() {
+                        true
+                    } else {
+                        !(try { std.sys.Fs.exists(t)? } catch { _ => false })
+                    }
+                }
+                .None => true
+            }
+            if is_stale {
+                if (try { std.sys.Fs.remove_tree(wt_dir)?; true } catch { _ => false }) {
+                    pruned_wt = pruned_wt + 1u64
+                }
+            }
+        }
+    }
+
+    // Remove stale temp files under objects/, objects/pack/, and objects/<xx>/
+    let objects_dir = r.objects_dir()
+    let top = try { std.sys.Fs.list(objects_dir)? } catch { _ => [] }
+    for entry in top {
+        let full = std.path.join(objects_dir, entry.name)
+        if entry.kind == .Dir {
+            if entry.name == "pack" || is_two_hex(entry.name) {
+                let sub_entries = try { std.sys.Fs.list(full)? } catch { _ => continue }
+                for se in sub_entries {
+                    if se.kind != .Dir && is_stale_tmp_name(se.name) {
+                        let _ = try std.sys.Fs.remove(std.path.join(full, se.name))
+                    }
+                }
+            }
+        } else if is_stale_tmp_name(entry.name) {
+            let _ = try std.sys.Fs.remove(full)
+        }
+    }
+
+    pruned_wt
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    opts: GcOpts,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { bgit.Error } {
+    let objects_dir = r.objects_dir()
+
+    if opts.auto && !needs_auto_gc(objects_dir) {
+        return ""
+    }
+
+    // 1. Pack loose refs atomically into packed-refs
+    let _ = pack_loose_refs(r)?
+
+    // 2. Collect all reachable root OIDs (HEAD, all refs, stash, linked worktrees)
+    let roots = collect_root_oids(r)
+
+    // 3. & 4. Walk reachable objects & pack them durably
+    let loose_list = list_loose_objects(objects_dir)
+    let pack_res = run_pack_phase(r, roots.view_of(), loose_list.view_of(), opts)?
+
+    // Delete superseded old packs only AFTER new pack is durably installed & old store closed
+    if pack_res.consolidated_new_stem is .Some(new_stem) {
+        remove_superseded_packs(
+            std.path.join(objects_dir, "pack"),
+            pack_res.old_stems.view_of(),
+            new_stem,
+        )
+    }
+
+    // 5. Remove packed loose objects & prune unreachable loose objects
+    let (removed_packed, pruned_unreach) = clean_loose_objects(
+        r,
+        loose_list.view_of(),
+        pack_res.reachable,
+        opts.prune_now,
+    )?
+
+    // 6. Prune stale worktree metadata and stale temp files
+    let _ = prune_stale_worktrees_and_temps(r)
+
+    if opts.quiet {
+        return ""
+    }
+    if pack_res.packed_objects > 0u64 || removed_packed > 0u64 || pruned_unreach > 0u64 {
+        "Enumerating objects: ${pack_res.reachable.len()}, done.\nPacked ${pack_res.packed_objects} objects, pruned ${pruned_unreach} unreachable loose objects.\n"
+    } else {
+        ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MemFs Unit Tests
+// ---------------------------------------------------------------------------
+
+priv fn make_test_repo(root: str) -> bgit.repo.Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = std.path.join(root, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/tags"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/remotes/origin"))?
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    bgit.repo.Repo {
+        root: root.clone(),
+        git_dir: git_dir.clone(),
+        common_dir: git_dir,
+    }
+}
+
+priv fn make_test_commit(
+    r: bgit.repo.Repo,
+    parents: [bgit.oid.Oid],
+    content: str,
+    msg: str,
+) -> (bgit.oid.Oid, bgit.oid.Oid, bgit.oid.Oid) needs { std.sys.Fs } fails { bgit.Error } {
+    let blob_oid = bgit.object.write_loose_object(
+        r.objects_dir(),
+        .Blob,
+        std.bytes.of_str(content).view_of(),
+    )?
+    let entries: Vec<bgit.object.TreeEntry> = [
+        bgit.object.TreeEntry { mode: 0o100644u32, name: "file.txt", oid: blob_oid },
+    ]
+    let tree_bytes = bgit.object.format_tree_bytes(entries.view_of())
+    let tree_oid = bgit.object.write_loose_object(r.objects_dir(), .Tree, tree_bytes.view_of())?
+    let id = bgit.object.Identity {
+        name: "Ada",
+        email: "ada@ex.org",
+        timestamp: 1700000000,
+        tz: "+0000",
+    }
+    let commit_bytes = bgit.object.format_commit_bytes(tree_oid, parents, id, id, msg)
+    let commit_oid = bgit.object.write_loose_object(r.objects_dir(), .Commit, commit_bytes.view_of())?
+    (commit_oid, tree_oid, blob_oid)
+}
+
+priv fn loose_path_for(objects_dir: str, oid: bgit.oid.Oid) -> str {
+    let hex = oid.to_hex()
+    std.path.join(std.path.join(objects_dir, hex[0..2].clone()), hex[2..40].clone())
+}
+
+test "gc --auto is a fast no-op below threshold" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let r = make_test_repo("/repo")?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let (c1, _, _) = make_test_commit(r, no_p.view_of(), "hello\n", "init\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c1.to_hex()}\n")?
+
+        let opts = GcOpts.default()
+        opts.auto = true
+        let out = run(r, opts)?
+        assert out == ""
+        // Loose ref and loose object untouched
+        assert std.sys.Fs.exists("/repo/.git/refs/heads/main")?
+        assert !std.sys.Fs.exists("/repo/.git/packed-refs")?
+        assert std.sys.Fs.exists(loose_path_for(r.objects_dir(), c1))?
+    }
+}
+
+test "gc packs loose refs with peeled annotated tag, packs loose objects, and keeps ObjectStore readable" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let r = make_test_repo("/repo")?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let (c1, t1, b1) = make_test_commit(r, no_p.view_of(), "v1\n", "first\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let (c2, t2, b2) = make_test_commit(r, p1.view_of(), "v2\n", "second\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c2.to_hex()}\n")?
+        // Symbolic ref under remotes should stay loose!
+        std.sys.write_text("/repo/.git/refs/remotes/origin/HEAD", "ref: refs/remotes/origin/main\n")?
+        std.sys.write_text("/repo/.git/refs/remotes/origin/main", "${c2.to_hex()}\n")?
+
+        // Create annotated tag on c1
+        let tagger = bgit.object.Identity {
+            name: "Ada",
+            email: "ada@ex.org",
+            timestamp: 1700000010,
+            tz: "+0000",
+        }
+        let tag_bytes = bgit.object.format_tag_bytes(c1, .Commit, "v1.0", tagger, "release 1.0\n")
+        let tag_oid = bgit.object.write_loose_object(r.objects_dir(), .Tag, tag_bytes.view_of())?
+        std.sys.write_text("/repo/.git/refs/tags/v1.0", "${tag_oid.to_hex()}\n")?
+
+        // Create an unreachable loose blob
+        let unreach_oid = bgit.object.write_loose_object(
+            r.objects_dir(),
+            .Blob,
+            std.bytes.of_str("orphan data\n").view_of(),
+        )?
+
+        // Create stale worktree metadata & stale temp file
+        std.sys.Fs.make_dir_all("/repo/.git/worktrees/dead-wt")?
+        std.sys.write_text("/repo/.git/worktrees/dead-wt/gitdir", "/nonexistent/wt/.git\n")?
+        std.sys.write_text("/repo/.git/objects/.tmp_obj_stale", "junk")?
+
+        // Run gc with prune_now = true
+        let opts = GcOpts { auto: false, prune_now: true, quiet: false }
+        let out = run(r, opts)?
+        assert out.contains("Packed ")
+
+        // 1. packed-refs exists with peeled ^<c1> line for annotated tag v1.0
+        let packed_text = std.sys.Fs.read_text("/repo/.git/packed-refs")?
+        assert packed_text.contains("${c2.to_hex()} refs/heads/main\n")
+        assert packed_text.contains("${tag_oid.to_hex()} refs/tags/v1.0\n^${c1.to_hex()}\n")
+        assert packed_text.contains("${c2.to_hex()} refs/remotes/origin/main\n")
+        // Redundant loose refs removed, but HEAD and symbolic origin/HEAD kept loose
+        assert !std.sys.Fs.exists("/repo/.git/refs/heads/main")?
+        assert !std.sys.Fs.exists("/repo/.git/refs/tags/v1.0")?
+        assert !std.sys.Fs.exists("/repo/.git/refs/remotes/origin/main")?
+        assert std.sys.Fs.exists("/repo/.git/HEAD")?
+        assert std.sys.Fs.exists("/repo/.git/refs/remotes/origin/HEAD")?
+
+        // 2. Packfile & idx installed, reachable loose objects removed, unreachable pruned
+        let pack_entries = std.sys.Fs.list("/repo/.git/objects/pack")?
+        let has_pack = false
+        let has_idx = false
+        for pe in pack_entries {
+            if pe.name.ends_with(".pack") { has_pack = true }
+            if pe.name.ends_with(".idx") { has_idx = true }
+        }
+        assert has_pack
+        assert has_idx
+        assert !std.sys.Fs.exists(loose_path_for(r.objects_dir(), c1))?
+        assert !std.sys.Fs.exists(loose_path_for(r.objects_dir(), c2))?
+        assert !std.sys.Fs.exists(loose_path_for(r.objects_dir(), b1))?
+        assert !std.sys.Fs.exists(loose_path_for(r.objects_dir(), b2))?
+        assert !std.sys.Fs.exists(loose_path_for(r.objects_dir(), tag_oid))?
+        assert !std.sys.Fs.exists(loose_path_for(r.objects_dir(), unreach_oid))?
+
+        // 3. Stale worktree & temp file pruned
+        assert !std.sys.Fs.exists("/repo/.git/worktrees/dead-wt")?
+        assert !std.sys.Fs.exists("/repo/.git/objects/.tmp_obj_stale")?
+
+        // 4. ObjectStore cleanly reads all reachable objects from the new packfile!
+        let store = r.object_store()
+        defer store.close()
+        assert store.read(c1)?.kind == .Commit
+        assert store.read(t1)?.kind == .Tree
+        assert (std.text.from_utf8_slice(store.read(b1)?.data.view_of()) ?? "") == "v1\n"
+        assert store.read(c2)?.kind == .Commit
+        assert store.read(t2)?.kind == .Tree
+        assert (std.text.from_utf8_slice(store.read(b2)?.data.view_of()) ?? "") == "v2\n"
+        assert store.read(tag_oid)?.kind == .Tag
+        // Repo still resolves HEAD and tags via packed-refs
+        assert r.resolve_ref("HEAD")? == .Some(c2)
+        assert r.resolve_ref("refs/tags/v1.0")? == .Some(tag_oid)
+    }
+}
+
+test "gc preserves unreachable loose object when prune_now is false and mtime is fresh" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let r = make_test_repo("/repo")?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let (c1, _, _) = make_test_commit(r, no_p.view_of(), "keep\n", "init\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c1.to_hex()}\n")?
+
+        let orphan = bgit.object.write_loose_object(
+            r.objects_dir(),
+            .Blob,
+            std.bytes.of_str("recent orphan\n").view_of(),
+        )?
+
+        let opts = GcOpts { auto: false, prune_now: false, quiet: true }
+        let out = run(r, opts)?
+        assert out == ""
+        // Reachable c1 is packed & loose copy removed
+        assert !std.sys.Fs.exists(loose_path_for(r.objects_dir(), c1))?
+        // Recent unreachable orphan is preserved when prune_now == false
+        assert std.sys.Fs.exists(loose_path_for(r.objects_dir(), orphan))?
+    }
+}
+
+test "gc preserves objects reachable only from linked worktree HEAD" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let r = make_test_repo("/repo")?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let (c1, _, _) = make_test_commit(r, no_p.view_of(), "main\n", "main commit\n")?
+        let (wt_c, _, wt_b) = make_test_commit(r, no_p.view_of(), "wt-only\n", "wt commit\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c1.to_hex()}\n")?
+
+        // Create a live linked worktree with detached HEAD pointing to wt_c
+        std.sys.Fs.make_dir_all("/wt")?
+        std.sys.write_text("/wt/.git", "gitdir: /repo/.git/worktrees/wt\n")?
+        std.sys.Fs.make_dir_all("/repo/.git/worktrees/wt")?
+        std.sys.write_text("/repo/.git/worktrees/wt/gitdir", "/wt/.git\n")?
+        std.sys.write_text("/repo/.git/worktrees/wt/HEAD", "${wt_c.to_hex()}\n")?
+
+        let opts = GcOpts { auto: false, prune_now: true, quiet: true }
+        let _ = run(r, opts)?
+
+        // Live worktree metadata kept AND wt_c / wt_b remain readable after prune_now!
+        assert std.sys.Fs.exists("/repo/.git/worktrees/wt")?
+        let store = r.object_store()
+        defer store.close()
+        assert store.read(wt_c)?.kind == .Commit
+        assert (std.text.from_utf8_slice(store.read(wt_b)?.data.view_of()) ?? "") == "wt-only\n"
+    }
+}
+
+test "gc consolidates multiple small packs into one clean pack and removes stale midx" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let r = make_test_repo("/repo")?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let (c1, _, b1) = make_test_commit(r, no_p.view_of(), "one\n", "c1\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c1.to_hex()}\n")?
+        // First gc creates pack 1
+        let _ = run(r, GcOpts { auto: false, prune_now: false, quiet: true })?
+
+        // Add second commit and run gc without prune_now -> creates pack 2 (keeping pack 1)
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let (c2, _, b2) = make_test_commit(r, p1.view_of(), "two\n", "c2\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c2.to_hex()}\n")?
+        let _ = run(r, GcOpts { auto: false, prune_now: false, quiet: true })?
+
+        // Plant a stale multi-pack-index marker
+        std.sys.write_text("/repo/.git/objects/pack/multi-pack-index", "stale")?
+
+        // Third gc sees >= 2 small packs -> consolidates into 1 pack and removes stale midx
+        let _ = run(r, GcOpts { auto: false, prune_now: false, quiet: true })?
+
+        let entries = std.sys.Fs.list("/repo/.git/objects/pack")?
+        let pack_count: u64 = 0u64
+        let idx_count: u64 = 0u64
+        for e in entries {
+            if e.name.ends_with(".pack") { pack_count = pack_count + 1u64 }
+            if e.name.ends_with(".idx") { idx_count = idx_count + 1u64 }
+        }
+        assert pack_count == 1u64
+        assert idx_count == 1u64
+        assert !std.sys.Fs.exists("/repo/.git/objects/pack/multi-pack-index")?
+
+        // All commits & blobs remain readable from the single consolidated pack
+        let store = r.object_store()
+        defer store.close()
+        assert (std.text.from_utf8_slice(store.read(b1)?.data.view_of()) ?? "") == "one\n"
+        assert (std.text.from_utf8_slice(store.read(b2)?.data.view_of()) ?? "") == "two\n"
+        assert store.read(c1)?.kind == .Commit
+        assert store.read(c2)?.kind == .Commit
+    }
+}

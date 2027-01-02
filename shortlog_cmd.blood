@@ -1,0 +1,937 @@
+namespace bgit.shortlog_cmd
+
+pub struct ShortlogOpts {
+    pub summary: bool
+    pub numbered: bool
+    pub email: bool
+    pub committer: bool
+    pub no_merges: bool
+    pub all: bool
+    pub rev: Option<str>
+    pub limit: Option<u64>
+}
+
+pub struct ShortlogInfo {
+    pub name: str
+    pub email: str
+    pub subject: str
+}
+
+priv struct AuthorGroup {
+    pub key: str
+    pub count: u64
+    pub subjects: Vec<str>
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn trim_slice_to_str(data: [u8], start_in: u64, end_in: u64) -> str {
+    let s = start_in
+    let e = end_in
+    while s < e && is_ascii_ws(data[s]) {
+        s = s + 1u64
+    }
+    while e > s && is_ascii_ws(data[e - 1u64]) {
+        e = e - 1u64
+    }
+    if s >= e { return "" }
+    try { std.text.from_utf8_slice(data[s..e])? } catch { _ => "" }
+}
+
+/// Fast byte-level commit scanner for `shortlog`: extracts author or committer name/email
+/// and optionally the commit subject, skipping full `parse_commit` allocations.
+pub fn extract_shortlog_info(
+    data: [u8],
+    use_committer: bool,
+    need_subject: bool,
+) -> ShortlogInfo {
+    let n = data.len
+    let pos: u64 = 0u64
+    let msg_start: u64 = n
+    let found_id = false
+    let name = ""
+    let email = ""
+
+    while pos < n {
+        if data[pos] == 10u8 {
+            msg_start = pos + 1u64
+            break
+        }
+        let nl = pos
+        while nl < n && data[nl] != 10u8 {
+            nl = nl + 1u64
+        }
+        let line_len = nl - pos
+        let matched = false
+        let val_start: u64 = pos
+        if !found_id {
+            if !use_committer {
+                // "author " (7 bytes)
+                if line_len >= 7u64
+                    && data[pos] == 97u8
+                    && data[pos + 1u64] == 117u8
+                    && data[pos + 2u64] == 116u8
+                    && data[pos + 3u64] == 104u8
+                    && data[pos + 4u64] == 111u8
+                    && data[pos + 5u64] == 114u8
+                    && data[pos + 6u64] == 32u8
+                {
+                    matched = true
+                    val_start = pos + 7u64
+                }
+            } else {
+                // "committer " (10 bytes)
+                if line_len >= 10u64
+                    && data[pos] == 99u8
+                    && data[pos + 1u64] == 111u8
+                    && data[pos + 2u64] == 109u8
+                    && data[pos + 3u64] == 109u8
+                    && data[pos + 4u64] == 105u8
+                    && data[pos + 5u64] == 116u8
+                    && data[pos + 6u64] == 116u8
+                    && data[pos + 7u64] == 101u8
+                    && data[pos + 8u64] == 114u8
+                    && data[pos + 9u64] == 32u8
+                {
+                    matched = true
+                    val_start = pos + 10u64
+                }
+            }
+        }
+
+        if matched {
+            found_id = true
+            let lt = val_start
+            while lt < nl && data[lt] != 60u8 {
+                lt = lt + 1u64
+            }
+            if lt < nl {
+                name = trim_slice_to_str(data, val_start, lt)
+                let gt = lt + 1u64
+                while gt < nl && data[gt] != 62u8 {
+                    gt = gt + 1u64
+                }
+                if gt < nl {
+                    email = trim_slice_to_str(data, lt + 1u64, gt)
+                }
+            } else {
+                name = trim_slice_to_str(data, val_start, nl)
+            }
+            if !need_subject {
+                return ShortlogInfo { name, email, subject: "" }
+            }
+        }
+
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+
+    let subject = if need_subject && msg_start < n {
+        let subj_end = msg_start
+        while subj_end < n && data[subj_end] != 10u8 {
+            subj_end = subj_end + 1u64
+        }
+        trim_slice_to_str(data, msg_start, subj_end)
+    } else {
+        ""
+    }
+
+    ShortlogInfo { name, email, subject }
+}
+
+priv fn format_author_key(info: ShortlogInfo, include_email: bool) -> str {
+    if include_email {
+        "${info.name} <${info.email}>"
+    } else {
+        info.name.clone()
+    }
+}
+
+priv fn peel_to_commit_oid(
+    mut store: bgit.object.ObjectStore,
+    oid: bgit.oid.Oid,
+) -> Option<bgit.oid.Oid> needs { std.sys.Fs } {
+    loop (cur: bgit.oid.Oid = oid, depth: u64 = 0u64) {
+        if depth > 16u64 { return .None }
+        let raw = try { store.read(cur)? } catch { _ => return .None }
+        match raw.kind {
+            .Commit => return .Some(cur)
+            .Tag => {
+                let tag = try { bgit.object.parse_tag(cur, raw.data.view_of())? } catch { _ => return .None }
+                continue(tag.target, depth + 1u64)
+            }
+            _ => return .None
+        }
+    }
+}
+
+priv fn collect_loose_ref_oids(
+    dir: str,
+    mut out: Set<bgit.oid.Oid>,
+) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if !exists { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        if e.kind == .Dir {
+            collect_loose_ref_oids(full, mut out)
+        } else {
+            let text = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+            let trimmed = text.trim()
+            if trimmed.starts_with("ref:") { continue }
+            let oid_opt: Option<bgit.oid.Oid> = try {
+                .Some(bgit.oid.Oid.from_hex(trimmed)?)
+            } catch { _ => .None }
+            if oid_opt is .Some(oid) {
+                let _ = out.insert(oid)
+            }
+        }
+    }
+}
+
+priv fn collect_all_commit_oids(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+) -> Vec<bgit.oid.Oid> needs { std.sys.Fs } fails { bgit.Error } {
+    let raw_oids = Set.new<bgit.oid.Oid>()
+    if r.resolve_ref("HEAD")? is .Some(h) {
+        let _ = raw_oids.insert(h)
+    }
+    let packed_path = std.path.join(r.common_dir, "packed-refs")
+    if (try { std.sys.Fs.exists(packed_path)? } catch { _ => false }) {
+        let text = try { std.sys.Fs.read_text(packed_path)? } catch { _ => "" }
+        for line in text.lines() {
+            let t = line.trim()
+            if t.is_empty() || t.starts_with("#") || t.starts_with("^") { continue }
+            let sp = try { t.find(" ")? } catch { _ => continue }
+            let oid_opt: Option<bgit.oid.Oid> = try {
+                .Some(bgit.oid.Oid.from_hex(t[0..sp].clone())?)
+            } catch { _ => .None }
+            if oid_opt is .Some(oid) {
+                let _ = raw_oids.insert(oid)
+            }
+        }
+    }
+    collect_loose_ref_oids(std.path.join(r.common_dir, "refs"), mut raw_oids)
+
+    let commit_set = Set.new<bgit.oid.Oid>()
+    let out: Vec<bgit.oid.Oid> = []
+    for o in raw_oids.items_view() {
+        if peel_to_commit_oid(mut store, o) is .Some(coid) {
+            if !commit_set.contains(coid) {
+                let _ = commit_set.insert(coid)
+                out.push(coid)
+            }
+        }
+    }
+    move out
+}
+
+priv fn resolve_shortlog_revs(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    opts: ShortlogOpts,
+) -> (Vec<bgit.oid.Oid>, Vec<bgit.oid.Oid>) needs { std.sys.Fs } fails { bgit.Error } {
+    if opts.all {
+        let includes = collect_all_commit_oids(r, mut store)?
+        let excludes: Vec<bgit.oid.Oid> = []
+        return (move includes, move excludes)
+    }
+
+    let spec = opts.rev ?? "HEAD"
+    let dd_opt: Option<u64> = try { .Some(spec.find("..")?) } catch { _ => .None }
+    if dd_opt is .Some(dd) {
+        let left_raw = spec[0..dd].clone()
+        let right_raw = spec[(dd + 2u64)..spec.len()].clone()
+        let left = if left_raw.is_empty() { "HEAD" } else { left_raw }
+        let right = if right_raw.is_empty() { "HEAD" } else { right_raw }
+        let excl_raw = r.resolve_rev(mut store, left)?
+        let incl_raw = r.resolve_rev(mut store, right)?
+        let excl = bgit.repo.peel_to_commit(mut store, excl_raw)?.oid
+        let incl = bgit.repo.peel_to_commit(mut store, incl_raw)?.oid
+        return ([incl], [excl])
+    }
+
+    let start_raw = r.resolve_rev(mut store, spec)?
+    let start = bgit.repo.peel_to_commit(mut store, start_raw)?.oid
+    ([start], [])
+}
+
+/// Fast `CommitGraph` walk by `u32` position (zero Oid hashing).
+/// Returns `.Some(emitted_oids)` when all seed commits are covered by the commit-graph.
+priv fn try_walk_cg(
+    cg_opt: Option<bgit.commit_graph.CommitGraph>,
+    includes: [bgit.oid.Oid],
+    excludes: [bgit.oid.Oid],
+    opts: ShortlogOpts,
+) -> Option<Vec<bgit.oid.Oid>> {
+    let .Some(cg) = cg_opt else { return .None }
+    let total = cg.total_commits.to_u64()
+    if total == 0u64 { return .None }
+
+    let inc_pos: Vec<u32> = []
+    for oid in includes {
+        let .Some(p) = cg.find_pos(oid) else { return .None }
+        inc_pos.push(p)
+    }
+    let exc_pos: Vec<u32> = []
+    for oid in excludes {
+        let .Some(p) = cg.find_pos(oid) else { return .None }
+        exc_pos.push(p)
+    }
+
+    // Ultra-fast DFS when there are no excludes, no limit, and summary-only (order irrelevant)
+    if exc_pos.len() == 0u64 && opts.limit.is_none() && opts.summary {
+        let visited = Vec.with_capacity<u8>(total)
+        for _ in 0..total { visited.push(0u8) }
+        let stack: Vec<u32> = []
+        for p in inc_pos {
+            let idx = p.to_u64()
+            if idx < total && visited[idx] == 0u8 {
+                visited[idx] = 1u8
+                stack.push(p)
+            }
+        }
+        let emitted: Vec<bgit.oid.Oid> = []
+        while stack.len() > 0u64 {
+            let pos = try { stack.pop()? } catch { _ => break }
+            let .Some(gc) = cg.read_pos(pos) else { return .None }
+            let plen = gc.parents.len()
+            if !(opts.no_merges && plen > 1u64) {
+                emitted.push(gc.oid)
+            }
+            for pp in gc.parents {
+                let pidx = pp.to_u64()
+                if pidx < total && visited[pidx] == 0u8 {
+                    visited[pidx] = 1u8
+                    stack.push(pp)
+                }
+            }
+        }
+        return .Some(move emitted)
+    }
+
+    // Chronological walk by u32 position with dense state array:
+    // 0 = unseen, 1 = seen (interesting), 2 = seen (uninteresting)
+    let state = Vec.with_capacity<u8>(total)
+    for _ in 0..total { state.push(0u8) }
+    let frontier: Vec<(u32, i64)> = []
+
+    for ep in exc_pos {
+        let idx = ep.to_u64()
+        if idx < total && state[idx] != 2u8 {
+            let .Some(gc) = cg.read_pos(ep) else { return .None }
+            if state[idx] == 0u8 {
+                frontier.push((ep, gc.commit_ts))
+            }
+            state[idx] = 2u8
+        }
+    }
+    for ip in inc_pos {
+        let idx = ip.to_u64()
+        if idx < total && state[idx] == 0u8 {
+            let .Some(gc) = cg.read_pos(ip) else { return .None }
+            state[idx] = 1u8
+            frontier.push((ip, gc.commit_ts))
+        }
+    }
+
+    let emitted: Vec<bgit.oid.Oid> = []
+    while frontier.len() > 0u64 {
+        if opts.limit is .Some(max_n) {
+            if emitted.len() >= max_n { break }
+        }
+        let has_interesting = false
+        let best_idx: u64 = 0u64
+        let (_, best_ts_0) = frontier[0]
+        let best_ts = best_ts_0
+        for i in 0..frontier.len() {
+            let (p, ts) = frontier[i]
+            if state[p.to_u64()] == 1u8 {
+                has_interesting = true
+            }
+            if ts > best_ts {
+                best_ts = ts
+                best_idx = i
+            }
+        }
+        if !has_interesting { break }
+
+        let last_idx = frontier.len() - 1u64
+        let (pos, _) = if best_idx == last_idx {
+            try { frontier.pop()? } catch { _ => break }
+        } else {
+            let last = try { frontier.pop()? } catch { _ => break }
+            let ch = frontier[best_idx]
+            frontier[best_idx] = last
+            ch
+        }
+
+        let is_unint = state[pos.to_u64()] == 2u8
+        let .Some(gc) = cg.read_pos(pos) else { return .None }
+        for pp in gc.parents {
+            let pidx = pp.to_u64()
+            if pidx >= total { continue }
+            if is_unint {
+                if state[pidx] == 0u8 {
+                    let .Some(pgc) = cg.read_pos(pp) else { return .None }
+                    state[pidx] = 2u8
+                    frontier.push((pp, pgc.commit_ts))
+                } else {
+                    state[pidx] = 2u8
+                }
+            } else if state[pidx] == 0u8 {
+                let .Some(pgc) = cg.read_pos(pp) else { return .None }
+                state[pidx] = 1u8
+                frontier.push((pp, pgc.commit_ts))
+            }
+        }
+
+        if is_unint { continue }
+        if opts.no_merges && gc.parents.len() > 1u64 { continue }
+        emitted.push(gc.oid)
+    }
+
+    .Some(move emitted)
+}
+
+priv fn read_commit_light(
+    mut store: bgit.object.ObjectStore,
+    oid: bgit.oid.Oid,
+) -> bgit.object.CommitLight needs { std.sys.Fs } fails { bgit.Error } {
+    let raw = store.read(oid)?
+    if raw.kind != .Commit {
+        fail bgit.Error.BadObject { msg: "expected commit, got ${raw.kind.name()} for ${oid.to_hex()}" }
+    }
+    bgit.object.parse_commit_light(oid, raw.data.view_of())?
+}
+
+priv fn walk_commits_store(
+    mut store: bgit.object.ObjectStore,
+    includes: [bgit.oid.Oid],
+    excludes: [bgit.oid.Oid],
+    opts: ShortlogOpts,
+) -> Vec<bgit.oid.Oid> needs { std.sys.Fs } fails { bgit.Error } {
+    let frontier: Vec<bgit.object.CommitLight> = []
+    let seen = Set.new<bgit.oid.Oid>()
+    let unint = Set.new<bgit.oid.Oid>()
+
+    for eoid in excludes {
+        let _ = unint.insert(eoid)
+        if !seen.contains(eoid) {
+            let _ = seen.insert(eoid)
+            frontier.push(read_commit_light(mut store, eoid)?)
+        }
+    }
+    for ioid in includes {
+        if !seen.contains(ioid) {
+            let _ = seen.insert(ioid)
+            frontier.push(read_commit_light(mut store, ioid)?)
+        }
+    }
+
+    let emitted: Vec<bgit.oid.Oid> = []
+    while frontier.len() > 0u64 {
+        if opts.limit is .Some(max_n) {
+            if emitted.len() >= max_n { break }
+        }
+        let has_interesting = false
+        let best_idx: u64 = 0u64
+        let best_ts: i64 = frontier[0].commit_ts
+        for i in 0..frontier.len() {
+            if !unint.contains(frontier[i].oid) {
+                has_interesting = true
+            }
+            if frontier[i].commit_ts > best_ts {
+                best_ts = frontier[i].commit_ts
+                best_idx = i
+            }
+        }
+        if !has_interesting { break }
+
+        let last_idx = frontier.len() - 1u64
+        let cur = if best_idx == last_idx {
+            try { frontier.pop()? } catch { _ => break }
+        } else {
+            let last = try { frontier.pop()? } catch { _ => break }
+            let picked = frontier[best_idx].clone()
+            frontier[best_idx] = move last
+            move picked
+        }
+
+        let is_unint = unint.contains(cur.oid)
+        for p_oid in cur.parents {
+            if is_unint {
+                let _ = unint.insert(p_oid)
+            }
+            if !seen.contains(p_oid) {
+                let _ = seen.insert(p_oid)
+                frontier.push(read_commit_light(mut store, p_oid)?)
+            }
+        }
+
+        if is_unint { continue }
+        if opts.no_merges && cur.parents.len() > 1u64 { continue }
+        emitted.push(cur.oid)
+    }
+
+    move emitted
+}
+
+priv fn extract_summary_chunk(
+    oids: Vec<bgit.oid.Oid>,
+    objects_dir: str,
+    use_committer: bool,
+    include_email: bool,
+) -> Map<str, u64> needs { std.sys.Fs } {
+    let store = bgit.object.ObjectStore.new(objects_dir)
+    defer store.close()
+    let counts = Map.new<str, u64>()
+    for oid in oids {
+        let info_opt: Option<ShortlogInfo> = try {
+            let raw = store.read(oid)?
+            .Some(extract_shortlog_info(raw.data.view_of(), use_committer, false))
+        } catch { _ => .None }
+        if info_opt is .Some(info) {
+            let key = format_author_key(info, include_email)
+            let prev = counts.lookup(key) ?? 0u64
+            counts.insert(move key, prev + 1u64)
+        }
+    }
+    move counts
+}
+
+priv fn extract_full_chunk(
+    oids: Vec<bgit.oid.Oid>,
+    objects_dir: str,
+    use_committer: bool,
+    include_email: bool,
+) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let store = bgit.object.ObjectStore.new(objects_dir)
+    defer store.close()
+    let items = Vec.with_capacity<(str, str)>(oids.len())
+    for oid in oids {
+        let info_opt: Option<ShortlogInfo> = try {
+            let raw = store.read(oid)?
+            .Some(extract_shortlog_info(raw.data.view_of(), use_committer, true))
+        } catch { _ => .None }
+        if info_opt is .Some(info) {
+            let key = format_author_key(info, include_email)
+            items.push((move key, info.subject.clone()))
+        }
+    }
+    move items
+}
+
+priv fn split_oids(emitted: [bgit.oid.Oid], num_chunks: u64) -> Vec<Vec<bgit.oid.Oid>> {
+    let n = emitted.len
+    let chunks = Vec.with_capacity<Vec<bgit.oid.Oid>>(num_chunks)
+    let base_sz = n / num_chunks
+    let rem = n % num_chunks
+    let idx: u64 = 0u64
+    for b in 0..num_chunks {
+        let sz = base_sz + (if b < rem { 1u64 } else { 0u64 })
+        let ck = Vec.with_capacity<bgit.oid.Oid>(sz)
+        for _ in 0..sz {
+            ck.push(emitted[idx])
+            idx = idx + 1u64
+        }
+        chunks.push(move ck)
+    }
+    move chunks
+}
+
+priv fn group_before(a: AuthorGroup, b: AuthorGroup, numbered: bool) -> bool {
+    if numbered {
+        if a.count != b.count {
+            return a.count > b.count
+        }
+        return a.key < b.key
+    }
+    a.key < b.key
+}
+
+priv fn sort_groups(mut groups: Vec<AuthorGroup>, numbered: bool) {
+    // Bottom-up merge sort: O(N log N) worst-case, stable
+    let n = groups.len()
+    if n <= 1u64 { return }
+    let width: u64 = 1u64
+    while width < n {
+        let next = Vec.with_capacity<AuthorGroup>(n)
+        let i: u64 = 0u64
+        while i < n {
+            let mid = if i + width < n { i + width } else { n }
+            let right = if i + 2u64 * width < n { i + 2u64 * width } else { n }
+            let l = i
+            let r = mid
+            while l < mid && r < right {
+                if group_before(groups[l], groups[r], numbered) {
+                    next.push(groups[l].clone())
+                    l = l + 1u64
+                } else {
+                    next.push(groups[r].clone())
+                    r = r + 1u64
+                }
+            }
+            while l < mid {
+                next.push(groups[l].clone())
+                l = l + 1u64
+            }
+            while r < right {
+                next.push(groups[r].clone())
+                r = r + 1u64
+            }
+            i = i + 2u64 * width
+        }
+        groups = move next
+        width = width * 2u64
+    }
+}
+
+priv fn push_padded_u64(mut out: std.bytes.Bytes, count: u64) {
+    let s = "$count"
+    let slen = s.len()
+    if slen < 6u64 {
+        let pad = 6u64 - slen
+        for _ in 0..pad {
+            out.push_byte(32u8)
+        }
+    }
+    out.push_str(s)
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    opts: ShortlogOpts,
+) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+
+    let (includes, excludes) = resolve_shortlog_revs(r, mut store, opts)?
+    if includes.len() == 0u64 {
+        return std.bytes.Bytes.new()
+    }
+
+    let cg_opt = bgit.commit_graph.CommitGraph.open(r.objects_dir())
+    defer {
+        if move cg_opt is .Some(cg) {
+            bgit.commit_graph.CommitGraph.close(move cg)
+        }
+    }
+
+    let emitted = match try_walk_cg(cg_opt, includes.view_of(), excludes.view_of(), opts) {
+        .Some(oids) => move oids
+        .None => walk_commits_store(mut store, includes.view_of(), excludes.view_of(), opts)?
+    }
+
+    let n = emitted.len()
+    if n == 0u64 {
+        return std.bytes.Bytes.new()
+    }
+
+    let groups: Vec<AuthorGroup> = []
+    if opts.summary {
+        let counts = Map.new<str, u64>()
+        if n >= 128u64 {
+            let chunks = split_oids(emitted.view_of(), 8u64)
+            let objects_dir = r.objects_dir()
+            let use_c = opts.committer
+            let inc_e = opts.email
+            let maps = std.tasks.par_map(
+                chunks.view_of(),
+                |ck| extract_summary_chunk(ck, objects_dir, use_c, inc_e),
+            )
+            for m in maps {
+                for k in m.keys_view() {
+                    let add = m.lookup(k) ?? 0u64
+                    let prev = counts.lookup(k) ?? 0u64
+                    counts.insert(k.clone(), prev + add)
+                }
+            }
+        } else {
+            for oid in emitted {
+                let raw = store.read(oid)?
+                let info = extract_shortlog_info(raw.data.view_of(), opts.committer, false)
+                let key = format_author_key(info, opts.email)
+                let prev = counts.lookup(key) ?? 0u64
+                counts.insert(move key, prev + 1u64)
+            }
+        }
+        for k in counts.keys_view() {
+            let cnt = counts.lookup(k) ?? 0u64
+            groups.push(AuthorGroup {
+                key: k.clone(),
+                count: cnt,
+                subjects: [],
+            })
+        }
+    } else {
+        let by_author = Map.new<str, Vec<str>>()
+        if n >= 128u64 {
+            let chunks = split_oids(emitted.view_of(), 8u64)
+            let objects_dir = r.objects_dir()
+            let use_c = opts.committer
+            let inc_e = opts.email
+            let parts = std.tasks.par_map(
+                chunks.view_of(),
+                |ck| extract_full_chunk(ck, objects_dir, use_c, inc_e),
+            )
+            for part in parts {
+                for pair in part {
+                    let (key, subj) = pair
+                    let list = by_author.lookup(key) ?? []
+                    list.push(subj.clone())
+                    by_author.insert(key.clone(), move list)
+                }
+            }
+        } else {
+            for oid in emitted {
+                let raw = store.read(oid)?
+                let info = extract_shortlog_info(raw.data.view_of(), opts.committer, true)
+                let key = format_author_key(info, opts.email)
+                let list = by_author.lookup(key) ?? []
+                list.push(info.subject.clone())
+                by_author.insert(move key, move list)
+            }
+        }
+        for k in by_author.keys_view() {
+            let list = by_author.lookup(k) ?? []
+            let cnt = list.len()
+            groups.push(AuthorGroup {
+                key: k.clone(),
+                count: cnt,
+                subjects: move list,
+            })
+        }
+    }
+
+    sort_groups(mut groups, opts.numbered)
+
+    let out = std.bytes.Bytes.new()
+    if opts.summary {
+        for g in groups {
+            push_padded_u64(mut out, g.count)
+            out.push_byte(9u8) // '\t'
+            out.push_str(g.key)
+            out.push_byte(10u8)
+        }
+    } else {
+        for g in groups {
+            out.push_str("${g.key} (${g.count}):\n")
+            // Print subjects oldest-first (reverse of newest-first walk), matching C Git
+            let slen = g.subjects.len()
+            let k = slen
+            while k > 0u64 {
+                k = k - 1u64
+                out.push_str("      ${g.subjects[k]}\n")
+            }
+            out.push_byte(10u8)
+        }
+    }
+    move out
+}
+
+// --- Unit Tests ---
+
+priv fn make_sl_repo(root: str) -> bgit.repo.Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/.git/objects")?
+    std.sys.Fs.make_dir_all("$root/.git/refs/heads")?
+    std.sys.write_text("$root/.git/HEAD", "ref: refs/heads/main\n")?
+    bgit.repo.Repo {
+        root: root.clone(),
+        git_dir: "$root/.git",
+        common_dir: "$root/.git",
+    }
+}
+
+priv fn default_sl_opts() -> ShortlogOpts {
+    ShortlogOpts {
+        summary: false,
+        numbered: false,
+        email: false,
+        committer: false,
+        no_merges: false,
+        all: false,
+        rev: .None,
+        limit: .None,
+    }
+}
+
+priv fn write_sl_commit(
+    mut store: bgit.object.ObjectStore,
+    tree_oid: bgit.oid.Oid,
+    parents: [bgit.oid.Oid],
+    author_name: str,
+    author_email: str,
+    committer_name: str,
+    committer_email: str,
+    ts: i64,
+    msg: str,
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let a = bgit.object.Identity {
+        name: author_name.clone(),
+        email: author_email.clone(),
+        timestamp: ts,
+        tz: "+0000",
+    }
+    let c = bgit.object.Identity {
+        name: committer_name.clone(),
+        email: committer_email.clone(),
+        timestamp: ts,
+        tz: "+0000",
+    }
+    let raw = bgit.object.format_commit_bytes(tree_oid, parents, a, c, msg)
+    store.write(.Commit, raw.view_of())?
+}
+
+priv fn empty_sl_tree(mut store: bgit.object.ObjectStore) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let entries: Vec<bgit.object.TreeEntry> = []
+    let raw = bgit.object.format_tree_bytes(entries.view_of())
+    store.write(.Tree, raw.view_of())?
+}
+
+test "extract_shortlog_info parses author, committer, and subject without full parse" {
+    let raw = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nparent 1111111111111111111111111111111111111111\nauthor Ada Lovelace <ada@example.org> 1700000000 +0000\ncommitter Grace Hopper <grace@example.org> 1700000100 +0000\n\nfeat: fast byte scanner\n\nBody line here.\n"
+    let b = std.bytes.of_str(raw)
+
+    let a_full = extract_shortlog_info(b.view_of(), false, true)
+    assert a_full.name == "Ada Lovelace"
+    assert a_full.email == "ada@example.org"
+    assert a_full.subject == "feat: fast byte scanner"
+
+    let c_only = extract_shortlog_info(b.view_of(), true, false)
+    assert c_only.name == "Grace Hopper"
+    assert c_only.email == "grace@example.org"
+    assert c_only.subject == ""
+}
+
+test "shortlog default grouped format, -s, -n, -e, -c, --no-merges, and A..B" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let r = make_sl_repo("/sl_repo")?
+        let store = r.object_store()
+        defer store.close()
+
+        let t = empty_sl_tree(mut store)?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c1 = write_sl_commit(mut store, t, no_p.view_of(), "Bob", "bob@ex.org", "Release Bot", "bot@ex.org", 100i64, "first commit\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = write_sl_commit(mut store, t, p1.view_of(), "Ada", "ada@ex.org", "Ada", "ada@ex.org", 200i64, "add parser\n")?
+        let f1 = write_sl_commit(mut store, t, p1.view_of(), "Bob", "bob@ex.org", "Bob", "bob@ex.org", 250i64, "side branch\n")?
+        let p_merge: Vec<bgit.oid.Oid> = [c2, f1]
+        let c3 = write_sl_commit(mut store, t, p_merge.view_of(), "Bob", "bob@ex.org", "Ada", "ada@ex.org", 300i64, "merge feat\n")?
+
+        std.sys.write_text("/sl_repo/.git/refs/heads/main", "${c3.to_hex()}\n")?
+        std.sys.write_text("/sl_repo/.git/refs/heads/feat", "${f1.to_hex()}\n")?
+
+        // Default grouped format (alphabetical by author, subjects oldest-first)
+        let def_out = run(r, default_sl_opts())?.to_str()?
+        let expected_def = "Ada (1):\n      add parser\n\nBob (3):\n      first commit\n      side branch\n      merge feat\n\n"
+        assert def_out == expected_def
+
+        // -s -n -e (numbered: count desc then name asc)
+        let sne = default_sl_opts()
+        sne.summary = true
+        sne.numbered = true
+        sne.email = true
+        let sne_out = run(r, sne)?.to_str()?
+        assert sne_out == "     3\tBob <bob@ex.org>\n     1\tAda <ada@ex.org>\n"
+
+        // -s -n -c (committer instead of author)
+        let snc = default_sl_opts()
+        snc.summary = true
+        snc.numbered = true
+        snc.committer = true
+        let snc_out = run(r, snc)?.to_str()?
+        assert snc_out == "     2\tAda\n     1\tBob\n     1\tRelease Bot\n"
+
+        // --no-merges -s
+        let nm = default_sl_opts()
+        nm.summary = true
+        nm.no_merges = true
+        let nm_out = run(r, nm)?.to_str()?
+        assert nm_out == "     1\tAda\n     2\tBob\n"
+
+        // A..B range: feat..main -> c3 (Bob), c2 (Ada)
+        let rng = default_sl_opts()
+        rng.summary = true
+        rng.rev = .Some("feat..main")
+        let rng_out = run(r, rng)?.to_str()?
+        assert rng_out == "     1\tAda\n     1\tBob\n"
+
+        // --limit 2 -s -n -> c3 (Bob), f1 (Bob)
+        let lim = default_sl_opts()
+        lim.summary = true
+        lim.numbered = true
+        lim.limit = .Some(2u64)
+        let lim_out = run(r, lim)?.to_str()?
+        assert lim_out == "     2\tBob\n"
+    }
+}
+
+test "shortlog --all includes commits across multiple branches" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let r = make_sl_repo("/sl_all")?
+        let store = r.object_store()
+        defer store.close()
+
+        let t = empty_sl_tree(mut store)?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c1 = write_sl_commit(mut store, t, no_p.view_of(), "Ada", "ada@ex.org", "Ada", "ada@ex.org", 100i64, "root\n")?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = write_sl_commit(mut store, t, p1.view_of(), "Cara", "cara@ex.org", "Cara", "cara@ex.org", 200i64, "other branch\n")?
+
+        std.sys.write_text("/sl_all/.git/refs/heads/main", "${c1.to_hex()}\n")?
+        std.sys.write_text("/sl_all/.git/refs/heads/other", "${c2.to_hex()}\n")?
+
+        let opts = default_sl_opts()
+        opts.all = true
+        opts.summary = true
+        let out = run(r, opts)?.to_str()?
+        assert out == "     1\tAda\n     1\tCara\n"
+    }
+}
+
+test "shortlog parallel extraction path (>= 128 commits)" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let r = make_sl_repo("/sl_par")?
+        let store = r.object_store()
+        defer store.close()
+
+        let t = empty_sl_tree(mut store)?
+        let cur_parents: Vec<bgit.oid.Oid> = []
+        let head_oid = bgit.oid.Oid.zero()
+        for i in 0u64..135u64 {
+            let who = if i % 3u64 == 0u64 { "Ada" } else { "Bob" }
+            let mail = if i % 3u64 == 0u64 { "ada@ex.org" } else { "bob@ex.org" }
+            let c = write_sl_commit(
+                mut store,
+                t,
+                cur_parents.view_of(),
+                who,
+                mail,
+                who,
+                mail,
+                1000i64 + i.to_i64(),
+                "commit $i\n",
+            )?
+            cur_parents = [c]
+            head_oid = c
+        }
+        std.sys.write_text("/sl_par/.git/refs/heads/main", "${head_oid.to_hex()}\n")?
+
+        // Summary parallel path: 45 Ada, 90 Bob
+        let s_opts = default_sl_opts()
+        s_opts.summary = true
+        s_opts.numbered = true
+        let s_out = run(r, s_opts)?.to_str()?
+        assert s_out == "    90\tBob\n    45\tAda\n"
+
+        // Full grouped parallel path: verify oldest-first order preserved across chunks
+        let f_opts = default_sl_opts()
+        let f_out = run(r, f_opts)?.to_str()?
+        assert f_out.starts_with("Ada (45):\n      commit 0\n      commit 3\n")
+        assert f_out.contains("      commit 132\n\nBob (90):\n      commit 1\n      commit 2\n")
+    }
+}

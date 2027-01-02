@@ -1,0 +1,875 @@
+namespace bgit.describe_cmd
+
+pub struct DescribeOpts {
+    pub tags: bool
+    pub all: bool
+    pub long_fmt: bool
+    pub always: bool
+    pub exact_match: bool
+    pub first_parent: bool
+    pub abbrev: Option<u64>
+    pub dirty: Option<str>
+    pub match_pat: Option<str>
+    pub rev: Option<str>
+}
+
+pub fn DescribeOpts.default() -> DescribeOpts {
+    DescribeOpts {
+        tags: false,
+        all: false,
+        long_fmt: false,
+        always: false,
+        exact_match: false,
+        first_parent: false,
+        abbrev: .None,
+        dirty: .None,
+        match_pat: .None,
+        rev: .None,
+    }
+}
+
+priv struct CandidateRef {
+    pub name: str
+    pub prio: u8 // 2 = annotated tag, 1 = lightweight tag, 0 = branch/remote
+    pub tagger_ts: i64
+}
+
+priv struct RawRefEntry {
+    pub oid: bgit.oid.Oid
+    pub peeled: Option<bgit.oid.Oid>
+}
+
+/// Simple `*` / `?` glob matcher (byte-level, O(N*M) worst-case, zero allocations).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let plen = pattern.len()
+    let tlen = text.len()
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0u64
+
+    while ti < tlen {
+        if pi < plen && (pattern.byte(pi) == 63u8 || pattern.byte(pi) == text.byte(ti)) {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if pi < plen && pattern.byte(pi) == 42u8 {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi = pi + 1u64
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1u64
+            star_ti = star_ti + 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+
+    while pi < plen && pattern.byte(pi) == 42u8 {
+        pi = pi + 1u64
+    }
+    pi == plen
+}
+
+priv fn is_better_candidate(a: CandidateRef, b: CandidateRef) -> bool {
+    if a.prio != b.prio { return a.prio > b.prio }
+    if a.tagger_ts != b.tagger_ts { return a.tagger_ts > b.tagger_ts }
+    a.name < b.name
+}
+
+priv fn insert_candidate(
+    mut map: Map<bgit.oid.Oid, CandidateRef>,
+    commit_oid: bgit.oid.Oid,
+    move cand: CandidateRef,
+) {
+    if map.lookup(commit_oid) is .Some(existing) {
+        if is_better_candidate(cand, existing) {
+            map.insert(commit_oid, move cand)
+        }
+    } else {
+        map.insert(commit_oid, move cand)
+    }
+}
+
+priv fn read_packed_refs_with_peeled(common_dir: str) -> Map<str, RawRefEntry> needs { std.sys.Fs } {
+    let out = Map.new<str, RawRefEntry>()
+    let path = std.path.join(common_dir, "packed-refs")
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return move out }
+    let last_ref: Option<str> = .None
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") {
+            last_ref = .None
+            continue
+        }
+        if t.starts_with("^") {
+            if last_ref is .Some(ref_name) {
+                let p_hex = t[1..t.len()].trim()
+                let p_oid_opt: Option<bgit.oid.Oid> = try {
+                    .Some(bgit.oid.Oid.from_hex(p_hex)?)
+                } catch { _ => .None }
+                if p_oid_opt is .Some(p_oid) {
+                    if out.lookup(ref_name) is .Some(entry) {
+                        out.insert(
+                            ref_name.clone(),
+                            RawRefEntry { oid: entry.oid, peeled: .Some(p_oid) },
+                        )
+                    }
+                }
+            }
+            last_ref = .None
+            continue
+        }
+        let sp = try { t.find(" ")? } catch { _ => { last_ref = .None; continue } }
+        let hex = t[0..sp].clone()
+        let name = t[(sp + 1)..t.len()].trim()
+        let oid_opt: Option<bgit.oid.Oid> = try {
+            .Some(bgit.oid.Oid.from_hex(hex)?)
+        } catch { _ => .None }
+        if oid_opt is .Some(oid) {
+            out.insert(name.clone(), RawRefEntry { oid, peeled: .None })
+            last_ref = .Some(move name)
+        } else {
+            last_ref = .None
+        }
+    }
+    move out
+}
+
+priv fn walk_loose_refs_dir(
+    dir: str,
+    ref_prefix: str,
+    mut out: Map<str, RawRefEntry>,
+) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if !exists { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        let ref_name = "${ref_prefix}${e.name}"
+        if e.kind == .Dir {
+            walk_loose_refs_dir(full, "${ref_name}/", mut out)
+        } else {
+            let text = try { std.sys.Fs.read_text(full)? } catch { _ => continue }
+            let trimmed = text.trim()
+            if trimmed.starts_with("ref:") {
+                // Skip symbolic refs (e.g. refs/remotes/origin/HEAD)
+                continue
+            }
+            let oid_opt: Option<bgit.oid.Oid> = try {
+                .Some(bgit.oid.Oid.from_hex(trimmed)?)
+            } catch { _ => .None }
+            if oid_opt is .Some(oid) {
+                // Loose ref overrides any packed-refs entry (and invalidates stale peeled hint)
+                out.insert(move ref_name, RawRefEntry { oid, peeled: .None })
+            }
+        }
+    }
+}
+
+priv fn cg_has_commit(
+    cg_opt: Option<bgit.commit_graph.CommitGraph>,
+    oid: bgit.oid.Oid,
+) -> bool {
+    let .Some(cg) = cg_opt else { return false }
+    cg.find_pos(oid).is_some()
+}
+
+/// Peel `oid` to a commit OID, returning `(commit_oid, is_annotated_tag, tagger_ts)` if it reaches a commit.
+priv fn peel_candidate_oid(
+    mut store: bgit.object.ObjectStore,
+    cg_opt: Option<bgit.commit_graph.CommitGraph>,
+    oid: bgit.oid.Oid,
+    packed_peeled: Option<bgit.oid.Oid>,
+) -> Option<(bgit.oid.Oid, bool, i64)> needs { std.sys.Fs } {
+    // Fast path: packed-refs already peeled this annotated tag and CommitGraph confirms it's a commit
+    if packed_peeled is .Some(peeled) {
+        if cg_has_commit(cg_opt, peeled) {
+            return .Some((peeled, true, 0i64))
+        }
+        // Verify peeled target is a commit (or peel further if tag-of-tag)
+        let res: Option<(bgit.oid.Oid, bool, i64)> = try {
+            let raw = store.read(peeled)?
+            match raw.kind {
+                .Commit => .Some((peeled, true, 0i64))
+                .Tag => {
+                    let c = bgit.repo.peel_to_commit(mut store, peeled)?
+                    .Some((c.oid, true, 0i64))
+                }
+                _ => .None
+            }
+        } catch { _ => .None }
+        return res
+    }
+
+    // Fast path: if CommitGraph already knows `oid`, it's directly a commit (not an annotated tag)
+    if cg_has_commit(cg_opt, oid) {
+        return .Some((oid, false, 0i64))
+    }
+
+    // Read from ObjectStore and peel any tag chain
+    let cur = oid
+    let saw_tag = false
+    let tagger_ts: i64 = 0i64
+    for _ in 0..16u64 {
+        let raw = try { store.read(cur)? } catch { _ => return .None }
+        match raw.kind {
+            .Commit => return .Some((cur, saw_tag, tagger_ts))
+            .Tag => {
+                let tag = try {
+                    bgit.object.parse_tag(cur, raw.data.view_of())?
+                } catch { _ => return .None }
+                if !saw_tag {
+                    if tag.tagger is .Some(id) {
+                        tagger_ts = id.timestamp
+                    }
+                }
+                saw_tag = true
+                cur = tag.target
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn collect_candidates(
+    r: bgit.repo.Repo,
+    mut store: bgit.object.ObjectStore,
+    cg_opt: Option<bgit.commit_graph.CommitGraph>,
+    opts: DescribeOpts,
+) -> Map<bgit.oid.Oid, CandidateRef> needs { std.sys.Fs } {
+    let raw_refs = read_packed_refs_with_peeled(r.common_dir)
+    walk_loose_refs_dir(std.path.join(r.common_dir, "refs/tags"), "refs/tags/", mut raw_refs)
+    if opts.all {
+        walk_loose_refs_dir(std.path.join(r.common_dir, "refs/heads"), "refs/heads/", mut raw_refs)
+        walk_loose_refs_dir(std.path.join(r.common_dir, "refs/remotes"), "refs/remotes/", mut raw_refs)
+    }
+
+    let cands = Map.new<bgit.oid.Oid, CandidateRef>()
+    for ref_name in raw_refs.keys_view() {
+        let .Some(entry) = raw_refs.lookup(ref_name) else { continue }
+        if ref_name.starts_with("refs/tags/") {
+            let short = ref_name[10..ref_name.len()].clone()
+            if opts.match_pat is .Some(pat) {
+                if !glob_match(pat, short) { continue }
+            }
+            let .Some((commit_oid, is_annotated, tagger_ts)) = peel_candidate_oid(
+                mut store,
+                cg_opt,
+                entry.oid,
+                entry.peeled,
+            ) else { continue }
+            if is_annotated {
+                insert_candidate(
+                    mut cands,
+                    commit_oid,
+                    move CandidateRef { name: move short, prio: 2u8, tagger_ts },
+                )
+            } else if opts.tags || opts.all {
+                let disp = if opts.tags { move short } else { "tags/$short" }
+                insert_candidate(
+                    mut cands,
+                    commit_oid,
+                    move CandidateRef { name: move disp, prio: 1u8, tagger_ts: 0i64 },
+                )
+            }
+        } else if opts.all && ref_name.starts_with("refs/heads/") {
+            let short = ref_name[11..ref_name.len()].clone()
+            let disp = "heads/$short"
+            if opts.match_pat is .Some(pat) {
+                if !glob_match(pat, disp) && !glob_match(pat, short) { continue }
+            }
+            let .Some((commit_oid, _, _)) = peel_candidate_oid(
+                mut store,
+                cg_opt,
+                entry.oid,
+                entry.peeled,
+            ) else { continue }
+            insert_candidate(
+                mut cands,
+                commit_oid,
+                move CandidateRef { name: move disp, prio: 0u8, tagger_ts: 0i64 },
+            )
+        } else if opts.all && ref_name.starts_with("refs/remotes/") {
+            let short = ref_name[13..ref_name.len()].clone()
+            let disp = "remotes/$short"
+            if opts.match_pat is .Some(pat) {
+                if !glob_match(pat, disp) && !glob_match(pat, short) { continue }
+            }
+            let .Some((commit_oid, _, _)) = peel_candidate_oid(
+                mut store,
+                cg_opt,
+                entry.oid,
+                entry.peeled,
+            ) else { continue }
+            insert_candidate(
+                mut cands,
+                commit_oid,
+                move CandidateRef { name: move disp, prio: 0u8, tagger_ts: 0i64 },
+            )
+        }
+    }
+    move cands
+}
+
+/// Fast CommitGraph u32-position BFS with generation-number pruning.
+/// Returns `.None` if CommitGraph cannot answer (fallback to ObjectStore),
+/// or `.Some(res)` where `res` is `.Some((cand, depth))` or `.None` (no reachable tag).
+priv fn find_closest_cg(
+    cg_opt: Option<bgit.commit_graph.CommitGraph>,
+    target_oid: bgit.oid.Oid,
+    candidates: Map<bgit.oid.Oid, CandidateRef>,
+    first_parent: bool,
+) -> Option<Option<(CandidateRef, u64)>> {
+    let .Some(cg) = cg_opt else { return .None }
+    let .Some(start_pos) = cg.find_pos(target_oid) else { return .None }
+
+    // Map candidate commit OIDs to u32 positions and compute minimum candidate generation
+    let pos_cands = Map.new<u32, CandidateRef>()
+    let min_cand_gen: u32 = 0xffffffffu32
+    let any_zero_gen = false
+    for oid in candidates.keys_view() {
+        if cg.find_pos(oid) is .Some(pos) {
+            if candidates.lookup(oid) is .Some(c) {
+                pos_cands.insert(pos, move c)
+                let g = cg.generation_at(pos)
+                if g == 0u32 {
+                    any_zero_gen = true
+                } else if g < min_cand_gen {
+                    min_cand_gen = g
+                }
+            }
+        }
+    }
+    if pos_cands.len() == 0u64 {
+        return .Some(.None)
+    }
+    let prune_gen: u32 = if any_zero_gen || min_cand_gen == 0xffffffffu32 { 0u32 } else { min_cand_gen }
+
+    let visited = Set.new<u32>()
+    let _ = visited.insert(start_pos)
+    let queue: Vec<(u32, u64)> = [(start_pos, 0u64)]
+    let q_head: u64 = 0u64
+
+    let best: Option<(CandidateRef, u64, i64)> = .None
+    let best_depth: Option<u64> = .None
+
+    while q_head < queue.len() {
+        let (pos, depth) = queue[q_head]
+        q_head = q_head + 1u64
+
+        if best_depth is .Some(bd) {
+            if depth > bd { break }
+        }
+
+        if pos_cands.lookup(pos) is .Some(cand) {
+            let cts: i64 = match cg.read_pos(pos) {
+                .Some(gc) => gc.commit_ts
+                .None => 0i64
+            }
+            best_depth = .Some(depth)
+            match best {
+                .None => {
+                    best = .Some((move cand, depth, cts))
+                }
+                .Some((cur_c, _, cur_ts)) => {
+                    let take = if cand.prio != cur_c.prio {
+                        cand.prio > cur_c.prio
+                    } else if cts != cur_ts {
+                        cts > cur_ts
+                    } else {
+                        is_better_candidate(cand, cur_c)
+                    }
+                    if take {
+                        best = .Some((move cand, depth, cts))
+                    }
+                }
+            }
+            continue
+        }
+
+        if best_depth.is_some() {
+            // Already found a candidate at this depth; don't enqueue deeper commits
+            continue
+        }
+
+        let .Some(gc) = cg.read_pos(pos) else { return .None }
+        let plen = gc.parents.len()
+        let walk_n = if first_parent && plen > 1u64 { 1u64 } else { plen }
+        for i in 0..walk_n {
+            let pp = gc.parents[i]
+            if visited.contains(pp) { continue }
+            if prune_gen > 0u32 {
+                let pg = cg.generation_at(pp)
+                if pg > 0u32 && pg < prune_gen {
+                    continue
+                }
+            }
+            let _ = visited.insert(pp)
+            queue.push((pp, depth + 1u64))
+        }
+    }
+
+    match move best {
+        .Some((c, d, _)) => .Some(.Some((move c, d)))
+        .None => .Some(.None)
+    }
+}
+
+/// Fallback BFS over ObjectStore when CommitGraph is absent or incomplete.
+priv fn find_closest_store(
+    mut store: bgit.object.ObjectStore,
+    target_oid: bgit.oid.Oid,
+    candidates: Map<bgit.oid.Oid, CandidateRef>,
+    first_parent: bool,
+) -> Option<(CandidateRef, u64)> needs { std.sys.Fs } fails { bgit.Error } {
+    if candidates.len() == 0u64 { return .None }
+
+    let visited = Set.new<bgit.oid.Oid>()
+    let _ = visited.insert(target_oid)
+    let queue: Vec<(bgit.oid.Oid, u64)> = [(target_oid, 0u64)]
+    let q_head: u64 = 0u64
+
+    let best: Option<(CandidateRef, u64, i64)> = .None
+    let best_depth: Option<u64> = .None
+
+    while q_head < queue.len() {
+        let (oid, depth) = queue[q_head]
+        q_head = q_head + 1u64
+
+        if best_depth is .Some(bd) {
+            if depth > bd { break }
+        }
+
+        let raw = store.read(oid)?
+        if raw.kind != .Commit { continue }
+        let cl = bgit.object.parse_commit_light(oid, raw.data.view_of())?
+
+        if candidates.lookup(oid) is .Some(cand) {
+            best_depth = .Some(depth)
+            match best {
+                .None => {
+                    best = .Some((move cand, depth, cl.commit_ts))
+                }
+                .Some((cur_c, _, cur_ts)) => {
+                    let take = if cand.prio != cur_c.prio {
+                        cand.prio > cur_c.prio
+                    } else if cl.commit_ts != cur_ts {
+                        cl.commit_ts > cur_ts
+                    } else {
+                        is_better_candidate(cand, cur_c)
+                    }
+                    if take {
+                        best = .Some((move cand, depth, cl.commit_ts))
+                    }
+                }
+            }
+            continue
+        }
+
+        if best_depth.is_some() { continue }
+
+        let plen = cl.parents.len()
+        let walk_n = if first_parent && plen > 1u64 { 1u64 } else { plen }
+        for i in 0..walk_n {
+            let p_oid = cl.parents[i]
+            if !visited.contains(p_oid) {
+                let _ = visited.insert(p_oid)
+                queue.push((p_oid, depth + 1u64))
+            }
+        }
+    }
+
+    match move best {
+        .Some((c, d, _)) => .Some((move c, d))
+        .None => .None
+    }
+}
+
+priv fn is_worktree_dirty(
+    r: bgit.repo.Repo,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
+    let entries = bgit.status.compute_status(r)?
+    for e in entries {
+        // Untracked files ('?', '?') do not make `git describe --dirty` dirty
+        if !(e.x == 63u8 && e.y == 63u8) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_describe(
+    target_oid: bgit.oid.Oid,
+    found: Option<(CandidateRef, u64)>,
+    opts: DescribeOpts,
+    dirty_suffix: str,
+) -> str fails { bgit.Error } {
+    let abbrev = opts.abbrev ?? 7u64
+    let base = match found {
+        .Some((cand, depth)) => {
+            if (depth == 0u64 || abbrev == 0u64) && !opts.long_fmt {
+                cand.name.clone()
+            } else {
+                let eff_abbrev = if abbrev == 0u64 { 7u64 } else { abbrev }
+                "${cand.name}-${depth}-g${target_oid.short(eff_abbrev)}"
+            }
+        }
+        .None => {
+            if opts.always {
+                let eff_abbrev = if abbrev == 0u64 { 7u64 } else { abbrev }
+                target_oid.short(eff_abbrev)
+            } else if opts.exact_match {
+                fail bgit.Error.NotFound {
+                    what: "no tag exactly matches '${target_oid.to_hex()}'",
+                }
+            } else {
+                fail bgit.Error.NotFound {
+                    what: "No names found, cannot describe anything.",
+                }
+            }
+        }
+    }
+    "${base}${dirty_suffix}\n"
+}
+
+pub fn run(
+    r: bgit.repo.Repo,
+    opts: DescribeOpts,
+) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Error } {
+    let store = r.object_store()
+    defer store.close()
+
+    let rev_spec = match opts.rev {
+        .Some(s) => s.clone()
+        .None => "HEAD"
+    }
+    let resolved_oid = r.resolve_rev(mut store, rev_spec)?
+    let target_commit = bgit.repo.peel_to_commit(mut store, resolved_oid)?
+    let target_oid = target_commit.oid
+
+    let cg_opt = bgit.commit_graph.CommitGraph.open(r.objects_dir())
+    defer {
+        if move cg_opt is .Some(cg) {
+            bgit.commit_graph.CommitGraph.close(move cg)
+        }
+    }
+
+    let candidates = collect_candidates(r, mut store, cg_opt, opts)
+
+    let found: Option<(CandidateRef, u64)> = if candidates.lookup(target_oid) is .Some(exact) {
+        .Some((move exact, 0u64))
+    } else if opts.exact_match {
+        .None
+    } else {
+        match find_closest_cg(cg_opt, target_oid, candidates, opts.first_parent) {
+            .Some(res) => move res
+            .None => find_closest_store(mut store, target_oid, candidates, opts.first_parent)?
+        }
+    }
+
+    let dirty_suffix = if opts.rev.is_none() {
+        match opts.dirty {
+            .Some(mark) => {
+                if is_worktree_dirty(r)? {
+                    if mark.is_empty() { "-dirty" } else { mark.clone() }
+                } else {
+                    ""
+                }
+            }
+            .None => ""
+        }
+    } else {
+        ""
+    }
+
+    format_describe(target_oid, found, opts, dirty_suffix)?
+}
+
+// ---------------------------------------------------------------------------
+// MemFs Unit Tests
+// ---------------------------------------------------------------------------
+
+priv fn make_test_repo(root: str) -> bgit.repo.Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let git_dir = std.path.join(root, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/tags"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/remotes/origin"))?
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    bgit.repo.Repo {
+        root: root.clone(),
+        git_dir: git_dir.clone(),
+        common_dir: git_dir,
+    }
+}
+
+priv fn make_test_commit(
+    r: bgit.repo.Repo,
+    parents: [bgit.oid.Oid],
+    content: str,
+    msg: str,
+    ts: i64,
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let blob_oid = bgit.object.write_loose_object(
+        r.objects_dir(),
+        .Blob,
+        std.bytes.of_str(content).view_of(),
+    )?
+    let entries: Vec<bgit.object.TreeEntry> = [
+        bgit.object.TreeEntry { mode: 0o100644u32, name: "file.txt", oid: blob_oid },
+    ]
+    let tree_bytes = bgit.object.format_tree_bytes(entries.view_of())
+    let tree_oid = bgit.object.write_loose_object(r.objects_dir(), .Tree, tree_bytes.view_of())?
+    let id = bgit.object.Identity {
+        name: "Ada",
+        email: "ada@ex.org",
+        timestamp: ts,
+        tz: "+0000",
+    }
+    let commit_bytes = bgit.object.format_commit_bytes(tree_oid, parents, id, id, msg)
+    bgit.object.write_loose_object(r.objects_dir(), .Commit, commit_bytes.view_of())?
+}
+
+priv fn make_annotated_tag(
+    r: bgit.repo.Repo,
+    name: str,
+    target: bgit.oid.Oid,
+    ts: i64,
+) -> bgit.oid.Oid needs { std.sys.Fs } fails { bgit.Error } {
+    let tagger = bgit.object.Identity {
+        name: "Ada",
+        email: "ada@ex.org",
+        timestamp: ts,
+        tz: "+0000",
+    }
+    let tag_bytes = bgit.object.format_tag_bytes(target, .Commit, name, tagger, "release $name\n")
+    let tag_oid = bgit.object.write_loose_object(r.objects_dir(), .Tag, tag_bytes.view_of())?
+    let ref_path = std.path.join(r.common_dir, "refs/tags/$name")
+    std.sys.write_text(ref_path, "${tag_oid.to_hex()}\n") catch {
+        e => fail bgit.Error.Io { msg: "$e" }
+    }
+    tag_oid
+}
+
+test "glob_match supports * and ? wildcards" {
+    assert glob_match("v*", "v1.0.0")
+    assert glob_match("v?.?", "v1.2")
+    assert !glob_match("v?.?", "v10.2")
+    assert glob_match("release-*-rc?", "release-2.0-rc1")
+    assert !glob_match("release-*-rc?", "release-2.0-rc10")
+    assert glob_match("*", "")
+    assert glob_match("exact", "exact")
+    assert !glob_match("exact", "exact2")
+}
+
+test "describe annotated vs lightweight tags, distance > 0, --long, --abbrev" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
+        let r = make_test_repo("/repo")?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c1 = make_test_commit(r, no_p.view_of(), "v1\n", "first\n", 1700000001)?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = make_test_commit(r, p1.view_of(), "v2\n", "second\n", 1700000002)?
+        let p2: Vec<bgit.oid.Oid> = [c2]
+        let c3 = make_test_commit(r, p2.view_of(), "v3\n", "third\n", 1700000003)?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c3.to_hex()}\n")?
+
+        // No tags yet -> NotFound error
+        let no_tags_err = try {
+            let _ = run(r, DescribeOpts.default())?
+            false
+        } catch {
+            bgit.Error.NotFound { .. } => true
+            _ => false
+        }
+        assert no_tags_err
+
+        // --always falls back to short OID when no tags exist
+        let always_opts = DescribeOpts.default()
+        always_opts.always = true
+        assert run(r, always_opts)? == "${c3.short(7)}\n"
+
+        // Lightweight tag on c2 is ignored by default, found with --tags
+        std.sys.write_text("/repo/.git/refs/tags/lw-v2", "${c2.to_hex()}\n")?
+        let still_err = try {
+            let _ = run(r, DescribeOpts.default())?
+            false
+        } catch {
+            bgit.Error.NotFound { .. } => true
+            _ => false
+        }
+        assert still_err
+
+        let tags_opts = DescribeOpts.default()
+        tags_opts.tags = true
+        assert run(r, tags_opts)? == "lw-v2-1-g${c3.short(7)}\n"
+
+        // Annotated tag on c1 is found by default at distance 2
+        let _ = make_annotated_tag(r, "v1.0", c1, 1700000010)?
+        assert run(r, DescribeOpts.default())? == "v1.0-2-g${c3.short(7)}\n"
+
+        // Exact match on c1 via rev
+        let rev_opts = DescribeOpts.default()
+        rev_opts.rev = .Some(c1.to_hex())
+        assert run(r, rev_opts)? == "v1.0\n"
+
+        // --long on exact match prints <tag>-0-g<short>
+        let long_opts = DescribeOpts.default()
+        long_opts.rev = .Some(c1.to_hex())
+        long_opts.long_fmt = true
+        assert run(r, long_opts)? == "v1.0-0-g${c1.short(7)}\n"
+
+        // --abbrev=10
+        let abbrev10 = DescribeOpts.default()
+        abbrev10.abbrev = .Some(10u64)
+        assert run(r, abbrev10)? == "v1.0-2-g${c3.short(10)}\n"
+
+        // --abbrev=0 without --long prints only tag name
+        let abbrev0 = DescribeOpts.default()
+        abbrev0.abbrev = .Some(0u64)
+        assert run(r, abbrev0)? == "v1.0\n"
+    }
+}
+
+test "describe --all, --exact-match, --match, and packed-refs" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
+        let r = make_test_repo("/repo")?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c1 = make_test_commit(r, no_p.view_of(), "v1\n", "first\n", 1700000001)?
+        let p1: Vec<bgit.oid.Oid> = [c1]
+        let c2 = make_test_commit(r, p1.view_of(), "v2\n", "second\n", 1700000002)?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c2.to_hex()}\n")?
+        std.sys.write_text("/repo/.git/refs/remotes/origin/main", "${c1.to_hex()}\n")?
+
+        // --all matches heads/main at distance 0
+        let all_opts = DescribeOpts.default()
+        all_opts.all = true
+        assert run(r, all_opts)? == "heads/main\n"
+
+        // --all on c1 matches remotes/origin/main
+        let all_c1 = DescribeOpts.default()
+        all_c1.all = true
+        all_c1.rev = .Some(c1.to_hex())
+        assert run(r, all_c1)? == "remotes/origin/main\n"
+
+        // Add packed annotated tag (with peeled ^ line) and loose annotated tag
+        let tag1_oid = make_annotated_tag(r, "alpha-1", c1, 1700000010)?
+        // Move alpha-1 into packed-refs and delete loose file
+        std.sys.Fs.remove("/repo/.git/refs/tags/alpha-1")?
+        std.sys.write_text(
+            "/repo/.git/packed-refs",
+            "# pack-refs with: peeled fully-peeled sorted\n${tag1_oid.to_hex()} refs/tags/alpha-1\n^${c1.to_hex()}\n",
+        )?
+        let _ = make_annotated_tag(r, "beta-2", c2, 1700000020)?
+
+        // --match filters tag names
+        let m_alpha = DescribeOpts.default()
+        m_alpha.match_pat = .Some("alpha-*")
+        assert run(r, m_alpha)? == "alpha-1-1-g${c2.short(7)}\n"
+
+        let m_beta = DescribeOpts.default()
+        m_beta.match_pat = .Some("beta-*")
+        assert run(r, m_beta)? == "beta-2\n"
+
+        // --exact-match fails when HEAD has no matching tag
+        let em_fail = DescribeOpts.default()
+        em_fail.exact_match = true
+        em_fail.match_pat = .Some("alpha-*")
+        let got_err = try {
+            let _ = run(r, em_fail)?
+            false
+        } catch {
+            bgit.Error.NotFound { .. } => true
+            _ => false
+        }
+        assert got_err
+
+        // --exact-match succeeds when matching tag is at HEAD
+        let em_ok = DescribeOpts.default()
+        em_ok.exact_match = true
+        em_ok.match_pat = .Some("beta-*")
+        assert run(r, em_ok)? == "beta-2\n"
+    }
+}
+
+test "describe --dirty detects modified worktree and ignores untracked files" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
+        let r = make_test_repo("/repo")?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let c1 = make_test_commit(r, no_p.view_of(), "hello\n", "init\n", 1700000001)?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${c1.to_hex()}\n")?
+        let _ = make_annotated_tag(r, "v1.0", c1, 1700000010)?
+
+        // Populate working tree + index matching c1 cleanly
+        let blob_oid = bgit.oid.hash_object("blob", std.bytes.of_str("hello\n").view_of())
+        std.sys.write_text("/repo/file.txt", "hello\n")?
+        let entries: Vec<bgit.index.IndexEntry> = [
+            bgit.index.IndexEntry {
+                ctime_s: 0u32,
+                ctime_ns: 0u32,
+                mtime_s: 0u32,
+                mtime_ns: 0u32,
+                dev: 0u32,
+                ino: 0u32,
+                mode: 0o100644u32,
+                uid: 0u32,
+                gid: 0u32,
+                file_size: 6u32,
+                oid: blob_oid,
+                flags: 8u16,
+                stage: 0u8,
+                path: "file.txt",
+            },
+        ]
+        bgit.index.write_index(r.git_dir, entries.view_of(), .None)?
+
+        // Clean worktree (+ untracked file should still be clean!)
+        std.sys.write_text("/repo/untracked.txt", "ignored by dirty\n")?
+        let dirty_opts = DescribeOpts.default()
+        dirty_opts.dirty = .Some("-dirty")
+        assert run(r, dirty_opts)? == "v1.0\n"
+
+        // Modify tracked file -> dirty!
+        std.sys.write_text("/repo/file.txt", "modified\n")?
+        let dirty_opts2 = DescribeOpts.default()
+        dirty_opts2.dirty = .Some("-dirty")
+        assert run(r, dirty_opts2)? == "v1.0-dirty\n"
+
+        // Custom dirty mark
+        let dirty_custom = DescribeOpts.default()
+        dirty_custom.dirty = .Some(".mod")
+        assert run(r, dirty_custom)? == "v1.0.mod\n"
+
+        // --dirty is not appended when explicit rev is given
+        let dirty_with_rev = DescribeOpts.default()
+        dirty_with_rev.dirty = .Some("-dirty")
+        dirty_with_rev.rev = .Some("HEAD")
+        assert run(r, dirty_with_rev)? == "v1.0\n"
+    }
+}
+
+test "describe --first-parent follows only first parent across merge commits" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
+        let r = make_test_repo("/repo")?
+        let no_p: Vec<bgit.oid.Oid> = []
+        let base = make_test_commit(r, no_p.view_of(), "base\n", "base\n", 1700000001)?
+        let p_base: Vec<bgit.oid.Oid> = [base]
+        let main1 = make_test_commit(r, p_base.view_of(), "main1\n", "main1\n", 1700000002)?
+        let side1 = make_test_commit(r, p_base.view_of(), "side1\n", "side1\n", 1700000003)?
+        let merge_p: Vec<bgit.oid.Oid> = [main1, side1]
+        let merge_c = make_test_commit(r, merge_p.view_of(), "merged\n", "merge\n", 1700000004)?
+        std.sys.write_text("/repo/.git/refs/heads/main", "${merge_c.to_hex()}\n")?
+
+        let _ = make_annotated_tag(r, "v-base", base, 1700000010)?
+        let _ = make_annotated_tag(r, "v-side", side1, 1700000020)?
+
+        // Default walks both parents -> finds closer v-side at distance 1
+        assert run(r, DescribeOpts.default())? == "v-side-1-g${merge_c.short(7)}\n"
+
+        // --first-parent ignores side1 -> finds v-base at distance 2
+        let fp = DescribeOpts.default()
+        fp.first_parent = true
+        assert run(r, fp)? == "v-base-2-g${merge_c.short(7)}\n"
+    }
+}

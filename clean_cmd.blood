@@ -1,0 +1,567 @@
+namespace bgit.clean_cmd
+
+pub struct CleanOpts {
+    pub force: bool
+    pub force_count: u8
+    pub dry_run: bool
+    pub dirs: bool
+    pub remove_ignored: bool
+    pub only_ignored: bool
+    pub quiet: bool
+    pub paths: Vec<str>
+}
+
+priv struct CleanTarget {
+    pub display: str
+    pub rel: str
+    pub is_dir: bool
+}
+
+priv fn load_global_excludes(
+    cfg: bgit.config.GitConfig,
+    mut m: bgit.ignore.IgnoreMatcher,
+) needs { std.sys.Fs, std.sys.Env } {
+    if cfg.get("core.excludesfile") is .Some(raw_p) {
+        let p = if raw_p.starts_with("~/") {
+            match std.sys.Env.var("HOME") {
+                .Some(h) => std.path.join(h, raw_p[2..raw_p.len()].clone())
+                .None => raw_p
+            }
+        } else {
+            raw_p
+        }
+        m.load_file("", p)
+        return
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            m.load_file("", std.path.join(xdg, "git/ignore"))
+            return
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            m.load_file("", std.path.join(home, ".config/git/ignore"))
+        }
+    }
+}
+
+priv fn is_tracked_file(tracked: [str], path: str) -> bool {
+    loop (lo: u64 = 0u64, hi: u64 = tracked.len) {
+        if lo >= hi { break false }
+        let mid = lo + (hi - lo) / 2u64
+        let p = tracked[mid]
+        if p == path { break true }
+        if p < path { continue(mid + 1u64, hi) } else { continue(lo, mid) }
+    }
+}
+
+priv fn dir_has_tracked(tracked: [str], dir_rel: str) -> bool {
+    if is_tracked_file(tracked, dir_rel) {
+        return true
+    }
+    let prefix = "$dir_rel/"
+    let idx = loop (lo: u64 = 0u64, hi: u64 = tracked.len) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2u64
+        if tracked[mid] < prefix { continue(mid + 1u64, hi) } else { continue(lo, mid) }
+    }
+    idx < tracked.len && tracked[idx].starts_with(prefix)
+}
+
+priv fn normalize_pathspec(raw: str) -> str {
+    let s = raw.clone()
+    while s.starts_with("./") {
+        s = s[2..s.len()].clone()
+    }
+    while s.len() > 1u64 && s.ends_with("/") {
+        s = s[0..(s.len() - 1u64)].clone()
+    }
+    if s == "." || s == "/" {
+        return ""
+    }
+    move s
+}
+
+priv fn matches_pathspec(rel: str, specs: [str]) -> bool {
+    if specs.len == 0u64 { return true }
+    for sp in specs {
+        if sp.is_empty() { return true }
+        if rel == sp || rel.starts_with("$sp/") {
+            return true
+        }
+        if bgit.ignore.glob_match(sp, rel) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn could_match_inside(dir_rel: str, specs: [str]) -> bool {
+    if specs.len == 0u64 { return true }
+    let dir_slash = "$dir_rel/"
+    for sp in specs {
+        if sp.is_empty() { return true }
+        if dir_rel == sp || dir_rel.starts_with("$sp/") || sp.starts_with(dir_slash) {
+            return true
+        }
+        if sp.contains("*") || sp.contains("?") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_nested_repo(full_dir: str) -> bool needs { std.sys.Fs } {
+    let dotgit = std.path.join(full_dir, ".git")
+    try { std.sys.Fs.exists(dotgit)? } catch { _ => false }
+}
+
+priv fn dir_contains_nested_repo(full_dir: str) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(full_dir)? } catch { _ => return false }
+    for e in entries {
+        if e.name == ".git" { return true }
+        if e.kind == .Dir {
+            let sub = std.path.join(full_dir, e.name)
+            if is_nested_repo(sub) || dir_contains_nested_repo(sub) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sort_dir_entries(mut entries: Vec<std.sys.DirEntry>) {
+    // Insertion sort on small/medium directory listings (stable, in-place)
+    let n = entries.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && entries[j].name < entries[j - 1u64].name {
+            let tmp = entries[j].clone()
+            entries[j] = entries[j - 1u64].clone()
+            entries[j - 1u64] = move tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn collect_clean_targets(
+    root: str,
+    dir_rel: str,
+    tracked: [str],
+    specs: [str],
+    opts: CleanOpts,
+    parent_ignored: bool,
+    mut matcher: bgit.ignore.IgnoreMatcher,
+    mut targets: Vec<CleanTarget>,
+) needs { std.sys.Fs } {
+    let full_dir = if dir_rel.is_empty() { root.clone() } else { std.path.join(root, dir_rel) }
+    let entries = try { std.sys.Fs.list(full_dir)? } catch { _ => return }
+    sort_dir_entries(mut entries)
+
+    let prev_rules_len = matcher.rules.len()
+    let gi_path = std.path.join(full_dir, ".gitignore")
+    matcher.load_file(dir_rel, gi_path)
+
+    for e in entries {
+        if e.name == ".git" { continue }
+        let rel = if dir_rel.is_empty() { e.name.clone() } else { "$dir_rel/${e.name}" }
+        let full = std.path.join(root, rel)
+
+        if e.kind == .Dir {
+            if is_nested_repo(full) {
+                // Never delete tracked submodules/gitlinks
+                if is_tracked_file(tracked, rel) { continue }
+                if !opts.dirs { continue }
+                let dir_ignored = parent_ignored || matcher.is_ignored(rel, true)
+                if opts.only_ignored && !dir_ignored { continue }
+                if !opts.remove_ignored && !opts.only_ignored && dir_ignored { continue }
+                if !matches_pathspec(rel, specs) { continue }
+                if opts.force_count >= 2u8 {
+                    targets.push(CleanTarget {
+                        display: "$rel/",
+                        rel: move rel,
+                        is_dir: true,
+                    })
+                }
+                continue
+            }
+
+            let has_tracked = dir_has_tracked(tracked, rel)
+            let dir_ignored = parent_ignored || matcher.is_ignored(rel, true)
+
+            if has_tracked {
+                if could_match_inside(rel, specs) {
+                    collect_clean_targets(root, rel, tracked, specs, opts, dir_ignored, mut matcher, mut targets)
+                }
+                continue
+            }
+
+            // Completely untracked directory
+            if !opts.dirs {
+                continue
+            }
+
+            if opts.only_ignored {
+                if dir_ignored {
+                    let can_remove_whole = matches_pathspec(rel, specs)
+                        && (opts.force_count >= 2u8 || !dir_contains_nested_repo(full))
+                    if can_remove_whole {
+                        targets.push(CleanTarget {
+                            display: "$rel/",
+                            rel: move rel,
+                            is_dir: true,
+                        })
+                    } else if could_match_inside(rel, specs) {
+                        collect_clean_targets(root, rel, tracked, specs, opts, true, mut matcher, mut targets)
+                    }
+                } else if could_match_inside(rel, specs) {
+                    collect_clean_targets(root, rel, tracked, specs, opts, false, mut matcher, mut targets)
+                }
+            } else if opts.remove_ignored {
+                let can_remove_whole = matches_pathspec(rel, specs)
+                    && (opts.force_count >= 2u8 || !dir_contains_nested_repo(full))
+                if can_remove_whole {
+                    targets.push(CleanTarget {
+                        display: "$rel/",
+                        rel: move rel,
+                        is_dir: true,
+                    })
+                } else if could_match_inside(rel, specs) {
+                    collect_clean_targets(root, rel, tracked, specs, opts, dir_ignored, mut matcher, mut targets)
+                }
+            } else {
+                if dir_ignored { continue }
+                let can_remove_whole = matches_pathspec(rel, specs)
+                    && (opts.force_count >= 2u8 || !dir_contains_nested_repo(full))
+                if can_remove_whole {
+                    targets.push(CleanTarget {
+                        display: "$rel/",
+                        rel: move rel,
+                        is_dir: true,
+                    })
+                } else if could_match_inside(rel, specs) {
+                    collect_clean_targets(root, rel, tracked, specs, opts, false, mut matcher, mut targets)
+                }
+            }
+        } else {
+            if is_tracked_file(tracked, rel) { continue }
+            let file_ignored = parent_ignored || matcher.is_ignored(rel, false)
+            if opts.only_ignored {
+                if !file_ignored { continue }
+            } else if !opts.remove_ignored {
+                if file_ignored { continue }
+            }
+            if !matches_pathspec(rel, specs) { continue }
+            targets.push(CleanTarget {
+                display: rel.clone(),
+                rel: move rel,
+                is_dir: false,
+            })
+        }
+    }
+
+    while matcher.rules.len() > prev_rules_len {
+        let _ = try { matcher.rules.pop()? } catch { _ => break }
+    }
+}
+
+pub fn run(r: bgit.repo.Repo, opts: CleanOpts) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Error } {
+    if opts.remove_ignored && opts.only_ignored {
+        fail bgit.Error.Usage { msg: "options '-x' and '-X' cannot be used together" }
+    }
+
+    let cfg = bgit.config.GitConfig.load(r.git_dir, r.common_dir)
+    let effective_force = opts.force || opts.force_count >= 1u8
+    if !opts.dry_run && !effective_force {
+        let require_force = cfg.get_bool("clean.requireForce") ?? true
+        if require_force {
+            fail bgit.Error.Usage {
+                msg: "fatal: clean.requireForce defaults to true and neither -i, -n, nor -f given; refusing to clean",
+            }
+        }
+    }
+
+    // Load sorted unique tracked paths from index
+    let idx_entries = bgit.index.read_index(r.git_dir)?
+    let tracked_set = Set.new<str>()
+    for e in idx_entries {
+        let _ = tracked_set.insert(e.path.clone())
+    }
+    let tracked: Vec<str> = []
+    for p in tracked_set.items_view() {
+        tracked.push(p.clone())
+    }
+    tracked.sort()
+
+    // Normalize pathspecs
+    let specs: Vec<str> = []
+    for p in opts.paths {
+        specs.push(normalize_pathspec(p))
+    }
+
+    // Load ignore rules (global + info/exclude; per-dir .gitignore loaded while walking)
+    let matcher = bgit.ignore.IgnoreMatcher.new()
+    load_global_excludes(cfg, mut matcher)
+    matcher.load_file("", std.path.join(r.common_dir, "info/exclude"))
+
+    let targets: Vec<CleanTarget> = []
+    collect_clean_targets(
+        r.root,
+        "",
+        tracked.view_of(),
+        specs.view_of(),
+        opts,
+        false,
+        mut matcher,
+        mut targets,
+    )
+
+    let out = std.bytes.Bytes.new()
+    for t in targets {
+        if opts.dry_run {
+            out.push_str("Would remove ${t.display}\n")
+        } else {
+            let full = std.path.join(r.root, t.rel)
+            if t.is_dir {
+                try {
+                    std.sys.Fs.remove_tree(full)?
+                } catch {
+                    e => fail bgit.Error.Io { msg: "remove dir ${t.rel}: $e" }
+                }
+            } else {
+                try {
+                    std.sys.Fs.remove(full)?
+                } catch {
+                    e => fail bgit.Error.Io { msg: "remove ${t.rel}: $e" }
+                }
+            }
+            if !opts.quiet {
+                out.push_str("Removing ${t.display}\n")
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// --- Unit Tests ---
+
+priv fn make_clean_repo(root: str) -> bgit.repo.Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/.git/objects")?
+    std.sys.Fs.make_dir_all("$root/.git/refs/heads")?
+    std.sys.write_text("$root/.git/HEAD", "ref: refs/heads/main\n")?
+    bgit.repo.Repo {
+        root: root.clone(),
+        git_dir: "$root/.git",
+        common_dir: "$root/.git",
+    }
+}
+
+priv fn default_clean_opts() -> CleanOpts {
+    CleanOpts {
+        force: false,
+        force_count: 0u8,
+        dry_run: false,
+        dirs: false,
+        remove_ignored: false,
+        only_ignored: false,
+        quiet: false,
+        paths: [],
+    }
+}
+
+priv fn track_files(r: bgit.repo.Repo, rel_paths: [str]) needs { std.sys.Fs } fails { bgit.Error, std.sys.IoError } {
+    let entries: Vec<bgit.index.IndexEntry> = []
+    for p in rel_paths {
+        let full = std.path.join(r.root, p)
+        let bytes = std.sys.Fs.read(full)?
+        let oid = bgit.oid.hash_object("blob", bytes.view_of())
+        entries.push(bgit.index.IndexEntry {
+            ctime_s: 0u32,
+            ctime_ns: 0u32,
+            mtime_s: 0u32,
+            mtime_ns: 0u32,
+            dev: 0u32,
+            ino: 0u32,
+            mode: 0o100644u32,
+            uid: 0u32,
+            gid: 0u32,
+            file_size: bytes.len().to_u32(),
+            oid,
+            flags: p.len().to_u16(),
+            stage: 0u8,
+            path: p.clone(),
+        })
+    }
+    bgit.index.write_index(r.git_dir, entries.view_of(), .None)?
+}
+
+test "clean requires force by default and respects clean.requireForce=false" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let r = make_clean_repo("/clean_guard")?
+        std.sys.write_text("/clean_guard/untracked.txt", "hello")?
+
+        let refused = try {
+            let _ = run(r, default_clean_opts())?
+            false
+        } catch {
+            bgit.Error.Usage { msg } => msg == "fatal: clean.requireForce defaults to true and neither -i, -n, nor -f given; refusing to clean"
+            _ => false
+        }
+        assert refused
+        assert std.sys.Fs.exists("/clean_guard/untracked.txt")?
+
+        // Setting clean.requireForce = false allows clean without -f
+        std.sys.write_text("/clean_guard/.git/config", "[clean]\n\trequireForce = false\n")?
+        let out = run(r, default_clean_opts())?
+        assert out == "Removing untracked.txt\n"
+        assert !std.sys.Fs.exists("/clean_guard/untracked.txt")?
+        assert std.sys.Fs.exists("/clean_guard/.git/HEAD")?
+    }
+}
+
+test "clean -n dry-run and -f / -q remove untracked but keep tracked and ignored" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let r = make_clean_repo("/clean_basic")?
+        std.sys.write_text("/clean_basic/.gitignore", "*.log\n")?
+        std.sys.write_text("/clean_basic/tracked.txt", "keep")?
+        std.sys.write_text("/clean_basic/a.txt", "bye")?
+        std.sys.write_text("/clean_basic/b.log", "ignored")?
+        std.sys.Fs.make_dir_all("/clean_basic/src")?
+        std.sys.write_text("/clean_basic/src/main.blood", "code")?
+        std.sys.write_text("/clean_basic/src/temp.tmp", "tmp")?
+        std.sys.Fs.make_dir_all("/clean_basic/untracked_dir")?
+        std.sys.write_text("/clean_basic/untracked_dir/file.txt", "inside")?
+        track_files(r, [".gitignore", "src/main.blood", "tracked.txt"])?
+
+        // Dry run (-n) lists untracked files in tracked dirs, skips untracked_dir without -d, skips ignored
+        let dry = default_clean_opts()
+        dry.dry_run = true
+        let dry_out = run(r, dry)?
+        assert dry_out == "Would remove a.txt\nWould remove src/temp.tmp\n"
+        assert std.sys.Fs.exists("/clean_basic/a.txt")?
+        assert std.sys.Fs.exists("/clean_basic/src/temp.tmp")?
+
+        // Force (-f) removes those files, keeps tracked, ignored, and untracked_dir
+        let f_opts = default_clean_opts()
+        f_opts.force = true
+        f_opts.force_count = 1u8
+        let f_out = run(r, f_opts)?
+        assert f_out == "Removing a.txt\nRemoving src/temp.tmp\n"
+        assert !std.sys.Fs.exists("/clean_basic/a.txt")?
+        assert !std.sys.Fs.exists("/clean_basic/src/temp.tmp")?
+        assert std.sys.Fs.exists("/clean_basic/tracked.txt")?
+        assert std.sys.Fs.exists("/clean_basic/src/main.blood")?
+        assert std.sys.Fs.exists("/clean_basic/b.log")?
+        assert std.sys.Fs.exists("/clean_basic/untracked_dir/file.txt")?
+
+        // Quiet (-f -d -q) removes untracked_dir with empty output
+        let q_opts = default_clean_opts()
+        q_opts.force = true
+        q_opts.force_count = 1u8
+        q_opts.dirs = true
+        q_opts.quiet = true
+        let q_out = run(r, q_opts)?
+        assert q_out == ""
+        assert !std.sys.Fs.exists("/clean_basic/untracked_dir")?
+        assert std.sys.Fs.exists("/clean_basic/.git/HEAD")?
+    }
+}
+
+test "clean -x and -X handle ignored files and directories" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let r = make_clean_repo("/clean_ign")?
+        std.sys.write_text("/clean_ign/.gitignore", "*.o\nbuild/\n")?
+        std.sys.write_text("/clean_ign/tracked.txt", "keep")?
+        std.sys.write_text("/clean_ign/untracked.txt", "u")?
+        std.sys.write_text("/clean_ign/foo.o", "obj")?
+        std.sys.Fs.make_dir_all("/clean_ign/build")?
+        std.sys.write_text("/clean_ign/build/app", "bin")?
+        track_files(r, [".gitignore", "tracked.txt"])?
+
+        // -X -d -f removes ONLY ignored files/dirs, keeps untracked.txt
+        let only_ign = default_clean_opts()
+        only_ign.force = true
+        only_ign.force_count = 1u8
+        only_ign.dirs = true
+        only_ign.only_ignored = true
+        let out_x = run(r, only_ign)?
+        assert out_x == "Removing build/\nRemoving foo.o\n"
+        assert !std.sys.Fs.exists("/clean_ign/build")?
+        assert !std.sys.Fs.exists("/clean_ign/foo.o")?
+        assert std.sys.Fs.exists("/clean_ign/untracked.txt")?
+        assert std.sys.Fs.exists("/clean_ign/tracked.txt")?
+
+        // Recreate ignored file, then -x -f removes both untracked and ignored
+        std.sys.write_text("/clean_ign/bar.o", "obj2")?
+        let all_ign = default_clean_opts()
+        all_ign.force = true
+        all_ign.force_count = 1u8
+        all_ign.remove_ignored = true
+        let out_all = run(r, all_ign)?
+        assert out_all == "Removing bar.o\nRemoving untracked.txt\n"
+        assert !std.sys.Fs.exists("/clean_ign/bar.o")?
+        assert !std.sys.Fs.exists("/clean_ign/untracked.txt")?
+        assert std.sys.Fs.exists("/clean_ign/tracked.txt")?
+
+        // -x and -X together fails with Usage
+        let bad = default_clean_opts()
+        bad.force = true
+        bad.remove_ignored = true
+        bad.only_ignored = true
+        let got_err = try {
+            let _ = run(r, bad)?
+            false
+        } catch {
+            bgit.Error.Usage { .. } => true
+            _ => false
+        }
+        assert got_err
+    }
+}
+
+test "clean skips nested git repos unless -ff and respects pathspecs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let r = make_clean_repo("/clean_nested")?
+        std.sys.Fs.make_dir_all("/clean_nested/subrepo/.git")?
+        std.sys.write_text("/clean_nested/subrepo/README.md", "nested")?
+        std.sys.Fs.make_dir_all("/clean_nested/dir_a")?
+        std.sys.write_text("/clean_nested/dir_a/x.txt", "x")?
+        std.sys.Fs.make_dir_all("/clean_nested/dir_b")?
+        std.sys.write_text("/clean_nested/dir_b/y.txt", "y")?
+
+        // Pathspec filters only dir_a
+        let ps = default_clean_opts()
+        ps.force = true
+        ps.force_count = 1u8
+        ps.dirs = true
+        ps.paths = ["dir_a"]
+        let ps_out = run(r, ps)?
+        assert ps_out == "Removing dir_a/\n"
+        assert !std.sys.Fs.exists("/clean_nested/dir_a")?
+        assert std.sys.Fs.exists("/clean_nested/dir_b/y.txt")?
+        assert std.sys.Fs.exists("/clean_nested/subrepo/.git")?
+
+        // Single -f -d removes dir_b/ but skips nested subrepo/
+        let f1 = default_clean_opts()
+        f1.force = true
+        f1.force_count = 1u8
+        f1.dirs = true
+        let f1_out = run(r, f1)?
+        assert f1_out == "Removing dir_b/\n"
+        assert !std.sys.Fs.exists("/clean_nested/dir_b")?
+        assert std.sys.Fs.exists("/clean_nested/subrepo/README.md")?
+
+        // Double -ff -d removes nested subrepo/
+        let f2 = default_clean_opts()
+        f2.force = true
+        f2.force_count = 2u8
+        f2.dirs = true
+        let f2_out = run(r, f2)?
+        assert f2_out == "Removing subrepo/\n"
+        assert !std.sys.Fs.exists("/clean_nested/subrepo")?
+        assert std.sys.Fs.exists("/clean_nested/.git/HEAD")?
+    }
+}

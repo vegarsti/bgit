@@ -1742,6 +1742,451 @@ priv fn dispatch_blame(r: bgit.repo.Repo, start_dir: str, rest: [str], no_pager:
     .Fallback
 }
 
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn dispatch_worktree(r: bgit.repo.Repo, cwd: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    if rest.len == 0u64 { return .Fallback }
+    let sub = rest[0]
+    let tail = rest[1..rest.len]
+    if sub == "list" {
+        let porcelain = false
+        for a in tail {
+            if a == "--porcelain" { porcelain = true }
+            else { return .Fallback }
+        }
+        let out = bgit.worktree_cmd.run(r, cwd, .List { porcelain })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if sub == "add" {
+        let new_branch: Option<str> = .None
+        let force_branch = false
+        let detach = false
+        let force = false
+        let pos: Vec<str> = []
+        let after_dd = false
+        let i: u64 = 0u64
+        while i < tail.len {
+            let a = tail[i]
+            if !after_dd && a == "--" { after_dd = true; i = i + 1u64; continue }
+            if !after_dd {
+                if (a == "-b" || a == "-B") && i + 1u64 < tail.len {
+                    new_branch = .Some(tail[i + 1u64].clone())
+                    force_branch = a == "-B"
+                    i = i + 2u64
+                    continue
+                } else if a == "-d" || a == "--detach" {
+                    detach = true; i = i + 1u64; continue
+                } else if a == "-f" || a == "--force" {
+                    force = true; i = i + 1u64; continue
+                } else if a.starts_with("-") {
+                    return .Fallback
+                }
+            }
+            pos.push(a.clone())
+            i = i + 1u64
+        }
+        if pos.len() == 0u64 || pos.len() > 2u64 { return .Fallback }
+        let commit_ish: Option<str> = if pos.len() == 2u64 { .Some(pos[1].clone()) } else { .None }
+        let out = bgit.worktree_cmd.run(r, cwd, .Add {
+            path: pos[0].clone(),
+            commit_ish,
+            new_branch,
+            force_branch,
+            detach,
+            force,
+        })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if sub == "remove" {
+        let force = false
+        let target: Option<str> = .None
+        for a in tail {
+            if a == "-f" || a == "--force" { force = true }
+            else if a.starts_with("-") { return .Fallback }
+            else if target.is_none() { target = .Some(a.clone()) }
+            else { return .Fallback }
+        }
+        let .Some(wt) = target else { return .Fallback }
+        let out = bgit.worktree_cmd.run(r, cwd, .Remove { worktree: wt, force })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if sub == "prune" {
+        let dry_run = false
+        let verbose = false
+        for a in tail {
+            if a == "-n" || a == "--dry-run" { dry_run = true }
+            else if a == "-v" || a == "--verbose" { verbose = true }
+            else { return .Fallback }
+        }
+        let out = bgit.worktree_cmd.run(r, cwd, .Prune { dry_run, verbose })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if sub == "lock" {
+        let reason: Option<str> = .None
+        let target: Option<str> = .None
+        let i: u64 = 0u64
+        while i < tail.len {
+            let a = tail[i]
+            if a == "--reason" && i + 1u64 < tail.len {
+                reason = .Some(tail[i + 1u64].clone()); i = i + 2u64; continue
+            } else if a.starts_with("--reason=") {
+                reason = .Some(a[9..a.len()].clone()); i = i + 1u64; continue
+            } else if a.starts_with("-") {
+                return .Fallback
+            } else if target.is_none() {
+                target = .Some(a.clone()); i = i + 1u64; continue
+            } else {
+                return .Fallback
+            }
+        }
+        let .Some(wt) = target else { return .Fallback }
+        let out = bgit.worktree_cmd.run(r, cwd, .Lock { worktree: wt, reason })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    if sub == "unlock" {
+        if tail.len != 1u64 || tail[0].starts_with("-") { return .Fallback }
+        let out = bgit.worktree_cmd.run(r, cwd, .Unlock { worktree: tail[0].clone() })?
+        write_stdout_str(out)?
+        return .Done { code: 0u8 }
+    }
+    .Fallback
+}
+
+priv fn dispatch_mv(r: bgit.repo.Repo, cwd: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let force = false
+    let dry_run = false
+    let skip_errors = false
+    let pos: Vec<str> = []
+    let after_dd = false
+    for a in rest {
+        if !after_dd && a == "--" { after_dd = true; continue }
+        if !after_dd {
+            if a == "-f" || a == "--force" { force = true; continue }
+            else if a == "-n" || a == "--dry-run" { dry_run = true; continue }
+            else if a == "-k" { skip_errors = true; continue }
+            else if a.starts_with("-") { return .Fallback }
+        }
+        pos.push(a.clone())
+    }
+    if pos.len() < 2u64 { return .Fallback }
+    let dest = pos[pos.len() - 1u64].clone()
+    let sources: Vec<str> = []
+    for k in 0..(pos.len() - 1u64) {
+        sources.push(pos[k].clone())
+    }
+    let out = bgit.mv_cmd.run(r, cwd, bgit.mv_cmd.MvOpts { force, dry_run, skip_errors, sources, dest })?
+    write_stdout_str(out)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_clean(r: bgit.repo.Repo, start_dir: str, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+    let force = false
+    let force_count: u8 = 0u8
+    let dry_run = false
+    let dirs = false
+    let remove_ignored = false
+    let only_ignored = false
+    let quiet = false
+    let paths: Vec<str> = []
+    let after_dd = false
+    for a in rest {
+        if !after_dd && a == "--" { after_dd = true; continue }
+        if !after_dd {
+            if a == "--force" { force = true; force_count = force_count + 1u8; continue }
+            else if a == "--dry-run" { dry_run = true; continue }
+            else if a == "--quiet" { quiet = true; continue }
+            else if a.starts_with("--") { return .Fallback }
+            else if a.starts_with("-") && a.len() >= 2u64 {
+                for k in 1..a.len() {
+                    let ch = a.byte(k)
+                    if ch == 102u8 { force = true; force_count = force_count + 1u8 }      // f
+                    else if ch == 110u8 { dry_run = true }                                // n
+                    else if ch == 100u8 { dirs = true }                                   // d
+                    else if ch == 120u8 { remove_ignored = true }                         // x
+                    else if ch == 88u8 { only_ignored = true }                            // X
+                    else if ch == 113u8 { quiet = true }                                  // q
+                    else { return .Fallback }
+                }
+                continue
+            }
+        }
+        let norm = bgit.worktree_ops.normalize_pathspec(r.root, start_dir, a)?
+        paths.push(move norm)
+    }
+    let out = bgit.clean_cmd.run(r, bgit.clean_cmd.CleanOpts {
+        force, force_count, dry_run, dirs, remove_ignored, only_ignored, quiet, paths,
+    })?
+    write_stdout_str(out)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_shortlog(r: bgit.repo.Repo, rest: [str], no_pager: bool) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } fails { Error } {
+    let summary = false
+    let numbered = false
+    let email = false
+    let committer = false
+    let no_merges = false
+    let all = false
+    let rev: Option<str> = .None
+    let limit: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < rest.len {
+        let a = rest[i]
+        if a == "--summary" { summary = true; i = i + 1u64; continue }
+        else if a == "--numbered" { numbered = true; i = i + 1u64; continue }
+        else if a == "--email" { email = true; i = i + 1u64; continue }
+        else if a == "--committer" { committer = true; i = i + 1u64; continue }
+        else if a == "--no-merges" { no_merges = true; i = i + 1u64; continue }
+        else if a == "--all" { all = true; i = i + 1u64; continue }
+        else if a.starts_with("--max-count=") {
+            let .Some(n) = parse_u64_opt(a[12..a.len()]) else { return .Fallback }
+            limit = .Some(n); i = i + 1u64; continue
+        } else if a == "--max-count" && i + 1u64 < rest.len {
+            let .Some(n) = parse_u64_opt(rest[i + 1u64]) else { return .Fallback }
+            limit = .Some(n); i = i + 2u64; continue
+        } else if a.starts_with("--") {
+            return .Fallback
+        } else if a.starts_with("-") && a.len() >= 2u64 {
+            if parse_u64_opt(a[1..a.len()]) is .Some(n) {
+                limit = .Some(n); i = i + 1u64; continue
+            }
+            for k in 1..a.len() {
+                let ch = a.byte(k)
+                if ch == 115u8 { summary = true }        // s
+                else if ch == 110u8 { numbered = true }  // n
+                else if ch == 101u8 { email = true }     // e
+                else if ch == 99u8 { committer = true }  // c
+                else { return .Fallback }
+            }
+            i = i + 1u64
+            continue
+        } else if rev.is_none() {
+            rev = .Some(a.clone()); i = i + 1u64; continue
+        } else {
+            return .Fallback
+        }
+    }
+    let out = bgit.shortlog_cmd.run(r, bgit.shortlog_cmd.ShortlogOpts {
+        summary, numbered, email, committer, no_merges, all, rev, limit,
+    })?
+    write_paged_stdout(out.view_of(), no_pager)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_reflog(r: bgit.repo.Repo, rest: [str], no_pager: bool) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { Error } {
+    if rest.len > 0u64 && rest[0] == "exists" {
+        if rest.len != 2u64 || rest[1].starts_with("-") { return .Fallback }
+        let res = bgit.reflog_cmd.run(r, .Exists { ref_name: rest[1].clone() })?
+        write_stdout_str(res.output)?
+        return .Done { code: res.exit_code }
+    }
+    if rest.len > 0u64 && rest[0] == "delete" {
+        if rest.len != 2u64 || rest[1].starts_with("-") { return .Fallback }
+        let res = bgit.reflog_cmd.run(r, .Delete { spec: rest[1].clone() })?
+        write_stdout_str(res.output)?
+        return .Done { code: res.exit_code }
+    }
+    if rest.len > 0u64 && (rest[0] == "expire" || rest[0] == "list" || rest[0] == "drop") {
+        return .Fallback
+    }
+    let start_i: u64 = if rest.len > 0u64 && rest[0] == "show" { 1u64 } else { 0u64 }
+    let ref_name = "HEAD"
+    let has_ref = false
+    let limit: Option<u64> = .None
+    let oneline = false
+    let color = auto_color()
+    let i = start_i
+    while i < rest.len {
+        let a = rest[i]
+        if a == "--oneline" { oneline = true; i = i + 1u64; continue }
+        else if a == "--color" || a == "--color=always" { color = true; i = i + 1u64; continue }
+        else if a == "--no-color" || a == "--color=never" { color = false; i = i + 1u64; continue }
+        else if a == "-n" && i + 1u64 < rest.len {
+            let .Some(n) = parse_u64_opt(rest[i + 1u64]) else { return .Fallback }
+            limit = .Some(n); i = i + 2u64; continue
+        } else if a.starts_with("-n") && a.len() > 2u64 {
+            let .Some(n) = parse_u64_opt(a[2..a.len()]) else { return .Fallback }
+            limit = .Some(n); i = i + 1u64; continue
+        } else if a.starts_with("--max-count=") {
+            let .Some(n) = parse_u64_opt(a[12..a.len()]) else { return .Fallback }
+            limit = .Some(n); i = i + 1u64; continue
+        } else if a.starts_with("-") && a.len() >= 2u64 {
+            if parse_u64_opt(a[1..a.len()]) is .Some(n) {
+                limit = .Some(n); i = i + 1u64; continue
+            }
+            return .Fallback
+        } else if !has_ref {
+            ref_name = a.clone(); has_ref = true; i = i + 1u64; continue
+        } else {
+            return .Fallback
+        }
+    }
+    let res = bgit.reflog_cmd.run(r, .Show { ref_name, limit, oneline, color })?
+    let out_bytes = std.bytes.of_str(res.output)
+    write_paged_stdout(out_bytes.view_of(), no_pager)?
+    .Done { code: res.exit_code }
+}
+
+priv fn dispatch_revert(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let commits: Vec<str> = []
+    let no_commit = false
+    let no_edit = false
+    let mainline: Option<u64> = .None
+    let continue_op = false
+    let abort_op = false
+    let skip_op = false
+    let i: u64 = 0u64
+    while i < rest.len {
+        let a = rest[i]
+        if a == "-n" || a == "--no-commit" { no_commit = true; i = i + 1u64; continue }
+        else if a == "--no-edit" { no_edit = true; i = i + 1u64; continue }
+        else if a == "--continue" { continue_op = true; i = i + 1u64; continue }
+        else if a == "--abort" { abort_op = true; i = i + 1u64; continue }
+        else if a == "--skip" { skip_op = true; i = i + 1u64; continue }
+        else if (a == "-m" || a == "--mainline") && i + 1u64 < rest.len {
+            let .Some(n) = parse_u64_opt(rest[i + 1u64]) else { return .Fallback }
+            mainline = .Some(n); i = i + 2u64; continue
+        } else if a.starts_with("--mainline=") {
+            let .Some(n) = parse_u64_opt(a[11..a.len()]) else { return .Fallback }
+            mainline = .Some(n); i = i + 1u64; continue
+        } else if a.starts_with("-") {
+            return .Fallback
+        } else {
+            commits.push(a.clone()); i = i + 1u64; continue
+        }
+    }
+    let out = bgit.revert_cmd.run(r, bgit.revert_cmd.RevertOpts {
+        commits, no_commit, no_edit, mainline, continue_op, abort_op, skip_op,
+    })?
+    write_stdout_str(out)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_bisect(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Error } {
+    if rest.len == 0u64 { return .Fallback }
+    let sub = rest[0]
+    let tail = rest[1..rest.len]
+    let action: bgit.bisect_cmd.BisectAction = if sub == "start" {
+        let pos: Vec<str> = []
+        for a in tail {
+            if a.starts_with("-") { return .Fallback }
+            pos.push(a.clone())
+        }
+        let bad: Option<str> = if pos.len() >= 1u64 { .Some(pos[0].clone()) } else { .None }
+        let goods: Vec<str> = []
+        if pos.len() >= 2u64 {
+            for k in 1..pos.len() { goods.push(pos[k].clone()) }
+        }
+        .Start { bad, goods }
+    } else if sub == "bad" || sub == "new" {
+        if tail.len > 1u64 || (tail.len == 1u64 && tail[0].starts_with("-")) { return .Fallback }
+        .Bad { rev: if tail.len == 1u64 { .Some(tail[0].clone()) } else { .None } }
+    } else if sub == "good" || sub == "old" {
+        let revs: Vec<str> = []
+        for a in tail {
+            if a.starts_with("-") { return .Fallback }
+            revs.push(a.clone())
+        }
+        .Good { revs }
+    } else if sub == "skip" {
+        let revs: Vec<str> = []
+        for a in tail {
+            if a.starts_with("-") { return .Fallback }
+            revs.push(a.clone())
+        }
+        .Skip { revs }
+    } else if sub == "reset" {
+        if tail.len > 1u64 || (tail.len == 1u64 && tail[0].starts_with("-")) { return .Fallback }
+        .Reset { commit: if tail.len == 1u64 { .Some(tail[0].clone()) } else { .None } }
+    } else if sub == "log" {
+        if tail.len > 0u64 { return .Fallback }
+        .Log
+    } else if sub == "run" {
+        if tail.len == 0u64 { return .Fallback }
+        let cmd_args: Vec<str> = []
+        for a in tail { cmd_args.push(a.clone()) }
+        .Run { cmd: move cmd_args }
+    } else {
+        return .Fallback
+    }
+    let out = bgit.bisect_cmd.run(r, bgit.bisect_cmd.BisectOpts { action })?
+    write_stdout_str(out)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_describe(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let tags = false
+    let all = false
+    let long_fmt = false
+    let always = false
+    let exact_match = false
+    let first_parent = false
+    let abbrev: Option<u64> = .None
+    let dirty: Option<str> = .None
+    let match_pat: Option<str> = .None
+    let rev: Option<str> = .None
+    let i: u64 = 0u64
+    while i < rest.len {
+        let a = rest[i]
+        if a == "--tags" { tags = true; i = i + 1u64; continue }
+        else if a == "--all" { all = true; i = i + 1u64; continue }
+        else if a == "--long" { long_fmt = true; i = i + 1u64; continue }
+        else if a == "--always" { always = true; i = i + 1u64; continue }
+        else if a == "--exact-match" { exact_match = true; i = i + 1u64; continue }
+        else if a == "--first-parent" { first_parent = true; i = i + 1u64; continue }
+        else if a == "--dirty" { dirty = .Some("-dirty"); i = i + 1u64; continue }
+        else if a.starts_with("--dirty=") { dirty = .Some(a[8..a.len()].clone()); i = i + 1u64; continue }
+        else if a.starts_with("--abbrev=") {
+            let .Some(n) = parse_u64_opt(a[9..a.len()]) else { return .Fallback }
+            abbrev = .Some(n); i = i + 1u64; continue
+        } else if a == "--match" && i + 1u64 < rest.len {
+            match_pat = .Some(rest[i + 1u64].clone()); i = i + 2u64; continue
+        } else if a.starts_with("--match=") {
+            match_pat = .Some(a[8..a.len()].clone()); i = i + 1u64; continue
+        } else if a.starts_with("-") {
+            return .Fallback
+        } else if rev.is_none() {
+            rev = .Some(a.clone()); i = i + 1u64; continue
+        } else {
+            return .Fallback
+        }
+    }
+    let out = bgit.describe_cmd.run(r, bgit.describe_cmd.DescribeOpts {
+        tags, all, long_fmt, always, exact_match, first_parent, abbrev, dirty, match_pat, rev,
+    })?
+    write_stdout_str(out)?
+    .Done { code: 0u8 }
+}
+
+priv fn dispatch_gc(r: bgit.repo.Repo, rest: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let auto = false
+    let prune_now = false
+    let quiet = false
+    for a in rest {
+        if a == "--auto" { auto = true }
+        else if a == "--prune=now" || a == "--prune=all" { prune_now = true }
+        else if a == "-q" || a == "--quiet" { quiet = true }
+        else { return .Fallback }
+    }
+    let out = bgit.gc_cmd.run(r, bgit.gc_cmd.GcOpts { auto, prune_now, quiet })?
+    write_stdout_str(out)?
+    .Done { code: 0u8 }
+}
+
 priv fn dispatch(args: [str]) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Stdio, std.sys.Tty, bgit.darwin_fs.DarwinFs, std.tasks.Tasks } fails { Error } {
     dispatch_depth(args, 0u64)?
 }
@@ -1823,6 +2268,7 @@ priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sy
 
     // Check if command is one we handle natively BEFORE discovering repo
     let is_phase34 = cmd == "merge" || cmd == "cherry-pick" || cmd == "rebase"
+        || cmd == "revert" || cmd == "bisect" || cmd == "gc" || cmd == "worktree"
         || cmd == "fetch" || cmd == "pull" || cmd == "push"
     if is_phase34 && !phase34_enabled() {
         return .Fallback
@@ -1830,9 +2276,10 @@ priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sy
     let is_native = cmd == "status" || cmd == "diff" || cmd == "log" || cmd == "show"
         || cmd == "rev-parse" || cmd == "rev-list" || cmd == "grep" || cmd == "blame"
         || cmd == "cat-file" || cmd == "branch" || cmd == "tag"
-        || cmd == "add" || cmd == "rm" || cmd == "commit"
+        || cmd == "add" || cmd == "rm" || cmd == "mv" || cmd == "clean" || cmd == "commit"
         || cmd == "switch" || cmd == "checkout" || cmd == "reset" || cmd == "restore"
-        || cmd == "stash" || cmd == "remote" || is_phase34
+        || cmd == "stash" || cmd == "remote" || cmd == "describe"
+        || cmd == "shortlog" || cmd == "reflog" || is_phase34
     if !is_native {
         // Expand simple non-shell `[alias]` entries from `~/.gitconfig` / `.git/config` natively!
         if depth < 4u64 {
@@ -1863,9 +2310,10 @@ priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sy
         return .Fallback
     }
     // Safety guard: delegate worktree/index write commands on LFS / filtered repos to system git
-    let mutates_worktree_or_index = cmd == "add" || cmd == "rm" || cmd == "commit"
-        || cmd == "switch" || cmd == "checkout" || cmd == "reset" || cmd == "restore"
-        || cmd == "stash" || cmd == "merge" || cmd == "cherry-pick" || cmd == "rebase"
+    let mutates_worktree_or_index = cmd == "add" || cmd == "rm" || cmd == "mv" || cmd == "clean"
+        || cmd == "commit" || cmd == "switch" || cmd == "checkout" || cmd == "reset"
+        || cmd == "restore" || cmd == "stash" || cmd == "merge" || cmd == "cherry-pick"
+        || cmd == "rebase" || cmd == "revert" || cmd == "bisect" || cmd == "worktree"
     if mutates_worktree_or_index && repo_has_attr_filters(r) {
         return .Fallback
     }
@@ -1881,6 +2329,42 @@ priv fn dispatch_depth(args: [str], depth: u64) -> DispatchResult needs { std.sy
 
     if cmd == "rm" {
         return dispatch_rm(r, start_dir, rest)?
+    }
+
+    if cmd == "mv" {
+        return dispatch_mv(r, start_dir, rest)?
+    }
+
+    if cmd == "clean" {
+        return dispatch_clean(r, start_dir, rest)?
+    }
+
+    if cmd == "worktree" {
+        return dispatch_worktree(r, start_dir, rest)?
+    }
+
+    if cmd == "shortlog" {
+        return dispatch_shortlog(r, rest, no_pager)?
+    }
+
+    if cmd == "reflog" {
+        return dispatch_reflog(r, rest, no_pager)?
+    }
+
+    if cmd == "revert" {
+        return dispatch_revert(r, rest)?
+    }
+
+    if cmd == "bisect" {
+        return dispatch_bisect(r, rest)?
+    }
+
+    if cmd == "describe" {
+        return dispatch_describe(r, rest)?
+    }
+
+    if cmd == "gc" {
+        return dispatch_gc(r, rest)?
     }
 
     if cmd == "commit" {

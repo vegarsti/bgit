@@ -1,6 +1,6 @@
 # bgit
 
-A fast, drop-in Git implementation written in [Blood](https://blood-lang.org). It handles 30 common Git commands natively and transparently delegates any unsupported command or flag to system `git` with inherited stdio and exact exit codes.
+A fast, drop-in Git implementation written in [Blood](https://blood-lang.org). It handles 39 common Git commands natively and transparently delegates any unsupported command or flag to system `git` with inherited stdio and exact exit codes.
 
 ## Benchmarks
 
@@ -21,25 +21,36 @@ Medians on Apple Silicon (macOS, `BGIT_NO_FALLBACK=1`, ThinLTO + PGO binary) aga
 | `log --graph --oneline --decorate -n 15` | 13.0 ms | **5.5 ms** | **2.4×** |
 | `log --oneline -n 5000` (`commit-graph` + parallel pack) | 47.0 ms | **10.8 ms** | **4.4×** |
 | `log --oneline --no-merges -n 500` | 14.4 ms | **5.1 ms** | **2.8×** |
+| `shortlog -sn HEAD` (16,247 commits) | 87.9 ms | **15.1 ms** | **5.8×** |
+| `reflog -n 20` | 8.7 ms | **2.7 ms** | **3.2×** |
+| `describe --tags --always` | 10.4 ms | **3.3 ms** | **3.1×** |
 | `rev-list --count HEAD` (16,247 commits) | 11.6 ms | **4.5 ms** | **2.6×** |
 | `blame -L 1,120 README.md` (`commit-graph` + `MIDX`) | 43.3 ms | **20.5 ms** | **2.1×** |
+| `worktree list --porcelain` | 8.7 ms | **4.1 ms** | **2.1×** |
 | `grep "export async function"` (`fsmonitor` pack-backed) | 92.0 ms | **32.8 ms** | **2.8×** |
 | `grep "export async function" HEAD` (parallel pack) | 89.0 ms | **35.5 ms** | **2.5×** |
 | `add <file>` (`core.fsyncMethod=batch`) | 16.0 ms | **9.1 ms** | **1.8×** |
+| `mv` roundtrip (9,308-file index) | 21.9 ms | **13.9 ms** | **1.6×** |
+| `clean -fd` (20 untracked files) | 35.3 ms | **32.5 ms** | **1.1×** |
 | `commit -m "..."` (`.Ordered` fsync) | 37.0 ms | **15.8 ms** | **2.3×** |
 | `switch` roundtrip (2 branches, 5 commits apart) | 56.1 ms | **24.7 ms** | **2.3×** |
 | `3-way merge` | 61.2 ms | **13.2 ms** | **4.6×** |
 | `rebase` (2 commits) | 67.9 ms | **26.1 ms** | **2.6×** |
+| `revert --no-edit HEAD` | 25.4 ms | **10.6 ms** | **2.4×** |
+| `bisect start + run (16 commits) + reset` | 182.6 ms | **59.4 ms** | **3.1×** |
 | `stash push + pop` | 167.6 ms | **62.4 ms** | **2.7×** |
+| `gc` (30 loose commits → pack + `packed-refs`) | 92.0 ms | **32.6 ms** | **2.8×** |
+| `gc --auto` (below threshold) | 7.9 ms | **2.7 ms** | **3.0×** |
 | `push` (incremental) | 78.4 ms | **65.2 ms** | **1.2×** |
+| `worktree add + list + remove` (9,308 files) | **1840.1 ms** | 1959.4 ms | 0.9× |
 | `clone /local/path` (APFS `clonefile`, 9,308-file checkout) | **914.6 ms** | 973.5 ms | 0.9× |
 | `fetch origin main` (incremental) | **67.0 ms** | 72.8 ms | 0.9× |
 
 ## What's Native
 
-- **Inspect & search:** `status` (`-s`, `-b`, `-sb`, `--porcelain`, `--porcelain=v2`, conflict states), `diff` (`-M`/`--no-renames`, `--cached`, `--stat`, `--name-only`, `--name-status`, pathspecs), `log` (`--oneline`, `--graph`, `--decorate`, `--stat`, `--no-merges`, `A..B`), `show` (`-m`, `-M`, `<rev>:<path>`), `rev-parse`, `rev-list` (`--count`, `--first-parent`, `--reverse`, `--parents`, `--left-right`, `A..B`, `A...B`), `grep` (parallel SIMD regex via Blood's `regex`), `blame` (`-L`, `--porcelain`), `cat-file`, `version`.
-- **Local writes & navigation:** `init`, `add`, `rm`, `commit` (`-a`, `--amend`, `--no-edit`, `--trailer`, hooks `pre-commit`/`commit-msg`/`post-commit`), `switch`, `checkout`, `restore`, `reset` (`--soft`/`--mixed`/`--hard`/pathspecs), `branch`, `tag` (lightweight & annotated).
-- **Merging & history:** `merge`, `cherry-pick`, `rebase` (including auto-dropping empty/already-landed commits), `stash` (native `refs/stash` + `logs/refs/stash` format), with rename-aware 3-way text merging via Blood's `diff.merge_lines_3way`.
+- **Inspect & search:** `status` (`-s`, `-b`, `-sb`, `--porcelain`, `--porcelain=v2`, conflict states), `diff` (`-M`/`--no-renames`, `--cached`, `--stat`, `--name-only`, `--name-status`, pathspecs), `log` (`--oneline`, `--graph`, `--decorate`, `--stat`, `--no-merges`, `A..B`), `shortlog` (`-s`, `-n`, `-e`, `-c`, `--all`, `--no-merges`), `reflog` (`show`, `exists`, `delete`), `describe` (`--tags`, `--all`, `--long`, `--always`, `--dirty`, `--match`, `--abbrev`, `--exact-match`), `show` (`-m`, `-M`, `<rev>:<path>`), `rev-parse`, `rev-list` (`--count`, `--first-parent`, `--reverse`, `--parents`, `--left-right`, `A..B`, `A...B`), `grep` (parallel SIMD regex via Blood's `regex`), `blame` (`-L`, `--porcelain`), `cat-file`, `version`.
+- **Local writes & navigation:** `init`, `add`, `rm`, `mv` (`-f`, `-n`, `-k`, including directory moves), `clean` (`-f`/`-ff`, `-n`, `-d`, `-x`, `-X`, `-q`, `clean.requireForce`), `commit` (`-a`, `--amend`, `--no-edit`, `--trailer`, hooks `pre-commit`/`commit-msg`/`post-commit`), `switch`, `checkout`, `restore`, `reset` (`--soft`/`--mixed`/`--hard`/pathspecs), `branch`, `tag` (lightweight & annotated), `worktree` (`list [--porcelain]`, `add`, `remove`, `prune`, `lock`, `unlock`), `gc` (`--auto`, `--prune=now`).
+- **Merging, history & debugging:** `merge`, `cherry-pick`, `revert` (`--no-commit`, `-m`, `--continue`/`--abort`/`--skip`), `rebase` (including auto-dropping empty/already-landed commits), `bisect` (`start`, `bad`, `good`, `skip`, `reset`, `log`, `run` with `CommitGraph`-accelerated midpoint search), `stash` (native `refs/stash` + `logs/refs/stash` format), with rename-aware 3-way text merging via Blood's `diff.merge_lines_3way`.
 - **Remotes & wire protocol:** `remote`, `ls-remote`, `fetch`, `pull`, `push`, `clone` — native `pkt-line`, `side-band-64k`, `.pack` v2 builder, and `.idx` v2 indexer (`OFS_DELTA`, `REF_DELTA`, thin-pack completion, hardware CRC-32) over local pipes, single-connection SSH, and Smart HTTP(S) (`curl`), honoring `url.<base>.insteadOf`.
 - **Ergonomics & extras:** native expansion of simple `[alias]` entries from `~/.gitconfig`, auto-TTY colors + terminal-height-aware `less -FRX` paging, an auto-starting macOS FSEvents `fsmonitor` daemon (`bgit fsmonitor start|stop|status`), and fallback telemetry (`bgit --fallback-stats`).
 
@@ -61,7 +72,7 @@ Be realistic before swapping this in as your `git`:
   - `.gitattributes` clean/smudge filters (including Git LFS) — auto-detected and delegated on write commands.
   - SHA-256 repositories and `reftable` ref storage — auto-detected and delegated.
   - Network operations (`fetch`/`pull`/`push`) on shallow clones (`.git/shallow`) and authenticated HTTPS pushes — auto-delegated.
-  - Interactive/advanced flags (`add -p`, `rebase -i`, `commit` with `$EDITOR`, GPG signing, `worktree`, `submodule`, `bisect`, `cherry`, `for-each-ref`, etc.) — auto-delegated.
+  - Interactive/advanced flags (`add -p`, `rebase -i`, `commit` with `$EDITOR`, GPG signing, `gc --aggressive`, `submodule`, `cherry`, `for-each-ref`, etc.) — auto-delegated.
 - **Sparse-checkout & submodules:** `bgit` does not yet support sparse-checkout cones or recursive submodule operations.
 - **Transport safety:** HTTPS uses system `curl` and SSH uses system `ssh` rather than Blood's pre-alpha TLS stack.
 
@@ -71,8 +82,8 @@ Requires [Blood](https://blood-lang.org) `0.0.28+`:
 
 ```sh
 blood check
-blood test                                                # 126 unit tests (MemFs, SimFs power-loss cut sweeps, deterministic tasks/clock/env)
-BLOOD_CPU=native blood build --release --lto=thin -o bgit # native binary (~3 MB); benchmarks above also use --pgo=generate / --pgo=use
+blood test                                                # 168 unit tests (MemFs, SimFs power-loss cut sweeps, deterministic tasks/clock/env)
+BLOOD_CPU=native blood build --release --lto=thin -o bgit # native binary (~3.2 MB); benchmarks above also use --pgo=generate / --pgo=use
 python3 scripts/diff_test.py                              # differential tests + git verify-pack + git fsck --full --strict
 ```
 

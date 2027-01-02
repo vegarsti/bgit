@@ -1,0 +1,365 @@
+namespace bgit.reflog_cmd
+
+pub enum ReflogCmd {
+    Show {
+        ref_name: str
+        limit: Option<u64>
+        oneline: bool
+        color: bool
+    }
+    Exists {
+        ref_name: str
+    }
+    Delete {
+        spec: str
+    }
+}
+
+pub struct ReflogResult {
+    pub output: str
+    pub exit_code: u8
+}
+
+pub struct ReflogEntry {
+    pub old_hex: str
+    pub new_hex: str
+    pub msg: str
+}
+
+/// Parse a single line from `.git/logs/<ref>`:
+/// `<old-oid> <new-oid> <name> <<email>> <ts> <tz>\t<message>`
+pub fn parse_reflog_line(raw_line: str) -> Option<ReflogEntry> {
+    let line = if raw_line.ends_with("\r") {
+        raw_line[0..(raw_line.len() - 1u64)].clone()
+    } else {
+        raw_line.clone()
+    }
+    if line.is_empty() { return .None }
+
+    let sp1_opt: Option<u64> = try { .Some(line.find(" ")?) } catch { _ => .None }
+    let .Some(sp1) = sp1_opt else { return .None }
+    let old_hex = line[0..sp1].clone()
+    let rest1_start = sp1 + 1u64
+    if rest1_start >= line.len() { return .None }
+
+    let sp2_opt: Option<u64> = try { .Some(line.find_from(" ", rest1_start)?) } catch { _ => .None }
+    let .Some(sp2) = sp2_opt else { return .None }
+    let new_hex = line[rest1_start..sp2].clone()
+    if new_hex.len() < 7u64 { return .None }
+
+    let tab_opt: Option<u64> = try { .Some(line.find_from("\t", sp2)?) } catch { _ => .None }
+    let msg = match tab_opt {
+        .Some(tab) => if tab + 1u64 <= line.len() { line[(tab + 1u64)..line.len()].clone() } else { "" }
+        .None => ""
+    }
+    .Some(ReflogEntry { old_hex, new_hex, msg })
+}
+
+priv fn ref_candidates(ref_arg: str) -> Vec<str> {
+    if ref_arg.is_empty() || ref_arg == "HEAD" || ref_arg == "@" {
+        return ["HEAD"]
+    }
+    if ref_arg.starts_with("refs/") {
+        return [ref_arg.clone()]
+    }
+    [
+        ref_arg.clone(),
+        "refs/heads/$ref_arg",
+        "refs/remotes/$ref_arg",
+        "refs/tags/$ref_arg",
+        "refs/$ref_arg",
+    ]
+}
+
+/// Resolve a user-supplied ref name (e.g. `HEAD`, `main`, `refs/heads/main`) to
+/// `(canonical_ref_name, log_file_path, log_exists)`.
+priv fn resolve_reflog_path(
+    r: bgit.repo.Repo,
+    ref_arg: str,
+) -> Option<(str, str, bool)> needs { std.sys.Fs } fails { bgit.Error } {
+    let cands = ref_candidates(ref_arg)
+    // 1. Prefer an existing reflog file
+    for cand in cands {
+        let lp = bgit.refs.reflog_file_path(r, cand)
+        let exists = try { std.sys.Fs.exists(lp)? } catch { _ => false }
+        if exists {
+            return .Some((cand.clone(), move lp, true))
+        }
+    }
+    // 2. Otherwise check if the ref itself exists (valid ref with no reflog file yet)
+    for cand in cands {
+        if r.resolve_ref(cand)? is .Some(_) {
+            let lp = bgit.refs.reflog_file_path(r, cand)
+            return .Some((cand.clone(), move lp, false))
+        }
+    }
+    .None
+}
+
+priv fn read_nonempty_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail bgit.Error.Io { msg: "read reflog $path" }
+        _ => fail bgit.Error.Io { msg: "read reflog $path (invalid utf8)" }
+    }
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let line = if raw.ends_with("\r") { raw[0..(raw.len() - 1u64)].clone() } else { raw.clone() }
+        if !line.is_empty() {
+            out.push(move line)
+        }
+    }
+    move out
+}
+
+priv fn run_show(
+    r: bgit.repo.Repo,
+    ref_name_in: str,
+    limit: Option<u64>,
+    color: bool,
+) -> ReflogResult needs { std.sys.Fs } fails { bgit.Error } {
+    let display_ref = if ref_name_in.is_empty() || ref_name_in == "@" {
+        "HEAD"
+    } else {
+        ref_name_in.clone()
+    }
+
+    let .Some((_, log_path, exists)) = resolve_reflog_path(r, display_ref)? else {
+        fail bgit.Error.BadRev { spec: display_ref }
+    }
+    if !exists {
+        return ReflogResult { output: "", exit_code: 0u8 }
+    }
+
+    let lines = read_nonempty_lines(log_path)?
+    let total = lines.len()
+    let out = std.bytes.Bytes.new()
+    let shown: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < total {
+        if limit is .Some(max_n) {
+            if shown >= max_n { break }
+        }
+        let line = lines[total - 1u64 - idx]
+        if parse_reflog_line(line) is .Some(entry) {
+            let short7 = entry.new_hex[0..7].clone()
+            if color {
+                out.push_str("\x1b[33m${short7}\x1b[m")
+            } else {
+                out.push_str(short7)
+            }
+            out.push_str(" ${display_ref}@{${idx}}: ${entry.msg}\n")
+            shown = shown + 1u64
+        }
+        idx = idx + 1u64
+    }
+
+    ReflogResult {
+        output: out.to_str() ?? "",
+        exit_code: 0u8,
+    }
+}
+
+priv fn run_exists(r: bgit.repo.Repo, ref_name: str) -> ReflogResult needs { std.sys.Fs } fails { bgit.Error } {
+    let target = if ref_name.is_empty() { "HEAD" } else { ref_name.clone() }
+    match resolve_reflog_path(r, target)? {
+        .Some((_, _, exists)) => {
+            if exists {
+                ReflogResult { output: "", exit_code: 0u8 }
+            } else {
+                ReflogResult { output: "", exit_code: 1u8 }
+            }
+        }
+        .None => ReflogResult { output: "", exit_code: 1u8 }
+    }
+}
+
+priv fn parse_delete_spec(spec: str) -> (str, u64) fails { bgit.Error } {
+    let at_opt: Option<u64> = try { .Some(spec.find("@{")?) } catch { _ => .None }
+    let .Some(at_pos) = at_opt else {
+        fail bgit.Error.Usage { msg: "invalid reflog entry spec '$spec'" }
+    }
+    if !spec.ends_with("}") {
+        fail bgit.Error.Usage { msg: "invalid reflog entry spec '$spec'" }
+    }
+    let ref_part = if at_pos == 0u64 { "HEAD" } else { spec[0..at_pos].clone() }
+    let num_str = spec[(at_pos + 2u64)..(spec.len() - 1u64)].clone()
+    let n_opt: Option<u64> = try { .Some(std.num.parse_u64(num_str)?) } catch { _ => .None }
+    let .Some(n) = n_opt else {
+        fail bgit.Error.Usage { msg: "invalid reflog entry index in '$spec'" }
+    }
+    (ref_part, n)
+}
+
+priv fn run_delete(r: bgit.repo.Repo, spec: str) -> ReflogResult needs { std.sys.Fs } fails { bgit.Error } {
+    let (ref_part, n) = parse_delete_spec(spec)?
+    let .Some((_, log_path, exists)) = resolve_reflog_path(r, ref_part)? else {
+        fail bgit.Error.NotFound { what: "reflog entry $spec" }
+    }
+    if !exists {
+        fail bgit.Error.NotFound { what: "reflog entry $spec" }
+    }
+
+    let lines = read_nonempty_lines(log_path)?
+    let total = lines.len()
+    if n >= total {
+        fail bgit.Error.NotFound { what: "reflog entry $spec" }
+    }
+
+    let remove_idx = total - 1u64 - n
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..total {
+        if i == remove_idx { continue }
+        out.push_str(lines[i])
+        out.push_byte(10u8)
+    }
+
+    bgit.lock.write_locked(log_path, out.view_of())?
+    ReflogResult { output: "", exit_code: 0u8 }
+}
+
+pub fn run(r: bgit.repo.Repo, cmd: ReflogCmd) -> ReflogResult needs { std.sys.Fs } fails { bgit.Error } {
+    match cmd {
+        .Show { ref_name, limit, oneline: _, color } => run_show(r, ref_name, limit, color)?
+        .Exists { ref_name } => run_exists(r, ref_name)?
+        .Delete { spec } => run_delete(r, spec)?
+    }
+}
+
+// --- Unit Tests ---
+
+priv fn make_reflog_repo(root: str) -> bgit.repo.Repo needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/.git/objects")?
+    std.sys.Fs.make_dir_all("$root/.git/refs/heads")?
+    std.sys.write_text("$root/.git/HEAD", "ref: refs/heads/main\n")?
+    bgit.repo.Repo {
+        root: root.clone(),
+        git_dir: "$root/.git",
+        common_dir: "$root/.git",
+    }
+}
+
+test "reflog show HEAD, short branch name, -n limit, and color" {
+    provide { std.sys.MemFs } {
+        let r = make_reflog_repo("/rl_cmd")?
+        let zero = bgit.oid.Oid.zero()
+        let c1 = bgit.oid.Oid.from_hex("1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+        let c2 = bgit.oid.Oid.from_hex("2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+        let c3 = bgit.oid.Oid.from_hex("3333333ccccccccccccccccccccccccccccccccc")?
+        let id = bgit.object.Identity {
+            name: "Ada",
+            email: "ada@ex.org",
+            timestamp: 1700000000i64,
+            tz: "+0000",
+        }
+
+        bgit.refs.update_head_commit(r, c1, .Some(zero), id, "commit (initial): first")?
+        bgit.refs.update_head_commit(r, c2, .Some(c1), id, "commit: second")?
+        bgit.refs.update_head_commit(r, c3, .Some(c2), id, "commit: third")?
+
+        // Default show HEAD (newest-first)
+        let res = run(r, .Show { ref_name: "HEAD", limit: .None, oneline: true, color: false })?
+        assert res.exit_code == 0u8
+        assert res.output == "3333333 HEAD@{0}: commit: third\n2222222 HEAD@{1}: commit: second\n1111111 HEAD@{2}: commit (initial): first\n"
+
+        // Short branch name "main" resolves to refs/heads/main and displays "main@{i}"
+        let main_res = run(r, .Show { ref_name: "main", limit: .Some(2u64), oneline: false, color: false })?
+        assert main_res.exit_code == 0u8
+        assert main_res.output == "3333333 main@{0}: commit: third\n2222222 main@{1}: commit: second\n"
+
+        // Full ref name "refs/heads/main" with color
+        let col_res = run(r, .Show { ref_name: "refs/heads/main", limit: .Some(1u64), oneline: true, color: true })?
+        assert col_res.output == "\x1b[33m3333333\x1b[m refs/heads/main@{0}: commit: third\n"
+
+        // Unknown ref fails with BadRev
+        let bad = try {
+            let _ = run(r, .Show { ref_name: "nonexistent", limit: .None, oneline: false, color: false })?
+            false
+        } catch {
+            bgit.Error.BadRev { .. } => true
+            _ => false
+        }
+        assert bad
+    }
+}
+
+test "reflog exists returns 0 when present and 1 when absent" {
+    provide { std.sys.MemFs } {
+        let r = make_reflog_repo("/rl_exists")?
+        let c1 = bgit.oid.Oid.from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+        let id = bgit.object.Identity {
+            name: "Ada",
+            email: "ada@ex.org",
+            timestamp: 1700000000i64,
+            tz: "+0000",
+        }
+
+        // Before any reflog is written
+        assert run(r, .Exists { ref_name: "HEAD" })?.exit_code == 1u8
+        assert run(r, .Exists { ref_name: "main" })?.exit_code == 1u8
+
+        bgit.refs.update_head_commit(r, c1, .Some(bgit.oid.Oid.zero()), id, "commit (initial): init")?
+        assert run(r, .Exists { ref_name: "HEAD" })?.exit_code == 0u8
+        assert run(r, .Exists { ref_name: "main" })?.exit_code == 0u8
+        assert run(r, .Exists { ref_name: "refs/heads/main" })?.exit_code == 0u8
+        assert run(r, .Exists { ref_name: "other" })?.exit_code == 1u8
+    }
+}
+
+test "reflog delete removes entry atomically and handles errors" {
+    provide { std.sys.MemFs } {
+        let r = make_reflog_repo("/rl_del")?
+        let zero = bgit.oid.Oid.zero()
+        let c1 = bgit.oid.Oid.from_hex("1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+        let c2 = bgit.oid.Oid.from_hex("2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+        let c3 = bgit.oid.Oid.from_hex("3333333ccccccccccccccccccccccccccccccccc")?
+        let id = bgit.object.Identity {
+            name: "Ada",
+            email: "ada@ex.org",
+            timestamp: 1700000000i64,
+            tz: "+0000",
+        }
+
+        bgit.refs.update_head_commit(r, c1, .Some(zero), id, "commit (initial): first")?
+        bgit.refs.update_head_commit(r, c2, .Some(c1), id, "commit: second")?
+        bgit.refs.update_head_commit(r, c3, .Some(c2), id, "commit: third")?
+
+        // Delete middle entry HEAD@{1} (second)
+        let del1 = run(r, .Delete { spec: "HEAD@{1}" })?
+        assert del1.exit_code == 0u8
+        assert !std.sys.Fs.exists("/rl_del/.git/logs/HEAD.lock")?
+
+        let after1 = run(r, .Show { ref_name: "HEAD", limit: .None, oneline: true, color: false })?
+        assert after1.output == "3333333 HEAD@{0}: commit: third\n1111111 HEAD@{1}: commit (initial): first\n"
+
+        // Delete newest entry via short spec @{0}
+        let _ = run(r, .Delete { spec: "@{0}" })?
+        let after2 = run(r, .Show { ref_name: "HEAD", limit: .None, oneline: true, color: false })?
+        assert after2.output == "1111111 HEAD@{0}: commit (initial): first\n"
+
+        // Delete on short branch name main@{0}
+        let _ = run(r, .Delete { spec: "main@{0}" })?
+        let main_after = run(r, .Show { ref_name: "main", limit: .None, oneline: true, color: false })?
+        assert main_after.output == "2222222 main@{0}: commit: second\n1111111 main@{1}: commit (initial): first\n"
+
+        // Out-of-bounds index fails with NotFound
+        let oob = try {
+            let _ = run(r, .Delete { spec: "HEAD@{5}" })?
+            false
+        } catch {
+            bgit.Error.NotFound { .. } => true
+            _ => false
+        }
+        assert oob
+
+        // Malformed spec fails with Usage
+        let bad_spec = try {
+            let _ = run(r, .Delete { spec: "HEAD" })?
+            false
+        } catch {
+            bgit.Error.Usage { .. } => true
+            _ => false
+        }
+        assert bad_spec
+    }
+}
